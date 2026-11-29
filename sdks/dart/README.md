@@ -59,6 +59,15 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Checks its own public URL.** Every 60s the SDK fetches
+`https://<subdomain>.t.etun.uk/.well-known/etunnel-health` (first probe ~3s
+after connect) and publishes the result as `t.edgeState` (`EdgeState.unknown` /
+`ok` / `unreachable`), logging each transition. If the edge twice in a row
+answers "no tunnel for this hostname" the tunnel is closed with reason `edge
+lost tunnel` so a supervisor re-lands it; an unreachable edge only flips the state
+- the tunnel stays up. Tune with `edgeProbeInterval:` (0 = 60s, negative =
+disabled) and `edgeProbeUrl:` (probe a self-hosted edge under another name).
+
 ## Embed
 
 ```dart
@@ -73,10 +82,13 @@ Future<void> main() async {
 }
 ```
 
-`Etunnel.connect(server, local, {token, subdomain, resume, routes})` returns a
-`Future<Etunnel>`; `local` is `'3000'`, `'host:port'`, or `null` when `routes`
-is given. `t.url` (public URL), `t.resumeToken` (replay via `resume:` to
-reclaim the same subdomain), `t.close([reason])` (sends `bye`, `void`).
+`Etunnel.connect(server, local, {token, subdomain, resume, routes, edgeProbeUrl,
+edgeProbeInterval})` returns a `Future<Etunnel>`; `local` is `'3000'`,
+`'host:port'`, or `null` when `routes` is given. `t.url` (public URL), `t.resumeToken`
+(replay via `resume:` to reclaim the same subdomain), `t.edgeState` /
+`t.closeReason`, `t.close([reason])` (sends `bye`, `void`). Through the local request
+the SDK restores the public host: `Host` is set to the `X-Forwarded-Host` value
+(kept), so the local app sees its public name (`./tests/host_header.sh`).
 
 ## Environment variables
 

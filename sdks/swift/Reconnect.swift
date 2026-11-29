@@ -151,6 +151,8 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
     private let local: String
     private let routes: [EtunnelRoute]?
     private let policy: EtunnelReconnectPolicy
+    private let edgeProbeUrl: String
+    private let edgeProbeInterval: TimeInterval
 
     private let lock = NSLock()
     private var current: Etunnel?
@@ -172,14 +174,18 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
     public var onLog: (@Sendable (String) -> Void)?
 
     public init?(server: String, local: String, routes: [EtunnelRoute]? = nil,
-                 policy: EtunnelReconnectPolicy = EtunnelReconnectPolicy()) {
+                 policy: EtunnelReconnectPolicy = EtunnelReconnectPolicy(),
+                 edgeProbeUrl: String = "", edgeProbeInterval: TimeInterval = 0) {
         // Validate once up front using a throwaway instance so a bad URL or
         // route table fails here rather than on every retry.
-        guard Etunnel(server: server, local: local, routes: routes) != nil else { return nil }
+        guard Etunnel(server: server, local: local, routes: routes,
+                      edgeProbeUrl: edgeProbeUrl, edgeProbeInterval: edgeProbeInterval) != nil else { return nil }
         self.server = server
         self.local = local
         self.routes = routes
         self.policy = policy
+        self.edgeProbeUrl = edgeProbeUrl
+        self.edgeProbeInterval = edgeProbeInterval
     }
 
     deinit {
@@ -250,6 +256,12 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
         return current
     }
 
+    /// Result of the current tunnel's latest edge probe (`.unknown` while
+    /// reconnecting) - Go `ReconnectingTunnel.EdgeState` parity.
+    public var edgeState: EdgeState {
+        tunnel?.edgeState ?? .unknown
+    }
+
     // MARK: lifecycle
 
     /// Dial once (failing fast) and then supervise in the background.
@@ -297,9 +309,15 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
     /// Build a fresh tunnel and dial it. Reusing an `Etunnel` is impossible:
     /// the underlying WebSocket task is single-use.
     private func dial(token: String?, subdomain: String?, resume: String?) async throws -> (Etunnel, String) {
-        guard let fresh = Etunnel(server: server, local: local, routes: routes) else {
+        guard let fresh = Etunnel(server: server, local: local, routes: routes,
+                                   edgeProbeUrl: edgeProbeUrl, edgeProbeInterval: edgeProbeInterval) else {
             throw NSError(domain: "etunnel", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "invalid server or route table"])
+        }
+        // The single connection's edge-probe transitions go to the supervisor's
+        // log sink when one is set; otherwise they land on stderr as before.
+        if onLog != nil {
+            fresh.onLog = { [weak self] line in self?.onLog?(line) }
         }
         // connect() returns the public URL; the tunnel does not store it, so the
         // supervisor keeps it (that is what the UI displays while reconnecting).

@@ -6,6 +6,45 @@ import Foundation
 
 /// SDK version reported in hello.version (stamped by scripts/bump-release.py).
 public let etunnelSDKVersion = "1.7.52"
+
+// --- Edge liveness probe (PROTOCOL.md 3a; mirrors sdk/edge.go) ---
+// ping/pong only proves the control socket is alive. The public hostname can
+// stop routing while the socket stays up - the edge peer lost the session, a
+// load balancer landed elsewhere, a middlebox rewrote Host on the way in. The
+// SDK therefore probes its own URL periodically and makes the result observable
+// (edgeState, onLog), closing the tunnel only when the edge itself says it no
+// longer knows the hostname (a reconnect re-lands it).
+
+/// EDGE_HEALTH_PATH is the probe path answered by the edge itself (never
+/// forwarded to the local app).
+public let EDGE_HEALTH_PATH = "/.well-known/etunnel-health"
+/// EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it - a
+/// captive portal, a transparent proxy's error page - is "unreachable", not
+/// "tunnel unknown".
+public let EDGE_HEADER = "X-Etunnel-Edge"
+/// How often a tunnel verifies its public hostname (edgeProbeInterval 0 = this).
+public let DEFAULT_EDGE_PROBE_INTERVAL: TimeInterval = 60
+/// Bounds one probe request.
+public let EDGE_PROBE_TIMEOUT: TimeInterval = 10
+/// Caps the wait before the very first probe, so a short interval in tests is
+/// not stretched by the production delay.
+let edgeProbeFirstDelay: TimeInterval = 3
+/// How many consecutive "tunnel unknown" answers from the edge close the tunnel.
+let edgeLostThreshold = 2
+/// Bounds how often a persistently unreachable edge is reported after the first
+/// transition line.
+let edgeProbeFailLogEvery: TimeInterval = 5 * 60
+
+/// What the last edge probe established about the public hostname.
+public enum EdgeState: String, Sendable {
+    /// No probe has completed yet (fresh tunnel, or probes disabled).
+    case unknown
+    /// The edge answered for this tunnel's hostname.
+    case ok
+    /// The probe did not reach an etunnel edge from this host (offline, DNS,
+    /// captive portal, proxy). Visitors may still be fine - the tunnel stays up.
+    case unreachable
+}
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -99,6 +138,48 @@ public final class Etunnel: @unchecked Sendable {
   /// reconnect keeps the same subdomain instead of a fresh random one.
   public private(set) var resumeToken: String = ""
 
+  // --- edge liveness probe (PROTOCOL.md 3a) ---
+  /// Probe base URL override ("" = the public URL the server handed out). When
+  /// set, it is dialled but the request still carries Host: <hostname>.
+  let edgeProbeUrl: String
+  /// Probe cadence: 0 = 60s default, negative = disabled.
+  let edgeProbeInterval: TimeInterval
+  /// Public URL and hostname from the welcome frame (the probe target / the
+  /// Host the edge routes by).
+  public private(set) var publicURL: String = ""
+  public private(set) var hostname: String = ""
+  /// Log sink for probe transitions; nil = stderr (what the CLI shows).
+  public var onLog: (@Sendable (String) -> Void)?
+  private var edgeProbeTask: Task<Void, Never>?
+  private var _edgeState: EdgeState = .unknown
+  private var _closeReason: String = ""
+
+  /// Result of the most recent edge probe.
+  public var edgeState: EdgeState {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return _edgeState
+  }
+
+  /// Why the tunnel was closed: our own close(reason:) or the server's bye.
+  public var closeReason: String {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return _closeReason
+  }
+
+  func setEdgeState(_ s: EdgeState) {
+    stateLock.lock()
+    _edgeState = s
+    stateLock.unlock()
+  }
+
+  func setCloseReason(_ r: String) {
+    stateLock.lock()
+    if _closeReason.isEmpty { _closeReason = r }
+    stateLock.unlock()
+  }
+
   /// True once the receive loop is over (socket error, close or bye).
   /// The CLI supervisor polls it to decide when to reconnect.
   public var isClosed: Bool {
@@ -113,7 +194,12 @@ public final class Etunnel: @unchecked Sendable {
     stateLock.unlock()
   }
 
-    public init?(server: String, local: String, routes rawRoutes: [EtunnelRoute]? = nil) {
+    public init?(server: String, local: String, routes rawRoutes: [EtunnelRoute]? = nil,
+                edgeProbeUrl: String = "", edgeProbeInterval: TimeInterval = 0) {
+        var probeBase = edgeProbeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        while probeBase.hasSuffix("/") { probeBase.removeLast() }
+        self.edgeProbeUrl = probeBase
+        self.edgeProbeInterval = edgeProbeInterval
         if let rs = rawRoutes {
             guard let norm = try? etunnelNormalizeRoutes(rs), !norm.isEmpty else { return nil }
             self.routes = norm
@@ -158,7 +244,10 @@ public final class Etunnel: @unchecked Sendable {
                         throw NSError(domain: "etunnel", code: 3,
                             userInfo: [NSLocalizedDescriptionKey: "welcome missing url"])
                     }
+                    publicURL = u
+                    hostname = (obj["hostname"] as? String) ?? URL(string: u)?.host ?? ""
                     startLoop()
+                    startEdgeProbe()
                     return u
                 }
                 if type == "error" {
@@ -197,6 +286,7 @@ public final class Etunnel: @unchecked Sendable {
                         try? await task.send(.string(s))
                     }
                 case "bye":
+                    setCloseReason((obj["reason"] as? String) ?? "server closed")
                     return
                 default: break
                 }
@@ -256,6 +346,14 @@ public final class Etunnel: @unchecked Sendable {
                 if hopHeaders.contains(k.lowercased()) { continue }
                 for v in vs { urlReq.addValue(v, forHTTPHeaderField: k) }
             }
+        }
+        // Restore the original public host (X-Forwarded-Host from the server):
+        // a custom Host header makes the local service see its public name, so
+        // absolute URLs and Origin/Host same-origin checks work through the
+        // tunnel (Go SDK parity, sdk/stream.go). X-Forwarded-Host is kept.
+        if let xfh = (req["headers"] as? [String: [String]])?["X-Forwarded-Host"]?.first,
+           !xfh.isEmpty {
+            urlReq.setValue(xfh, forHTTPHeaderField: "Host")
         }
         do {
             let (data, resp) = try await session.data(for: urlReq)
@@ -341,12 +439,126 @@ public final class Etunnel: @unchecked Sendable {
         """
     }
 
-    public func close() {
-        Task { try? await task.send(.string("{\"type\":\"bye\",\"reason\":\"client closed\"}")) }
+    public func close(reason: String = "client closed") {
+        edgeProbeTask?.cancel()
+        setCloseReason(reason)
+        if let d = try? JSONSerialization.data(withJSONObject: ["type": "bye", "reason": reason]),
+           let s = String(data: d, encoding: .utf8) {
+            Task { try? await task.send(.string(s)) }
+        }
         task.cancel(with: .normalClosure, reason: nil)
         // a fresh URLSession per connection was never invalidated: a long
         // reconnect loop accumulated them (#53)
         session.invalidateAndCancel()
+    }
+
+    // MARK: - edge liveness probe (PROTOCOL.md 3a)
+
+    /// Starts the probe loop; it ends with the tunnel (no leaked task).
+    func startEdgeProbe() {
+        guard edgeProbeInterval >= 0 else { return } // negative disables
+        let interval = edgeProbeInterval > 0 ? edgeProbeInterval : DEFAULT_EDGE_PROBE_INTERVAL
+        edgeProbeTask = Task.detached { await self.edgeProbeLoop(interval: interval) }
+    }
+
+    func edgeProbeLoop(interval: TimeInterval) async {
+        var delay = min(interval, edgeProbeFirstDelay)
+        var lost = 0
+        var lastFailLog = Date.distantPast
+        while !isClosed {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            if Task.isCancelled || isClosed { return }
+            delay = interval
+            let (state, tunnelLost, err) = await probeEdge()
+            lost = tunnelLost ? lost + 1 : 0
+            if state != edgeState {
+                setEdgeState(state)
+                switch state {
+                case .ok:
+                    logf("edge reachable: \(hostname) routes to this tunnel")
+                case .unreachable:
+                    logf("edge unreachable: \(err) (the public URL may not work from this host; tunnel kept)")
+                    lastFailLog = Date()
+                case .unknown:
+                    break
+                }
+            } else if state == .unreachable, Date().timeIntervalSince(lastFailLog) >= edgeProbeFailLogEvery {
+                logf("edge still unreachable: \(err)")
+                lastFailLog = Date()
+            }
+            if lost >= edgeLostThreshold {
+                logf("edge does not know this tunnel (\(lost) consecutive probes): closing so a reconnect re-lands it")
+                close(reason: "edge lost tunnel")
+                return
+            }
+        }
+    }
+
+    /// One probe, classified: tunnelLost only for a marked 404 from the edge;
+    /// every other failure is unreachable.
+    func probeEdge() async -> (state: EdgeState, tunnelLost: Bool, error: String) {
+        let target = (edgeProbeUrl.isEmpty ? publicURL : edgeProbeUrl) + EDGE_HEALTH_PATH
+        guard let u = URL(string: target) else {
+            return (.unreachable, false, "etunnel: edge probe: bad probe URL \(target)")
+        }
+        var req = URLRequest(url: u)
+        req.httpMethod = "GET"
+        req.timeoutInterval = EDGE_PROBE_TIMEOUT
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        req.setValue("etunnel-edge-probe/\(etunnelSDKVersion)", forHTTPHeaderField: "User-Agent")
+        if !edgeProbeUrl.isEmpty {
+            // Dial the override, but ask for the tunnel's own hostname: the edge
+            // routes (and vouches) by Host, not by IP.
+            req.setValue(hostname, forHTTPHeaderField: "Host")
+        }
+        // The host's default network path (URLSession.shared: system proxy
+        // settings honoured), not the local-service session: the probe must see
+        // what a local browser would see. A hard 10s cap bounds the request.
+        let result: Result<(Data, URLResponse), Error> = await withTaskGroup(
+            of: Result<(Data, URLResponse), Error>.self) { group in
+            group.addTask {
+                do { return .success(try await URLSession.shared.data(for: req)) }
+                catch { return .failure(error) }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(EDGE_PROBE_TIMEOUT * 1_000_000_000))
+                return .failure(URLError(.timedOut))
+            }
+            let first = await group.next() ?? .failure(URLError(.timedOut))
+            group.cancelAll()
+            return first
+        }
+        switch result {
+        case .failure(let e):
+            return (.unreachable, false, "etunnel: edge probe: \(e.localizedDescription)")
+        case .success(let (_, resp)):
+            guard let http = resp as? HTTPURLResponse else {
+                return (.unreachable, false, "etunnel: edge probe: \(hostname) answered without HTTP (not an etunnel edge)")
+            }
+            if (http.value(forHTTPHeaderField: EDGE_HEADER) ?? "").isEmpty {
+                return (.unreachable, false,
+                    "etunnel: edge probe: \(hostname) answered \(http.statusCode) without \(EDGE_HEADER) (not an etunnel edge)")
+            }
+            switch http.statusCode {
+            case 200:
+                return (.ok, false, "")
+            case 404:
+                return (.unknown, true, "etunnel: edge probe: \(hostname): edge reports no tunnel for this hostname")
+            default:
+                return (.unreachable, false, "etunnel: edge probe: \(hostname): unexpected status \(http.statusCode)")
+            }
+        }
+    }
+
+    /// Probe transitions go to onLog when set, else to stderr like the CLI.
+    func logf(_ message: String) {
+        let line = "etunnel: \(message)"
+        if let sink = onLog {
+            sink(line)
+            return
+        }
+        FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
     }
 }
 

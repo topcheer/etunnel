@@ -29,6 +29,30 @@ const int maxWsMsg = 128 * 1024;
 // a NAT blackhole keeps the client believing the tunnel is alive.
 const Duration pingInterval = Duration(seconds: 30);
 const Duration pingDeadline = Duration(seconds: 150);
+// PROTOCOL.md 3a: edge liveness probe (Go sdk/edge.go parity). ping/pong only
+// proves the control socket is alive; the public hostname can stop routing
+// while the socket stays up. The tunnel probes its own URL periodically and
+// publishes edgeState; only the edge itself saying "no tunnel for this
+// hostname" twice in a row closes the tunnel (reason 'edge lost tunnel') so a
+// supervisor re-lands it. An unreachable edge keeps the tunnel.
+const String edgeHealthPath = '/.well-known/etunnel-health';
+const String edgeHeader = 'X-Etunnel-Edge';
+const Duration defaultEdgeProbeInterval = Duration(seconds: 60);
+const Duration edgeProbeTimeout = Duration(seconds: 10);
+const Duration edgeProbeFirstDelay = Duration(seconds: 3);
+const Duration edgeProbeFailLogEvery = Duration(minutes: 5);
+const int edgeLostThreshold = 2;
+
+/// What the last edge probe established about the public hostname.
+enum EdgeState {
+  /// No probe has completed yet (fresh tunnel, or probes disabled).
+  unknown,
+  /// The edge answered for this tunnel's hostname.
+  ok,
+  /// The probe did not reach an etunnel edge from this host (offline, DNS,
+  /// captive portal, proxy). Visitors may still be fine - the tunnel stays up.
+  unreachable,
+}
 
 Uint8List frame(int kind, int id, List<int> payload) {
   final b = BytesBuilder();
@@ -65,14 +89,31 @@ class Etunnel {
   DateTime _lastPong = DateTime.now(); // #243 M3: last pong from the server
   DateTime _lastActivity = DateTime.now(); // #243 M3: last inbound ws message
   Timer? _pinger; // #243 M3: keepalive timer
+  // PROTOCOL.md 3a: edge liveness probe.
+  /// Probe base URL override (null/'' = the public `url` from welcome). When
+  /// set, it is dialled but the request still carries Host: <hostname>.
+  final String? edgeProbeUrl;
+  /// Probe cadence: zero = 60s default, negative = disabled.
+  final Duration edgeProbeInterval;
+  // The platform's default HTTP path (dart:io HttpClient), not the
+  // local-service client: the probe must see what a local browser would see.
+  final HttpClient _edgeHttp = HttpClient();
+  EdgeState _edgeState = EdgeState.unknown;
+  /// Result of the most recent edge probe.
+  EdgeState get edgeState => _edgeState;
+  String? hostname; // from welcome: the Host the edge routes by
+  /// Why the tunnel was closed: our own close(reason) or the server's bye.
+  String closeReason = '';
 
-  Etunnel._(this.ws, this.host, this.port, this.routes) {
+  Etunnel._(this.ws, this.host, this.port, this.routes,
+      {this.edgeProbeUrl, this.edgeProbeInterval = Duration.zero}) {
     // onError: a decode/desync failure used to surface as an unhandled async
     // error and kill the isolate; log it and drop the connection instead
     // (#53 LOW).
     ws.listen(_onMessage, onDone: () {
       _closed = true;
       _pinger?.cancel();
+      _edgeHttp.close(); // the probe client must not outlive the tunnel
     }, onError: (Object e) {
       stderr.writeln('etunnel: connection error: $e');
       _closed = true;
@@ -139,14 +180,16 @@ class Etunnel {
   }
 
   static Future<Etunnel> connect(String server, String? local,
-      {String? token, String? subdomain, String? resume, List<Route>? routes}) async {
+      {String? token, String? subdomain, String? resume, List<Route>? routes,
+      String? edgeProbeUrl, Duration edgeProbeInterval = Duration.zero}) async {
     final norm = routes != null ? normalizeRoutes(routes) : null;
     if (norm != null && norm.isEmpty) {
       throw ArgumentError('etunnel: routes must not be empty');
     }
     final (host, port) = local != null ? _parseLocal(local) : (null, 0);
     final ws = await WebSocket.connect(server, protocols: ['etunnel-v1']);
-    final et = Etunnel._(ws, host, port, norm);
+    final et = Etunnel._(ws, host, port, norm,
+        edgeProbeUrl: edgeProbeUrl, edgeProbeInterval: edgeProbeInterval);
     ws.add(jsonEncode({
       'type': 'hello', 'proto': 1, 'version': version,
       if (subdomain != null) 'subdomain': subdomain,
@@ -173,6 +216,8 @@ class Etunnel {
   }
 
   String? url;
+  /// True once the tunnel is closed (socket gone, bye, or close()).
+  bool get closed => _closed;
   /// Server-signed token from the welcome message; feeding it back on the next
   /// connect keeps the same subdomain instead of a fresh random one.
   String? resumeToken;
@@ -211,10 +256,12 @@ class Etunnel {
             return; // sync handler: no await here (close is fire-and-forget)
           }
           url = m['url'] as String;
+          hostname = (m['hostname'] as String?) ?? Uri.tryParse(url!)?.host ?? '';
           resumeToken = (m['resumeToken'] as String?) ?? resumeToken;
           // #243 M4: a late welcome after a timeout used to hit an already
           // completed completer and throw StateError.
           if (!_url.isCompleted) _url.complete(url!);
+          _startEdgeProbe(); // PROTOCOL.md 3a: first probe ~3s after welcome
         case 'error':
           if (!_url.isCompleted) {
             _url.completeError('etunnel: ${m['code']}: ${m['message'] ?? ''}');
@@ -234,6 +281,7 @@ class Etunnel {
           _lastPong = DateTime.now(); // #243 M3
         case 'bye':
           _closed = true;
+          closeReason = (m['reason'] as String?) ?? 'server closed';
           _pinger?.cancel();
           ws.close();
       }
@@ -324,6 +372,14 @@ class Etunnel {
         if (HOP.contains(k.toLowerCase())) return;
         for (final v in vs) rq.headers.add(k, v.toString());
       });
+      // Restore the original public host (X-Forwarded-Host from the server):
+      // dart:io lets us set Host, so the local service sees its public name and
+      // absolute URLs / Origin same-origin checks work through the tunnel (Go
+      // SDK parity, sdk/stream.go). X-Forwarded-Host itself is kept above.
+      final xfh = (req['headers'] as Map<String, dynamic>?)?['X-Forwarded-Host'];
+      if (xfh is List && xfh.isNotEmpty && '${xfh.first}'.isNotEmpty) {
+        rq.headers.set(HttpHeaders.hostHeader, '${xfh.first}');
+      }
       if (method != 'GET' && method != 'HEAD' && st.body.isNotEmpty) {
         rq.add(st.body.takeBytes());
       }
@@ -396,10 +452,102 @@ the tunnel stays connected and keeps retrying for you.</div>
   void close([String reason = 'client closed']) {
     if (_closed) return;
     _closed = true;
+    closeReason = reason;
     _pinger?.cancel();
     _send(jsonEncode({'type': 'bye', 'reason': reason}));
     ws.close();
     http.close(); // the client and its sockets must not outlive the tunnel (#53 MED)
+    _edgeHttp.close();
+  }
+
+  // --- edge liveness probe (PROTOCOL.md 3a) ---
+
+  /// Starts the probe loop; it ends with the tunnel (`_closed` flips on every
+  /// teardown path, and the probe client is closed with the socket).
+  void _startEdgeProbe() {
+    if (edgeProbeInterval.isNegative) return; // negative disables
+    final interval = edgeProbeInterval == Duration.zero
+        ? defaultEdgeProbeInterval
+        : edgeProbeInterval;
+    unawaited(_edgeProbeLoop(interval));
+  }
+
+  Future<void> _edgeProbeLoop(Duration interval) async {
+    var delay = interval < edgeProbeFirstDelay ? interval : edgeProbeFirstDelay;
+    var lost = 0;
+    var lastFailLog = DateTime.fromMillisecondsSinceEpoch(0);
+    while (!_closed) {
+      await Future<void>.delayed(delay);
+      if (_closed) return;
+      delay = interval;
+      final r = await _probeEdge();
+      if (_closed) return; // torn down mid-probe: nothing to report
+      lost = r.tunnelLost ? lost + 1 : 0;
+      final now = DateTime.now();
+      if (r.state != _edgeState) {
+        _edgeState = r.state;
+        switch (r.state) {
+          case EdgeState.ok:
+            stderr.writeln('etunnel: edge reachable: $hostname routes to this tunnel');
+          case EdgeState.unreachable:
+            stderr.writeln('etunnel: edge unreachable: ${r.error} (the public URL may not work from this host; tunnel kept)');
+            lastFailLog = now;
+          case EdgeState.unknown:
+            break;
+        }
+      } else if (r.state == EdgeState.unreachable &&
+          now.difference(lastFailLog) >= edgeProbeFailLogEvery) {
+        stderr.writeln('etunnel: edge still unreachable: ${r.error}');
+        lastFailLog = now;
+      }
+      if (lost >= edgeLostThreshold) {
+        stderr.writeln('etunnel: edge does not know this tunnel ($lost consecutive probes): closing so a reconnect re-lands it');
+        close('edge lost tunnel');
+        return;
+      }
+    }
+  }
+
+  /// One probe, classified: tunnelLost only for a marked 404 from the edge;
+  /// every other failure is unreachable.
+  Future<({EdgeState state, bool tunnelLost, String error})> _probeEdge() async {
+    final base = (edgeProbeUrl ?? '').replaceAll(RegExp(r'/+$'), '');
+    final host = hostname ?? '';
+    try {
+      final rq = await _edgeHttp.getUrl(Uri.parse('${base.isEmpty ? url : base}$edgeHealthPath'));
+      rq.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      rq.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+      rq.headers.set(HttpHeaders.userAgentHeader, 'etunnel-edge-probe/$version');
+      if (base.isNotEmpty) {
+        // Dial the override, but ask for the tunnel's own hostname: the edge
+        // routes (and vouches) by Host, not by IP.
+        rq.headers.set(HttpHeaders.hostHeader, host);
+      }
+      final rs = await rq.close().timeout(edgeProbeTimeout, onTimeout: () {
+        rq.abort();
+        throw TimeoutException('request timed out after ${edgeProbeTimeout.inSeconds}s', edgeProbeTimeout);
+      });
+      // Drain a bounded slice of the body so the connection can be reused; the
+      // answer's meaning is in the status + marker, not the body.
+      await rs.take(4096).drain<void>().timeout(edgeProbeTimeout);
+      final marked = rs.headers.value(edgeHeader);
+      if (marked == null || marked.isEmpty) {
+        return (state: EdgeState.unreachable, tunnelLost: false,
+            error: 'etunnel: edge probe: $host answered ${rs.statusCode} without $edgeHeader (not an etunnel edge)');
+      }
+      switch (rs.statusCode) {
+        case 200:
+          return (state: EdgeState.ok, tunnelLost: false, error: '');
+        case 404:
+          return (state: EdgeState.unknown, tunnelLost: true,
+              error: 'etunnel: edge probe: $host: edge reports no tunnel for this hostname');
+        default:
+          return (state: EdgeState.unreachable, tunnelLost: false,
+              error: 'etunnel: edge probe: $host: unexpected status ${rs.statusCode}');
+      }
+    } catch (e) {
+      return (state: EdgeState.unreachable, tunnelLost: false, error: 'etunnel: edge probe: $e');
+    }
   }
 }
 
