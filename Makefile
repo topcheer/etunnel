@@ -53,6 +53,10 @@ verify: check-versions
 	cd $(Sdks)/node && node --check etunnel.js && echo "node: ok"
 	cd $(Sdks)/python && python3 -m py_compile etunnel.py && echo "python: ok"
 	cd $(Sdks)/java && javac --release 11 -d /tmp/et-verify-java src/main/java/dev/ggcode/Etunnel.java && echo "java: ok"
+	# javadoc gate: publish-central runs javadoc with doclint and fails the Maven
+	# Central publish on malformed HTML (v1.7.53: an unescaped <welcome.hostname>
+	# in a doc comment). javadoc exits non-zero on errors; warnings are fine.
+	cd $(Sdks)/java && javadoc -Xdoclint:all -quiet -d /tmp/et-verify-javadoc src/main/java/dev/ggcode/Etunnel.java > /dev/null && echo "java: javadoc ok"
 ifeq ($(UNAME_S),Darwin)
 	# Swift gate is a full swift build (compile-level), not a parse check:
 	# swiftc -parse misses type/symbol errors (e.g. #108's NSWorkspace/poll
