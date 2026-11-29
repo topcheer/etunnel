@@ -60,6 +60,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Edge liveness probe.** Every 60 s the SDK fetches its own public URL's
+`/.well-known/etunnel-health` (first probe 3 s after `welcome`) and records the
+result in `$t->{edge_state}->()`: `'ok'`, `'unreachable'` (DNS, offline, proxy -
+logged once to STDERR, tunnel kept) or `'unknown'` (no probe yet). Two
+consecutive "edge does not know this tunnel" answers close the tunnel with
+reason `edge lost tunnel` (`$t->{close_reason}->()`), so a reconnect re-lands it.
+Options: `edge_probe_interval` (seconds; 0 = 60, negative = off),
+`edge_probe_url` (probe another base URL, `Host` stays the tunnel's hostname);
+CLI: `ETUNNEL_EDGE_PROBE_INTERVAL`, `ETUNNEL_EDGE_PROBE_URL`.
+
 ## Embed
 
 ```perl
@@ -76,11 +86,15 @@ sleep 3600;                # the tunnel closes when the process exits
 ```
 
 `etunnel_connect($server, "host:port", \%opts)` blocks until `welcome` and
-returns a hashref: `url`, `resumeToken` (replay it via `resume =>` to reclaim
-the same subdomain), `close` (coderef, sends `bye`). A bare port is accepted as
-`127.0.0.1:port`; `local` may be `undef` when `routes` is given. A `threads`
-reader thread serves requests from then on - no pump call is needed, the
-process just has to stay alive.
+returns a hashref: `url`, `hostname`, `resumeToken` (replay it via `resume =>` to
+reclaim the same subdomain), `close` (coderef, sends `bye`; `$t->{close}->($reason)`),
+`close_reason` (coderef: why the tunnel ended), `edge_state` (coderef: last edge
+probe result, `unknown` | `ok` | `unreachable`, live across threads), `state`
+(the shared hash behind them: `closed`, `edge_state`, `close_reason`). A bare port
+is accepted as `127.0.0.1:port`; `local` may be `undef` when `routes` is given.
+A `threads` reader thread serves requests from then on - no pump call is needed,
+the process just has to stay alive. `opts->{on_log}` (coderef) receives the edge
+probe lines instead of STDERR.
 
 ## Environment variables
 
@@ -91,6 +105,8 @@ process just has to stay alive.
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | seconds between edge liveness probes (0 = 60, negative = off) | `60` |
+| `ETUNNEL_EDGE_PROBE_URL` | probe this base URL instead of the public URL | - |
 
 ## License
 

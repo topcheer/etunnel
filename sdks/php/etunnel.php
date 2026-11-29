@@ -19,15 +19,232 @@ final class Etunnel
     /** SDK version reported in hello.version (stamped by scripts/bump-release.py). */
     public const VERSION = '1.7.52';
 
+    /** Edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity): ping/pong only
+     * proves the control socket is alive; the public hostname can stop routing while
+     * the socket stays up. The SDK probes its own URL periodically and makes the
+     * result observable ($tunnel->edgeState / Etunnel::$lastEdgeState, $onLog), closing
+     * the tunnel only when the edge itself says it no longer knows the hostname. */
+    public const EDGE_HEALTH_PATH = '/.well-known/etunnel-health';
+    /** EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it - a
+     * captive portal, a transparent proxy's error page - is "unreachable", not "lost". */
+    public const EDGE_HEADER = 'X-Etunnel-Edge';
+    public const EDGE_PROBE_INTERVAL = 60.0;      // $edgeProbeInterval in SECONDS, 0 = this
+    public const EDGE_PROBE_TIMEOUT = 10.0;        // bounds one probe request
+    public const EDGE_PROBE_FIRST_DELAY = 3.0;     // caps the wait before the very first probe
+    public const EDGE_PROBE_FAIL_LOG_EVERY = 300.0; // "edge still unreachable" cadence after the transition line
+    public const EDGE_LOST_THRESHOLD = 2;          // consecutive marked 404s that close the tunnel
+
     public readonly string $url;
+    public readonly string $hostname;
     /** Server-signed token: pass back as $resume to reclaim the subdomain. */
     public static string $lastResumeToken = '';
+    /** Last edge probe result of the newest tunnel: 'unknown' | 'ok' | 'unreachable'. */
+    public string $edgeState = 'unknown';
+    /** Mirror of the newest tunnel's edgeState (connect() blocks, so this is the
+     *  static view an embedder can read from a $onLog callback or after return). */
+    public static string $lastEdgeState = 'unknown';
+    /** Why the tunnel ended (our close reason, the server's bye reason, 'read closed'). */
+    public ?string $closeReason = null;
     private $sock;
+    private string $edgeBase = '';
+    private float $edgeInterval = self::EDGE_PROBE_INTERVAL;
+    private ?float $nextProbe = null;
+    private int $edgeLost = 0;
+    private float $edgeLastFailLog = 0.0;
+    private $onLog = null;
 
-    private function __construct($sock, string $url)
+    private function __construct($sock, string $url, string $hostname)
     {
         $this->sock = $sock;
         $this->url = $url;
+        $this->hostname = $hostname;
+    }
+
+    /** edgeProbeInterval: null/0/'' = EDGE_PROBE_INTERVAL, negative = disabled, otherwise seconds. */
+    public static function edgeInterval($v): float
+    {
+        if ($v === null || $v === '' || !is_numeric($v)) {
+            return self::EDGE_PROBE_INTERVAL;
+        }
+        $f = (float) $v;
+        return (is_nan($f) || $f == 0.0) ? self::EDGE_PROBE_INTERVAL : $f;
+    }
+
+    /** Edge probe log: the $onLog sink when given, STDERR otherwise (state transitions only). */
+    private static function log($onLog, string $msg): void
+    {
+        if ($onLog !== null) {
+            try {
+                $onLog($msg);
+            } catch (Throwable $e) {
+                // a broken sink must not kill the loop
+            }
+        } elseif (defined('STDERR')) { // CLI: stderr, like the CLI's own "etunnel: ..." lines
+            fwrite(STDERR, "etunnel: $msg\n");
+        } else { // non-CLI SAPI
+            error_log("etunnel: $msg");
+        }
+    }
+
+    private function initEdge(string $edgeBase, float $edgeInterval, $onLog): void
+    {
+        $this->edgeBase = $edgeBase;
+        $this->edgeInterval = $edgeInterval;
+        $this->onLog = $onLog;
+        // First probe after min(interval, 3s); null = disabled.
+        $this->nextProbe = $edgeInterval >= 0
+            ? microtime(true) + min($edgeInterval, self::EDGE_PROBE_FIRST_DELAY) : null;
+    }
+
+    /**
+     * Edge probe scheduler, called by connect()'s reader loop whenever the socket
+     * poll slice expires. Returns true when the tunnel was closed ("edge lost tunnel").
+     */
+    public function edgeTick(): bool
+    {
+        if ($this->nextProbe === null || microtime(true) < $this->nextProbe) {
+            return false;
+        }
+        $this->nextProbe = microtime(true) + $this->edgeInterval;
+        [$state, $lost, $err] = self::probeEdge(
+            ($this->edgeBase !== '' ? $this->edgeBase : $this->url) . self::EDGE_HEALTH_PATH,
+            $this->hostname,
+            $this->edgeBase !== ''
+        );
+        $this->edgeLost = $lost ? $this->edgeLost + 1 : 0;
+        if ($state !== $this->edgeState) {
+            $this->edgeState = $state;
+            self::$lastEdgeState = $state;
+            if ($state === 'ok') {
+                self::log($this->onLog, "edge reachable: {$this->hostname} routes to this tunnel");
+            } elseif ($state === 'unreachable') {
+                self::log($this->onLog, "edge unreachable: $err (the public URL may not work from this host; tunnel kept)");
+                $this->edgeLastFailLog = microtime(true);
+            }
+        } elseif ($state === 'unreachable' && microtime(true) - $this->edgeLastFailLog >= self::EDGE_PROBE_FAIL_LOG_EVERY) {
+            self::log($this->onLog, "edge still unreachable: $err");
+            $this->edgeLastFailLog = microtime(true);
+        }
+        if ($this->edgeLost >= self::EDGE_LOST_THRESHOLD) {
+            self::log($this->onLog, "edge does not know this tunnel ({$this->edgeLost} consecutive probes): closing so a reconnect re-lands it");
+            $this->close('edge lost tunnel');
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * One edge probe, classified per PROTOCOL.md 3a. Returns [state, lost, err];
+     * lost is true only for a marked 404 from the edge. Uses curl when present
+     * (libcurl honours http_proxy / https_proxy / no_proxy), else the http stream
+     * wrapper with the same environment proxies - never the local-service path.
+     *
+     * @return array{0:string,1:bool,2:string}
+     */
+    public static function probeEdge(string $url, string $hostname, bool $override): array
+    {
+        $headers = ['Accept: application/json', 'Cache-Control: no-store', 'User-Agent: etunnel-edge-probe/' . self::VERSION];
+        if ($override) {
+            // Dial the override, but ask for the tunnel's own hostname: the edge
+            // routes (and vouches) by Host, not by IP.
+            $headers[] = 'Host: ' . $hostname;
+        }
+        [$status, $marked, $err] = self::httpGet($url, $headers);
+        if ($err !== null) {
+            return ['unreachable', false, "etunnel: edge probe: $err"];
+        }
+        if (!$marked) {
+            return ['unreachable', false, sprintf('etunnel: edge probe: %s answered %d without %s (not an etunnel edge)', $hostname, $status, self::EDGE_HEADER)];
+        }
+        if ($status === 200) {
+            return ['ok', false, ''];
+        }
+        if ($status === 404) {
+            return ['unknown', true, "etunnel: edge probe: $hostname: edge reports no tunnel for this hostname"];
+        }
+        return ['unreachable', false, "etunnel: edge probe: $hostname: unexpected status $status"];
+    }
+
+    /** GET with the given header lines; returns [status, markerSeen, error]. */
+    private static function httpGet(string $url, array $headers): array
+    {
+        if (function_exists('curl_init')) {
+            $marked = false;
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_HEADER => false,
+                CURLOPT_CONNECTTIMEOUT => (int) self::EDGE_PROBE_TIMEOUT,
+                CURLOPT_TIMEOUT => (int) self::EDGE_PROBE_TIMEOUT,
+                CURLOPT_HTTPHEADER => $headers,
+                // no CURLOPT_PROXY: libcurl then reads http_proxy/https_proxy/no_proxy itself
+            ]);
+            curl_setopt($ch, CURLOPT_HEADERFUNCTION, static function ($c, $line) use (&$marked): int {
+                if (stripos($line, self::EDGE_HEADER . ':') === 0) {
+                    $marked = true;
+                }
+                return strlen($line);
+            });
+            $body = curl_exec($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            $err = $body === false ? curl_error($ch) : null;
+            unset($ch); // CurlHandle frees itself (curl_close() is deprecated since PHP 8.5)
+            return [$status, $marked, $err];
+        }
+        $opts = ['http' => [
+            'method' => 'GET',
+            'header' => implode("\r\n", $headers),
+            'timeout' => self::EDGE_PROBE_TIMEOUT,
+            'ignore_errors' => true,
+            'max_redirects' => 0,
+        ]];
+        $proxy = self::envProxy($url);
+        if ($proxy !== null) {
+            $opts['http']['proxy'] = $proxy;
+        }
+        $ctx = stream_context_create($opts);
+        // PHP 8.4 deprecates the implicit magic local $http_response_header:
+        // declare it first so file_get_contents assigns an existing variable.
+        $http_response_header = null;
+        $body = @file_get_contents($url, false, $ctx);
+        if ($body === false || $http_response_header === null) {
+            $e = error_get_last();
+            return [0, false, $e['message'] ?? 'request failed'];
+        }
+        $status = 0;
+        $marked = false;
+        foreach ($http_response_header as $line) {
+            if (preg_match('#^HTTP/[\d.]+\s+(\d+)#', $line, $m)) {
+                $status = (int) $m[1];
+                continue;
+            }
+            if (stripos($line, self::EDGE_HEADER . ':') === 0) {
+                $marked = true;
+            }
+        }
+        return [$status, $marked, null];
+    }
+
+    /** Proxy for $url from the environment (https_proxy/http_proxy/all_proxy, no_proxy honoured), or null. */
+    private static function envProxy(string $url): ?string
+    {
+        $host = (string) parse_url($url, PHP_URL_HOST);
+        foreach (preg_split('/\s*,\s*/', (string) getenv('no_proxy')) as $suffix) {
+            if ($suffix !== '' && ($suffix === '*' || str_ends_with($host, $suffix))) {
+                return null;
+            }
+        }
+        $scheme = (string) parse_url($url, PHP_URL_SCHEME);
+        $names = $scheme === 'https' ? ['https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY']
+                                      : ['http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'];
+        foreach ($names as $k) {
+            $v = getenv($k);
+            if ($v !== false && $v !== '') {
+                return $v;
+            }
+        }
+        return null;
     }
 
     /** Local route (PROTOCOL.md §2): path prefix -> local addr ("host:port"). */
@@ -79,7 +296,7 @@ final class Etunnel
         return null;
     }
 
-    public static function connect(string $server, $local, ?string $token = null, ?string $subdomain = null, ?callable $onUrl = null, ?string $resume = null, ?array $routes = null): self
+    public static function connect(string $server, $local, ?string $token = null, ?string $subdomain = null, ?callable $onUrl = null, ?string $resume = null, ?array $routes = null, ?string $edgeProbeUrl = null, $edgeProbeInterval = null, ?callable $onLog = null): self
     {
         $routes = $routes !== null ? self::normalizeRoutes($routes) : null;
         // $local may be null/'' when routes carry every path (the local=null +
@@ -134,12 +351,14 @@ final class Etunnel
 
         $streams = [];
         $url = null;
+        $welcome = null;
         while (true) {
             [$opcode, $payload] = self::recv($sock);
             if ($opcode === 0x1) {
                 $m = json_decode($payload, true);
                 if (($m['type'] ?? '') === 'welcome') {
                     $url = $m['url'];
+                    $welcome = $m;
                     self::$lastResumeToken = (string)($m['resumeToken'] ?? '');
                     break;
                 }
@@ -149,15 +368,29 @@ final class Etunnel
             }
         }
 
-        $t = new self($sock, $url);
+        $hostname = (string)($welcome['hostname'] ?? (parse_url((string)$url, PHP_URL_HOST) ?? ''));
+        $t = new self($sock, $url, $hostname);
+        self::$lastEdgeState = 'unknown';
+        $t->initEdge($edgeProbeUrl !== null ? rtrim($edgeProbeUrl, '/') : '', self::edgeInterval($edgeProbeInterval), $onLog);
         // PHP is single-threaded: report the URL immediately, then serve.
         if ($onUrl !== null) {
             $onUrl($url);
         }
-        // Reader loop (process-level; handle messages sequentially).
+        // Reader loop (process-level; handle messages sequentially). The socket
+        // poll slice (250 ms) lets the edge liveness probe run while the tunnel
+        // is idle; a timed-out read keeps its partial bytes in $buf and resumes.
+        $buf = '';
+        stream_set_timeout($sock, 0, 250_000);
         while (true) {
-            [$opcode, $payload] = self::recv($sock);
+            [$opcode, $payload] = self::recv($sock, $buf);
+            if ($opcode === self::OP_TIMEOUT) {
+                if ($t->edgeTick()) {
+                    return $t; // "edge lost tunnel": closed above
+                }
+                continue;
+            }
             if ($opcode === null) {
+                $t->closeReason ??= 'read closed';
                 return $t;
             }
             if ($opcode === 0x1) {
@@ -168,6 +401,7 @@ final class Etunnel
                 } elseif ($type === 'ping') {
                     self::sendText($sock, json_encode(['type' => 'pong', 'ts' => $m['ts'] ?? 0]));
                 } elseif ($type === 'bye') {
+                    $t->closeReason ??= (string)($m['reason'] ?? '');
                     return $t;
                 }
             } elseif ($opcode === 0x2 && strlen($payload) >= 9) {
@@ -218,14 +452,25 @@ final class Etunnel
             return;
         }
         $headers = '';
+        // Go parity (sdk/stream.go): the local app should see its public host. The
+        // http stream wrapper takes a Host header, so the request's Host is the
+        // X-Forwarded-Host the server attached (X-Forwarded-Host is kept too).
+        $xfh = '';
         foreach (($req['headers'] ?? []) as $k => $vs) {
-            if (in_array(strtolower($k), ['connection', 'transfer-encoding', 'keep-alive', 'upgrade',
+            if (strtolower((string)$k) === 'x-forwarded-host' && $xfh === '') {
+                $v = is_array($vs) ? reset($vs) : $vs;
+                $xfh = trim((string)$v);
+            }
+            if (in_array(strtolower((string)$k), ['connection', 'transfer-encoding', 'keep-alive', 'upgrade',
                 'proxy-connection', 'te', 'trailer', 'content-length', 'host'], true)) {
                 continue;
             }
             foreach ((array) $vs as $v) {
                 $headers .= "$k: $v\r\n";
             }
+        }
+        if ($xfh !== '') {
+            $headers = "Host: $xfh\r\n" . $headers;
         }
         $opts = ['http' => [
             'method' => $method,
@@ -351,32 +596,68 @@ HTML;
         fwrite($sock, $hdr . $mask . $masked);
     }
 
-    /** @return array{0:?int,1:?string} opcode+payload, [null,null] on close */
-    private static function recv($sock): array
+    /** recv() result when the socket poll slice expired without a full frame. */
+    private const OP_TIMEOUT = -1;
+
+    /**
+     * @return array{0:?int,1:?string} opcode+payload, [null,null] on close,
+     *         [self::OP_TIMEOUT,null] when nothing arrived in the poll slice
+     *         (partial bytes stay in $buf for the next call)
+     */
+    private static function recv($sock, ?string &$buf = null): array
     {
-        $read = function (int $n) use ($sock): string {
-            $got = '';
-            while (strlen($got) < $n) {
-                $b = fread($sock, $n - strlen($got));
+        $buf ??= '';
+        $read = function (int $n) use ($sock, &$buf): ?string {
+            while (strlen($buf) < $n) {
+                $b = fread($sock, $n - strlen($buf));
                 if ($b === false || $b === '') {
+                    $meta = stream_get_meta_data($sock);
+                    if (!empty($meta['timed_out'])) {
+                        return null; // poll slice over: keep what we have, resume later
+                    }
                     throw new RuntimeException('etunnel: eof');
                 }
-                $got .= $b;
+                $buf .= $b;
             }
-            return $got;
+            $out = substr($buf, 0, $n);
+            $buf = substr($buf, $n);
+            return $out;
         };
         try {
             $h = $read(2);
+            if ($h === null) {
+                return [self::OP_TIMEOUT, null];
+            }
             $opcode = ord($h[0]) & 0x0F;
             $masked = (ord($h[1]) & 0x80) !== 0;
             $len = ord($h[1]) & 0x7F;
             if ($len === 126) {
-                $len = unpack('n', $read(2))[1];
+                $b = $read(2);
+                if ($b === null) {
+                    return [self::OP_TIMEOUT, null];
+                }
+                $len = unpack('n', $b)[1];
             } elseif ($len === 127) {
-                $len = unpack('J', $read(8))[1];
+                $b = $read(8);
+                if ($b === null) {
+                    return [self::OP_TIMEOUT, null];
+                }
+                $len = unpack('J', $b)[1];
             }
-            $mask = $masked ? $read(4) : '';
-            $payload = $len ? $read($len) : '';
+            $mask = '';
+            if ($masked) {
+                $mask = $read(4);
+                if ($mask === null) {
+                    return [self::OP_TIMEOUT, null];
+                }
+            }
+            $payload = '';
+            if ($len) {
+                $payload = $read($len);
+                if ($payload === null) {
+                    return [self::OP_TIMEOUT, null];
+                }
+            }
             if ($masked) {
                 $out = '';
                 for ($i = 0; $i < $len; $i++) {
@@ -389,10 +670,10 @@ HTML;
             }
             if ($opcode === 0x9) { // ping -> pong
                 self::sendFrame($sock, 0xA, $payload);
-                return self::recv($sock);
+                return self::recv($sock, $buf);
             }
             if ($opcode === 0xA) { // pong
-                return self::recv($sock);
+                return self::recv($sock, $buf);
             }
             return [$opcode, $payload];
         } catch (RuntimeException) {
@@ -400,9 +681,14 @@ HTML;
         }
     }
 
-    public function close(): void
+    /** Sends `bye` with $reason and closes the socket (no-op once the tunnel ended). */
+    public function close(string $reason = 'client closed'): void
     {
-        @self::sendText($this->sock, json_encode(['type' => 'bye', 'reason' => 'client closed']));
+        if ($this->closeReason !== null) {
+            return;
+        }
+        $this->closeReason = $reason;
+        @self::sendText($this->sock, json_encode(['type' => 'bye', 'reason' => $reason]));
         @fclose($this->sock);
     }
 }
@@ -436,12 +722,17 @@ if ($runDirectly || $runViaComposerBin) {
     while (true) {
         try {
             // connect() reports the URL through $onUrl, then serves until the
-            // connection ends (bye, close or EOF) and returns.
+            // connection ends (bye, close or EOF) and returns. Edge liveness probe
+            // (PROTOCOL.md 3a): ETUNNEL_EDGE_PROBE_INTERVAL (seconds; 0 = 60,
+            // negative = off) and ETUNNEL_EDGE_PROBE_URL, like the other ETUNNEL_* vars.
+            $edgeInterval = getenv('ETUNNEL_EDGE_PROBE_INTERVAL');
             Etunnel::connect($server, $local, getenv('ETUNNEL_TOKEN') ?: null, getenv('ETUNNEL_SUBDOMAIN') ?: null,
                 function (string $u): void {
                     fwrite(STDOUT, "TUNNEL_URL: {$u}\n");
                     fflush(STDOUT);
-                }, $resume);
+                }, $resume, null,
+                getenv('ETUNNEL_EDGE_PROBE_URL') ?: null,
+                $edgeInterval === false ? null : $edgeInterval);
             if (Etunnel::$lastResumeToken !== '') $resume = Etunnel::$lastResumeToken;
             $attempt = 0;
             if (!$reconnect) {

@@ -13,6 +13,7 @@
 require 'json'
 require 'socket'
 require 'net/http'
+require 'uri'
 begin
   require 'eventmachine'
   require 'faye/websocket'
@@ -33,6 +34,21 @@ HOP = %w[connection transfer-encoding keep-alive upgrade proxy-connection te tra
 module Etunnel
   # SDK version reported in hello.version (stamped by scripts/bump-release.py).
   VERSION = '1.7.52'.freeze
+
+  # Edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity): ping/pong only
+  # proves the control socket is alive; the public hostname can stop routing while
+  # the socket stays up. The SDK probes its own URL periodically and makes the
+  # result observable (Tunnel#edge_state, on_log), closing the tunnel only when
+  # the edge itself says it no longer knows the hostname (a reconnect re-lands it).
+  EDGE_HEALTH_PATH = '/.well-known/etunnel-health'.freeze
+  # EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it - a
+  # captive portal, a transparent proxy's error page - is "unreachable", not "lost".
+  EDGE_HEADER = 'X-Etunnel-Edge'.freeze
+  EDGE_PROBE_INTERVAL = 60.0           # edge_probe_interval: seconds, 0 = this
+  EDGE_PROBE_TIMEOUT = 10              # bounds one probe request
+  EDGE_PROBE_FIRST_DELAY = 3.0         # caps the wait before the very first probe
+  EDGE_PROBE_FAIL_LOG_EVERY = 300.0    # "edge still unreachable" cadence after the transition line
+  EDGE_LOST_THRESHOLD = 2              # consecutive marked 404s that close the tunnel
 
   def self.frame(kind, sid, payload)
     [kind].pack('C') + [sid].pack('N') + [payload.bytesize].pack('N') + payload
@@ -74,20 +90,72 @@ module Etunnel
     nil
   end
 
-  # Handle returned by Etunnel.connect (#417-E27): url / resume_token
-  # readers plus close (sends bye, then closes the socket).
+  # Handle returned by Etunnel.connect (#417-E27): url / hostname /
+  # resume_token readers, edge_state, closed? / close_reason, and close
+  # (sends bye, then closes the socket).
   class Tunnel
-    attr_reader :url, :resume_token
+    attr_reader :url, :hostname, :resume_token, :close_reason
 
-    def initialize(url, resume_token, socket)
+    def initialize(url, hostname, resume_token, socket, on_close: nil, on_log: nil)
       @url = url
+      @hostname = hostname
       @resume_token = resume_token
       @socket = socket
+      @on_close = on_close
+      @on_log = on_log
+      @mutex = Mutex.new
+      @closed = false
+      @close_reason = nil
+      @edge_state = 'unknown' # 'unknown' | 'ok' | 'unreachable' - last edge probe result
     end
 
-    def close
+    # Result of the most recent edge probe (PROTOCOL.md 3a).
+    def edge_state
+      @edge_state
+    end
+
+    # Probe target: the override base (edge_probe_url) or the public URL, + path.
+    def probe_url(base)
+      (base.nil? || base.empty? ? @url : base) + Etunnel::EDGE_HEALTH_PATH
+    end
+
+    def closed?
+      @closed
+    end
+
+    def log(msg)
+      if @on_log
+        begin
+          @on_log.call(msg)
+        rescue StandardError
+          nil # a broken sink must not kill the loop
+        end
+      else
+        warn "etunnel: #{msg}"
+      end
+    end
+
+    # Internal: the probe loop publishes a new state here.
+    def set_edge_state(state) # :nodoc:
+      @edge_state = state
+    end
+
+    # Internal: record the end of the tunnel exactly once (ours or the server's)
+    # and fire on_close with the reason. Returns false when already closed.
+    def mark_closed(reason = 'read closed') # :nodoc:
+      @mutex.synchronize do
+        return false if @closed
+        @closed = true
+        @close_reason = reason
+      end
+      @on_close&.call(reason)
+      true
+    end
+
+    def close(reason = 'client closed')
+      mark_closed(reason)
       begin
-        @socket.send(JSON.generate({ type: 'bye', reason: 'client closed' }))
+        @socket.send(JSON.generate({ type: 'bye', reason: reason }))
       rescue StandardError
         nil # socket already gone - still close below
       end
@@ -100,11 +168,100 @@ module Etunnel
     end
   end
 
-  def self.connect(server, local, token: nil, subdomain: nil, resume: nil, routes: nil)
+  # One edge probe, classified per PROTOCOL.md 3a. Returns [state, lost, err];
+  # lost is true only for a marked 404 from the edge. Net::HTTP with p_addr :ENV
+  # honours http_proxy / no_proxy; never the local-service transport.
+  def self.probe_edge(url, hostname, override)
+    uri = URI.parse(url)
+    http = Net::HTTP.new(uri.host, uri.port, :ENV)
+    http.use_ssl = uri.scheme == 'https'
+    http.open_timeout = EDGE_PROBE_TIMEOUT
+    http.read_timeout = EDGE_PROBE_TIMEOUT
+    req = Net::HTTP::Get.new(uri.request_uri.empty? ? '/' : uri.request_uri)
+    req['Accept'] = 'application/json'
+    req['Cache-Control'] = 'no-store'
+    req['User-Agent'] = "etunnel-edge-probe/#{VERSION}"
+    if override
+      # Dial the override, but ask for the tunnel's own hostname: the edge
+      # routes (and vouches) by Host, not by IP.
+      req['Host'] = hostname
+    end
+    resp = http.request(req)
+    if resp[EDGE_HEADER].to_s.empty?
+      return ['unreachable', false,
+              "etunnel: edge probe: #{hostname} answered #{resp.code} without #{EDGE_HEADER} (not an etunnel edge)"]
+    end
+    case resp.code.to_i
+    when 200 then ['ok', false, nil]
+    when 404 then ['unknown', true, "etunnel: edge probe: #{hostname}: edge reports no tunnel for this hostname"]
+    else ['unreachable', false, "etunnel: edge probe: #{hostname}: unexpected status #{resp.code}"]
+    end
+  rescue StandardError => e
+    ["unreachable", false, "etunnel: edge probe: #{e.message}"]
+  end
+
+  # Sleep until the monotonic deadline or until the tunnel closes (slices, so
+  # the probe thread never outlives the socket).
+  def self.sleep_until(tunnel, deadline)
+    while !tunnel.closed? && (left = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) > 0
+      sleep([left, 0.05].min)
+    end
+  end
+
+  # Edge probe loop: first probe after min(interval, 3s), then every interval.
+  # Runs on its own thread until the tunnel closes.
+  def self.edge_probe_loop(tunnel, interval, edge_base)
+    now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+    delay = [interval, EDGE_PROBE_FIRST_DELAY].min
+    lost = 0
+    last_fail_log = 0.0
+    until tunnel.closed?
+      sleep_until(tunnel, now.call + delay)
+      return if tunnel.closed?
+
+      delay = interval
+      state, lost_now, err = probe_edge(tunnel.probe_url(edge_base), tunnel.hostname, !edge_base.empty?)
+      return if tunnel.closed? # torn down while the probe was in flight
+
+      lost = lost_now ? lost + 1 : 0
+      if state != tunnel.edge_state
+        tunnel.set_edge_state(state)
+        case state
+        when 'ok' then tunnel.log("edge reachable: #{tunnel.hostname} routes to this tunnel")
+        when 'unreachable'
+          tunnel.log("edge unreachable: #{err} (the public URL may not work from this host; tunnel kept)")
+          last_fail_log = now.call
+        end
+      elsif state == 'unreachable' && now.call - last_fail_log >= EDGE_PROBE_FAIL_LOG_EVERY
+        tunnel.log("edge still unreachable: #{err}")
+        last_fail_log = now.call
+      end
+      next unless lost >= EDGE_LOST_THRESHOLD
+
+      tunnel.log("edge does not know this tunnel (#{lost} consecutive probes): closing so a reconnect re-lands it")
+      tunnel.close('edge lost tunnel')
+      return
+    end
+  end
+
+  # edge_probe_interval: nil/0 = EDGE_PROBE_INTERVAL, negative = disabled, otherwise seconds.
+  def self.edge_interval(value)
+    return EDGE_PROBE_INTERVAL if value.nil?
+    v = Float(value)
+    return EDGE_PROBE_INTERVAL if v.zero? || v.nan?
+    v
+  rescue ArgumentError, TypeError
+    EDGE_PROBE_INTERVAL
+  end
+
+  def self.connect(server, local, token: nil, subdomain: nil, resume: nil, routes: nil,
+                   edge_probe_url: nil, edge_probe_interval: nil, on_close: nil, on_log: nil)
     routes = normalize_routes(routes) if routes
     raise ArgumentError, 'etunnel: routes must not be empty' if routes && routes.empty?
     local = "127.0.0.1:#{local}" unless local.nil? || local.to_s.include?(':')
     ws = Faye::WebSocket::Client.new(server, ['etunnel-v1'])
+    edge_base = edge_probe_url.to_s.sub(%r{/+\z}, '')
+    interval = edge_interval(edge_probe_interval)
 
     queue = Queue.new
     ws.on :message do |event|
@@ -128,6 +285,7 @@ module Etunnel
     ws.send(JSON.generate(hello))
 
     url = nil
+    hostname = nil
     resume_token = '' # #417-E27: was only set inside the resumeToken branch - uninitialized otherwise
     loop do
       kind, payload = queue.pop
@@ -138,6 +296,7 @@ module Etunnel
       m = JSON.parse(payload)
       if m['type'] == 'welcome'
         url = m['url']
+        hostname = m['hostname']
         resume_token = m['resumeToken'].to_s
         break
       elsif m['type'] == 'error'
@@ -146,12 +305,23 @@ module Etunnel
     end
 
     streams = {}
-    closed = false
+    # #417-E27 (P0, Ruby 4.0): the tunnel used to be an Object.new with three
+    # define_singleton_method blocks closing over locals. On Ruby 4.0 a
+    # block handed to define_singleton_method runs with the receiver as
+    # self and bare locals inside it (url, ws) resolve as method calls on
+    # that receiver - so `url` re-entered the getter we were defining:
+    # `stack level too deep` at the first tunnel.url read, same hazard for
+    # close's `ws`. Replaced with a plain class whose constructor captures
+    # the values: deterministic closure semantics on every Ruby version.
+    tunnel = Tunnel.new(url, hostname, resume_token, ws, on_close: on_close, on_log: on_log)
 
     Thread.new do
       loop do
         kind, payload = queue.pop
-        break if kind == :close
+        if kind == :close # socket gone (our close, the server's, or a drop)
+          tunnel.mark_closed(tunnel.close_reason || 'read closed')
+          break
+        end
 
         if kind == :text
           m = JSON.parse(payload)
@@ -161,7 +331,7 @@ module Etunnel
           when 'ping'
             ws.send(JSON.generate({ type: 'pong', ts: m['ts'] || 0 }))
           when 'bye'
-            closed = true
+            tunnel.mark_closed(m['reason'].to_s)
             ws.close
             break
           end
@@ -191,16 +361,13 @@ module Etunnel
       end
     end
 
-    # #417-E27 (P0, Ruby 4.0): the tunnel used to be an Object.new with three
-    # define_singleton_method blocks closing over locals. On Ruby 4.0 a
-    # block handed to define_singleton_method runs with the receiver as
-    # self and bare locals inside it (url, ws) resolve as method calls on
-    # that receiver - so `url` re-entered the getter we were defining:
-    # `stack level too deep` at the first tunnel.url read, same hazard for
-    # close's `ws`. Replaced with a plain class whose constructor captures
-    # the values: deterministic closure semantics on every Ruby version.
-    Tunnel.new(url, resume_token, ws)
+    # Edge liveness probe on its own thread (PROTOCOL.md 3a); a slow probe - up
+    # to EDGE_PROBE_TIMEOUT - must never delay a request or a pong.
+    Thread.new { edge_probe_loop(tunnel, interval, edge_base) } if interval >= 0
+
+    tunnel
   end
+
 
   # Themed 502 page shown when the local app is down (same HTML as the other SDKs).
   def self.local_error_page(error)
@@ -269,6 +436,10 @@ module Etunnel
     method = req['method'] || 'GET'
     path = req['path'] || '/'
     headers = (req['headers'] || {}).reject { |k, _| HOP.include?(k.downcase) }
+    # Go parity (sdk/stream.go): the local app should see its public host.
+    # Net::HTTP lets the caller set Host, so the request's Host is the
+    # X-Forwarded-Host the server attached (X-Forwarded-Host is kept too).
+    xfh = headers.find { |k, _| k.downcase == 'x-forwarded-host' }
 
     # Runs on its own worker thread (see the reader loop); no inner
     # Thread.new{}.value needed - that would just re-block the caller.
@@ -277,6 +448,7 @@ module Etunnel
       http.open_timeout = 10
       klass = Net::HTTP.const_get(method.capitalize)
       r = klass.new(path, headers.to_h { |k, v| [k, Array(v).first] })
+      r['Host'] = Array(xfh[1]).first.to_s if xfh && !Array(xfh[1]).first.to_s.empty?
       r.body = body unless method == 'GET' || method == 'HEAD'
       resp = http.request(r)
       [resp.code.to_i, resp.each_header.reject { |k, _| HOP.include?(k) }.to_h, resp.body || '']
@@ -302,6 +474,14 @@ def Etunnel.main(argv = ARGV)
   token = ENV['ETUNNEL_TOKEN']
   subdomain = ENV['ETUNNEL_SUBDOMAIN']
   reconnect = ENV['ETUNNEL_RECONNECT'] != '0'
+  # Edge liveness probe (PROTOCOL.md 3a): interval in seconds (0 = 60, negative = off).
+  edge_probe_url = ENV['ETUNNEL_EDGE_PROBE_URL']
+  edge_probe_interval = begin
+    v = ENV['ETUNNEL_EDGE_PROBE_INTERVAL'].to_s.strip
+    v.empty? ? nil : Float(v)
+  rescue ArgumentError
+    nil
+  end
 
   $stdout.sync = true
   stopped = false
@@ -327,7 +507,8 @@ def Etunnel.main(argv = ARGV)
     # with the websocket: watch it for the disconnect signal.
     before = Thread.list
     begin
-      tunnel = Etunnel.connect(server, local, token: token, subdomain: subdomain, resume: resume)
+      tunnel = Etunnel.connect(server, local, token: token, subdomain: subdomain, resume: resume,
+                                edge_probe_url: edge_probe_url, edge_probe_interval: edge_probe_interval)
       resume = tunnel.resume_token if tunnel.respond_to?(:resume_token) && !tunnel.resume_token.empty?
     rescue StandardError => e
       warn(e.message.start_with?('etunnel:') ? e.message : "etunnel: #{e}")

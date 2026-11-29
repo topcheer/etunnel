@@ -19,11 +19,27 @@ use JSON::PP;
 use URI;
 use Errno qw(EAGAIN EWOULDBLOCK);
 use Time::HiRes qw(time);
+use HTTP::Tiny; # core: the edge probe's HTTP client (honours http_proxy/https_proxy/no_proxy)
 
 my $MAXP = 32768;
 my $JSON = JSON::PP->new->utf8;
 my $DEBUG = $ENV{ETUNNEL_DEBUG} ? 1 : 0;
 sub dbg { print STDERR @_ if $DEBUG }
+
+# --- edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity) ------------
+# ping/pong only proves the control socket is alive; the public hostname can stop
+# routing while the socket stays up. The SDK probes its own URL periodically and
+# makes the result observable ($t->{edge_state}->(), on_log), closing the tunnel
+# only when the edge itself says it no longer knows the hostname.
+my $EDGE_HEALTH_PATH = '/.well-known/etunnel-health';
+# EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it - a
+# captive portal, a transparent proxy's error page - is "unreachable", not "lost".
+my $EDGE_HEADER = 'X-Etunnel-Edge';
+my $EDGE_PROBE_INTERVAL = 60.0;      # edge_probe_interval in SECONDS, 0 = this
+my $EDGE_PROBE_TIMEOUT = 10.0;       # bounds one probe request
+my $EDGE_PROBE_FIRST_DELAY = 3.0;    # caps the wait before the very first probe
+my $EDGE_PROBE_FAIL_LOG_EVERY = 300.0; # "edge still unreachable" cadence after the transition line
+my $EDGE_LOST_THRESHOLD = 2;         # consecutive marked 404s that close the tunnel
 
 # --- WebSocket client --------------------------------------------------------
 
@@ -160,14 +176,23 @@ sub local_request {
     my %skip = map { lc($_) => 1 } qw(connection transfer-encoding keep-alive
         upgrade proxy-connection te trailer content-length host);
     my @hdrs;
+    my $xfh;
     for my $k (sort keys %$headers) {
+        if (lc $k eq 'x-forwarded-host' && !defined $xfh) {
+            my $v = $headers->{$k};
+            $xfh = ref $v eq 'ARRAY' ? $v->[0] : $v;
+        }
         next if $skip{lc $k};
         my $v = $headers->{$k};
         if (ref $v eq 'ARRAY') { push @hdrs, "$k: $_" for @$v; }
         else { push @hdrs, "$k: $v"; }
     }
+    # Go parity (sdk/stream.go): the local app should see its public host. The
+    # request line is ours, so Host is the X-Forwarded-Host the server attached
+    # (X-Forwarded-Host itself is forwarded unchanged).
+    my $host_hdr = (defined $xfh && length $xfh) ? $xfh : "$host:$port";
     my $cl = length($body || '');
-    my $req = "$method $path HTTP/1.1\r\nHost: $host:$port\r\n"
+    my $req = "$method $path HTTP/1.1\r\nHost: $host_hdr\r\n"
         . join("\r\n", @hdrs) . "\r\n"
         . "Content-Length: $cl\r\nConnection: close\r\n\r\n" . ($body || '');
     my $sock = IO::Socket::INET->new(PeerHost => $host, PeerPort => $port, Proto => 'tcp')
@@ -269,6 +294,44 @@ sub normalize_routes {
     return [sort { length($b->{prefix}) <=> length($a->{prefix}) } @out];
 }
 
+# edge_probe_interval: undef/''/0 = EDGE_PROBE_INTERVAL, negative = disabled, otherwise seconds.
+sub edge_interval {
+    my ($v) = @_;
+    return $EDGE_PROBE_INTERVAL unless defined $v && $v ne '' && $v =~ /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/;
+    my $f = $v + 0;
+    return $f == 0 ? $EDGE_PROBE_INTERVAL : $f;
+}
+
+# One edge probe, classified per PROTOCOL.md 3a. Returns ($state, $lost, $err);
+# $lost is true only for a marked 404 from the edge. HTTP::Tiny (core) honours
+# http_proxy / https_proxy / no_proxy from the environment - never the local path.
+sub edge_probe {
+    my ($url, $hostname, $override) = @_;
+    my $ua = HTTP::Tiny->new(timeout => $EDGE_PROBE_TIMEOUT, verify_SSL => 1, max_redirect => 0);
+    my %headers = ('Accept' => 'application/json', 'Cache-Control' => 'no-store',
+                   'User-Agent' => "etunnel-edge-probe/$VERSION");
+    if ($override) {
+        # Dial the override, but ask for the tunnel's own hostname: the edge
+        # routes (and vouches) by Host, not by IP.
+        $headers{Host} = $hostname;
+    }
+    my $resp = $ua->get($url, \%headers);
+    if (($resp->{status} // 599) == 599) { # HTTP::Tiny's "internal exception" pseudo-status
+        my $msg = $resp->{content} // 'request failed';
+        $msg =~ s/\s+\z//;
+        return ('unreachable', 0, "etunnel: edge probe: $msg");
+    }
+    my $status = ($resp->{status} // 0) + 0;
+    my $mark = $resp->{headers}{'x-etunnel-edge'}; # HTTP::Tiny lower-cases header names
+    my $marked = defined $mark && $mark ne '';
+    if (!$marked) {
+        return ('unreachable', 0, "etunnel: edge probe: $hostname answered $status without $EDGE_HEADER (not an etunnel edge)");
+    }
+    return ('ok', 0, '') if $status == 200;
+    return ('unknown', 1, "etunnel: edge probe: $hostname: edge reports no tunnel for this hostname") if $status == 404;
+    return ('unreachable', 0, "etunnel: edge probe: $hostname: unexpected status $status");
+}
+
 # returns (addr, path) on hit, () when nothing matches
 sub route_for {
     my ($routes, $pq) = @_;
@@ -312,8 +375,29 @@ sub etunnel_connect {
         if ($m->{type} eq 'welcome') { $info = $m; last; }
         if ($m->{type} eq 'error') { die "etunnel: $m->{code}: $m->{message}\n"; }
     }
+    my $hostname = $info->{hostname} // '';
+    # Edge liveness probe options (PROTOCOL.md 3a); logging goes to opts->{on_log}
+    # (or onLog) when given, stderr otherwise - like the CLI's own "etunnel: ..." lines.
+    my $edge_base = $opts->{edge_probe_url} // $opts->{edgeProbeUrl} // '';
+    $edge_base =~ s{/+\z}{};
+    my $edge_every = edge_interval($opts->{edge_probe_interval} // $opts->{edgeProbeInterval});
+    # syswrite, not print: the probe runs on a detached thread whose buffered STDERR
+    # is discarded when the main thread exits, so a plain print could be lost.
+    my $log = $opts->{on_log} || $opts->{onLog} || sub {
+        syswrite(STDERR, "etunnel: $_[0]\n");
+    };
     my %streams;
-    my %state : shared = (closed => 0);
+    my %state : shared = (closed => 0, edge_state => 'unknown', close_reason => '');
+
+    # Single teardown path: our close(), a server bye, a dropped socket and the
+    # edge probe ("edge lost tunnel") all end here, so no thread outlives the socket.
+    my $close_tunnel = sub {
+        my ($reason) = @_;
+        $reason //= 'client closed';
+        { lock(%state); return if $state{closed}; $state{closed} = 1; $state{close_reason} = $reason; }
+        eval { ws_send_text($ws, $JSON->encode({ type => 'bye', reason => $reason })) };
+        close $ws->{sock};
+    };
 
     threads->create(sub {
         $SIG{PIPE} = 'IGNORE';
@@ -330,7 +414,7 @@ sub etunnel_connect {
                 } elsif ($type eq 'ping') {
                     eval { ws_send_text($ws, $JSON->encode({ type => 'pong', ts => $m->{ts} // 0 })) };
                 } elsif ($type eq 'bye') {
-                    $state{closed} = 1;
+                    { lock(%state); $state{closed} = 1; $state{close_reason} = $m->{reason} if defined $m->{reason} && $state{close_reason} eq ''; }
                     last;
                 }
             } else {
@@ -390,19 +474,60 @@ sub etunnel_connect {
                 }
             }
         }
-        $state{closed} = 1;
+        # socket gone (our close, the server's, or a drop): the probe thread watches this flag
+        { lock(%state); $state{closed} = 1; $state{close_reason} = 'read closed' if $state{close_reason} eq ''; }
         close $ws->{sock};
     })->detach;
 
+    # Edge liveness probe on its own thread (PROTOCOL.md 3a): a slow probe - up to
+    # EDGE_PROBE_TIMEOUT - must never delay a request or a pong. Exits with the tunnel.
+    if ($edge_every >= 0) {
+        my $probe_url = ($edge_base ne '' ? $edge_base : $info->{url}) . $EDGE_HEALTH_PATH;
+        my $probe_host = $hostname;
+        my $probe_override = $edge_base ne '' ? 1 : 0;
+        threads->create(sub {
+            $SIG{PIPE} = 'IGNORE';
+            my $delay = $edge_every < $EDGE_PROBE_FIRST_DELAY ? $edge_every : $EDGE_PROBE_FIRST_DELAY;
+            my $lost = 0;
+            my $last_fail = 0;
+            while (!$state{closed}) {
+                my $deadline = time() + $delay;
+                select(undef, undef, undef, 0.05) while !$state{closed} && time() < $deadline;
+                last if $state{closed};
+                $delay = $edge_every;
+                my ($st, $lost_now, $err) = edge_probe($probe_url, $probe_host, $probe_override);
+                last if $state{closed}; # torn down while the probe was in flight
+                $lost = $lost_now ? $lost + 1 : 0;
+                my $prev = $state{edge_state};
+                if ($st ne $prev) {
+                    { lock(%state); $state{edge_state} = $st; }
+                    if ($st eq 'ok') { $log->("edge reachable: $probe_host routes to this tunnel"); }
+                    elsif ($st eq 'unreachable') {
+                        $log->("edge unreachable: $err (the public URL may not work from this host; tunnel kept)");
+                        $last_fail = time();
+                    }
+                } elsif ($st eq 'unreachable' && time() - $last_fail >= $EDGE_PROBE_FAIL_LOG_EVERY) {
+                    $log->("edge still unreachable: $err");
+                    $last_fail = time();
+                }
+                if ($lost >= $EDGE_LOST_THRESHOLD) {
+                    $log->("edge does not know this tunnel ($lost consecutive probes): closing so a reconnect re-lands it");
+                    $close_tunnel->('edge lost tunnel');
+                    last;
+                }
+            }
+        })->detach;
+    }
+
     return {
         url => $info->{url},
+        hostname => $hostname,
         resumeToken => ($info->{resumeToken} // ''),
         state => \%state,
-        close => sub {
-            return if $state{closed};
-            eval { ws_send_text($ws, $JSON->encode({ type => 'bye', reason => 'client closed' })) };
-            close $ws->{sock};
-        },
+        # last edge probe result: 'unknown' | 'ok' | 'unreachable' (live, thread-safe)
+        edge_state => sub { lock(%state); return $state{edge_state}; },
+        close_reason => sub { lock(%state); return $state{close_reason}; },
+        close => $close_tunnel,
     };
 }
 
@@ -437,10 +562,13 @@ my $nap = sub {
 my $attempt = 0;
 my $resume = ''; # server-signed token: reclaim the same subdomain on reconnect
 while (!$stopped) {
+    my $edge_interval_env = $ENV{ETUNNEL_EDGE_PROBE_INTERVAL}; # seconds (0 = 60, negative = off)
     my $t = eval {
         etunnel_connect($server, $local, {
             token => $ENV{ETUNNEL_TOKEN}, subdomain => $ENV{ETUNNEL_SUBDOMAIN},
             resume => $resume,
+            edge_probe_url => $ENV{ETUNNEL_EDGE_PROBE_URL},
+            (defined $edge_interval_env && $edge_interval_env ne '' ? (edge_probe_interval => $edge_interval_env) : ()),
         });
     };
     if (!$t) {
