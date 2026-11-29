@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.55 — 2026-11-29
+
+- **feat (server)**: the client version gate now allows an SDK to lag **10** patches behind the server instead of 5 (`-client-version-lag` default, env `ETUNNEL_CLIENT_VERSION_LAG`; `-1` still disables). With several releases a day, 5 already rejected the previous release's SDKs (1.7.54 → floor 1.7.49); 10 keeps the last ten patches working (1.7.55 → floor 1.7.45). Docs updated; tests pin the default (PR #451)
+
 ## v1.7.54 — 2026-11-29
 
 - **fix (java)**: the Maven Central publish of v1.7.53 failed on a javadoc error (`malformed HTML` - an unescaped `<welcome.hostname>` in a doc comment added in #449); every other registry published v1.7.53 normally. No code change. `make verify` now runs `javadoc -Xdoclint:all` so a doc comment can never fail the Maven Central publish again (PR #450)

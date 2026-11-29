@@ -70,7 +70,7 @@ interface EdgeProbeResult {
 
 /** SDK version reported in `hello.version`. Stamped from the repository
  * VERSION by scripts/bump-release.py (MANIFESTS entry below). */
-export const VERSION = '1.7.54';
+export const VERSION = '1.7.55';
 
 export interface Route {
   prefix: string;

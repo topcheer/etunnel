@@ -8,7 +8,7 @@
 --      ETUNNEL_EDGE_PROBE_URL / ETUNNEL_EDGE_PROBE_INTERVAL (edge liveness probe,
 --      PROTOCOL.md 3a)
 
-local VERSION = "1.7.54" -- reported in hello.version (stamped by scripts/bump-release.py)
+local VERSION = "1.7.55" -- reported in hello.version (stamped by scripts/bump-release.py)
 local MAXP = 32768
 
 -- Edge liveness probe (PROTOCOL.md 3a; Go sdk/edge.go parity): ping/pong only

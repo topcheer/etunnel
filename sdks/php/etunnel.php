@@ -17,7 +17,7 @@ const MAXP = 32768;
 final class Etunnel
 {
     /** SDK version reported in hello.version (stamped by scripts/bump-release.py). */
-    public const VERSION = '1.7.54';
+    public const VERSION = '1.7.55';
 
     /** Edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity): ping/pong only
      * proves the control socket is alive; the public hostname can stop routing while
