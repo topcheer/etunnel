@@ -12,7 +12,10 @@ EDGE_TMP=$(mktemp -d /tmp/et-edge.XXXXXX)
 EDGE_CTRL="$EDGE_TMP/ctrl"; EDGE_HITS="$EDGE_TMP/hits"; : > "$EDGE_CTRL"; : > "$EDGE_HITS"
 edge_start() {
   (cd "$EDGE_REPO" && go build -o "$EDGE_TMP/wssH" ./sdks/testtools/wssserver) || { echo "FAIL: fixture build"; exit 1; }
-  (cd "$EDGE_REPO" && ETUNNEL_FIXTURE_EDGE_CTRL="$EDGE_CTRL" ETUNNEL_FIXTURE_EDGE_HITS="$EDGE_HITS" "$EDGE_TMP/wssH" -listen 127.0.0.1:0 -plain -edge > "$EDGE_TMP/out" 2>/dev/null) &
+  # Run the binary directly (not inside a subshell) so $! is the fixture pid
+  # and edge_stop actually kills it - a subshell pid left 140+ fixtures alive
+  # after one test run.
+  ETUNNEL_FIXTURE_EDGE_CTRL="$EDGE_CTRL" ETUNNEL_FIXTURE_EDGE_HITS="$EDGE_HITS" "$EDGE_TMP/wssH" -listen 127.0.0.1:0 -plain -edge > "$EDGE_TMP/out" 2>/dev/null &
   EDGE_PID=$!
   for _ in $(seq 40); do [ "$(wc -l < "$EDGE_TMP/out" 2>/dev/null || echo 0)" -ge 2 ] && break; sleep 0.25; done
   EDGE_WS="ws://$(sed -n 1p "$EDGE_TMP/out")"
