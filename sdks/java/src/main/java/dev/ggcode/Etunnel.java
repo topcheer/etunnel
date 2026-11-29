@@ -109,7 +109,7 @@ public class Etunnel {
          *  Only needed for self-hosted edges reachable under another name.
          *  java.net.http forbids setting Host on the request builder (restricted
          *  header), so an override is probed under its own host name - unlike the
-         *  Go SDK, which sends Host: <welcome.hostname>. */
+         *  Go SDK, which sends {@code Host: <welcome.hostname>}. */
         public String edgeProbeUrl;
     }
 
