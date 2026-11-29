@@ -75,7 +75,8 @@ Etunnel.close(t)                  # sends bye and tears down the connection
 
 Options (`Etunnel.start_link/1`): `server:` (required), `local:` (port or
 `"host:port"`; omit when `routes:` is given), `token:`, `subdomain:`, `resume:`,
-`routes:` (see below), `tls_verify:`.
+`routes:` (see below), `tls_verify:`, `edge_probe_url:`, `edge_probe_interval:`
+(edge liveness, see below).
 
 `Etunnel.url/1` waits up to 10s for the welcome frame and returns the URL, or
 `{:error, reason}` — including the structured `{code, message}` of a server
@@ -84,6 +85,36 @@ error frame, which also stops the tunnel process. Reconnecting with the
 
 TLS verifies the peer against the OS CA store by default (`verify_peer` +
 SNI). Pass `tls_verify: :verify_none` only for throwaway self-signed servers.
+
+**Edge liveness probe.** `ping`/`pong` only proves the control socket is
+alive; the public hostname can stop routing while the socket stays up
+(PROTOCOL.md 3a). Every tunnel GETs `<url>/.well-known/etunnel-health` every
+60 s (first probe after 3 s, 10 s timeout, through `:httpc`'s default profile -
+not the local replay transport) and `Etunnel.edge_state(t)` returns `:unknown`,
+`:ok` or `:unreachable`; transitions are logged to stderr (`edge reachable:
+<host> routes to this tunnel`, `edge unreachable: ... (the public URL may not
+work from this host; tunnel kept)`, then at most every 5 min `edge still
+unreachable: ...`). Only when the edge itself answers `404` twice in a row does
+the tunnel send `bye` with reason `"edge lost tunnel"`, deliver
+`{:etunnel_closed, "edge lost tunnel"}` to the `start_link` caller and exit
+with that reason, so a supervisor reconnects and re-lands the subdomain.
+Options: `edge_probe_url: "https://edge.internal:8443"` (dial that base URL
+instead, still sending `host: <welcome.hostname>` - the edge routes by Host)
+and `edge_probe_interval: 30_000` (ms; `0` = 60 s default, negative = disabled).
+
+Replayed requests carry the visitor's public host in `host` (restored from
+`X-Forwarded-Host`, which is kept too - Go SDK parity), so absolute URLs and
+Origin/Host same-origin checks work behind the tunnel.
+
+Tests: `mix test` (unit + route suites; the `:edge_probe`-tagged fixture tests
+are excluded from a plain `mix test`) and `sh tests/edge_probe.sh` (mix compile
+gate + cases 1-4 of `sdks/testtools/EDGE_PROBE.md` against the shared Go
+fake-edge fixture - needs go).
+
+```sh
+cd sdks/elixir && sh tests/edge_probe.sh
+#   PASS: sdks/elixir edge probe: mix compile gate + cases 1-4 (4/4)
+```
 
 ## Environment variables
 

@@ -114,6 +114,23 @@ forever (#283-3). For long-lived tunnels run the supervisor from a
 long-running task / continuous task so the system does not freeze the
 background ability.
 
+### Edge liveness probe
+
+`ping`/`pong` only proves the control socket is alive; the public hostname can
+stop routing while the socket stays up (PROTOCOL.md 3a). Every tunnel therefore
+GETs `<url>/.well-known/etunnel-health` every 60 s (first probe after 3 s, 10 s
+timeout, through `@ohos.net.http` with default options - not the local replay
+client) and exposes the result as `tunnel.edgeState()`
+(`'unknown' | 'ok' | 'unreachable'`), logging transitions on `console.warn`:
+`edge reachable: <host> routes to this tunnel`, `edge unreachable: ... (the
+public URL may not work from this host; tunnel kept)` (then at most every 5 min
+`edge still unreachable: ...`). Only when the edge itself answers `404` twice in
+a row does the SDK send `bye` with reason `edge lost tunnel` and close
+(`onClose('edge lost tunnel')`), so a reconnect supervisor re-lands the
+subdomain. Options: `edgeProbeUrl: 'https://edge.internal:8443'` (dial that base
+URL instead, still sending `Host: <welcome.hostname>` - best effort, see Limits)
+and `edgeProbeInterval: 30000` (ms; `0`/unset = 60 s, negative = probe disabled).
+
 ### Environment variables
 
 HarmonyOS apps have no process environment, so the cross-SDK `ETUNNEL_*`
@@ -169,9 +186,14 @@ Signatures as exported from `Etunnel.ets`:
 ```ts
 export interface Route   { prefix: string; addr: string; strip?: boolean }
 export interface Options { routes?: Route[]; token?: string; subdomain?: string; client?: string;
-                           resume?: string; onClose?: (reason: string) => void; welcomeTimeoutMs?: number }
+                           resume?: string; onClose?: (reason: string) => void; welcomeTimeoutMs?: number;
+                           edgeProbeUrl?: string; edgeProbeInterval?: number }
 export interface Tunnel  { url: string; hostname: string; subdomain: string; resumeToken: string;
-                           plan: string; close(reason?: string): void }
+                           plan: string; edgeState(): EdgeState; close(reason?: string): void }
+export type EdgeState = 'unknown' | 'ok' | 'unreachable'      // result of the most recent edge probe (PROTOCOL.md 3a)
+export const EDGE_HEALTH_PATH = '/.well-known/etunnel-health'
+export const EDGE_HEADER = 'X-Etunnel-Edge'
+export const DEFAULT_EDGE_PROBE_INTERVAL = 60 * 1000
 export function connect(server: string, local: string, opts: Options = {}): Promise<Tunnel>
 export function startSupervise(server: string, local: string, opts: Options = {}): SupervisorHandle
 export interface SupervisorHandle { stop(): void; done: Promise<void> }
@@ -273,6 +295,12 @@ hvigorw assembleHar
 sh sdks/harmonyos/tests/run.sh
 #   PASS: hello.version == 1.7.39 (fixture: HELLO_VERSION_OK 1.7.39)
 #   PASS: client_outdated -> ServerError(code=client_outdated), message verbatim, supervisor stopped
+
+# edge liveness probe (PROTOCOL.md 3a): structure checks on Etunnel.ets, the same
+# strict tsc compile gate, then tests/edge_probe.test.js cases 1-4 of
+# sdks/testtools/EDGE_PROBE.md against the Go fake-edge fixture (node >= 22, tsc, go).
+sh sdks/harmonyos/tests/edge_probe.sh
+#   PASS: sdks/harmonyos edge probe: tsc compile gate + cases 1-4 (4/4)
 ```
 
 `tests/run.sh` was run locally (tsc 6.0.2, Node 26: both cases PASS) - the
@@ -293,6 +321,13 @@ syntax, no object spread, explicit interfaces for all wire messages,
   commas cannot round-trip (#283-5, documented limitation).
 - HTTP methods are passed through verbatim (PROPFIND/REPORT/custom verbs are
   forwarded as-is, never rewritten to GET; #283-2).
+- Host header parity (Go SDK puts the visitor's public host back into `Host`
+  of the local replay): whether `@ohos.net.http` honours a `Host` entry in
+  `HttpRequestOptions.header` is undocumented and could not be verified without
+  a device - the SDK sets it from `X-Forwarded-Host` (which is always kept)
+  best effort, but apps must read `X-Forwarded-Host` to know their public host.
+- The edge probe's `edgeProbeUrl` override sends `Host: <welcome.hostname>` the
+  same way (best effort); the default probe (no override) needs no Host header.
 
 ## License
 
