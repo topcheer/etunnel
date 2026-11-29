@@ -8,7 +8,10 @@
  * Run:
  *   ETUNNEL_SERVER=wss://t.etun.uk/tunnel ./etunnel 3000
  * Env: ETUNNEL_SERVER, ETUNNEL_LOCAL, ETUNNEL_TOKEN, ETUNNEL_SUBDOMAIN;
- *      ETUNNEL_RECONNECT=0 disables the reconnect supervisor.
+ *      ETUNNEL_RECONNECT=0 disables the reconnect supervisor;
+ *      ETUNNEL_EDGE_PROBE_URL / ETUNNEL_EDGE_PROBE_INTERVAL configure the
+ *      edge liveness probe (PROTOCOL.md 3a): the probe GETs the tunnel's own
+ *      URL + /.well-known/etunnel-health; et_edge_state() exposes the result.
  */
 #include <libwebsockets.h>
 #include <curl/curl.h>
@@ -16,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <signal.h>
 #include <ctype.h>
@@ -69,6 +74,14 @@ static const char ERR_PAGE_B[] =
 static char g_resume[512]; /* server-signed token: reclaim the subdomain on reconnect */
 static int g_local_port = 3000;
 static volatile sig_atomic_t g_stop = 0;
+
+/* edge liveness probe settings (PROTOCOL.md 3a): ETUNNEL_EDGE_PROBE_URL
+ * overrides the probe base URL ("" = the tunnel's public URL),
+ * ETUNNEL_EDGE_PROBE_INTERVAL is seconds (0 = 60s default, negative =
+ * disabled). The probe thread itself is per connection, see below. */
+static char g_edge_base[512];
+static long g_edge_interval_ms = 60000;
+static int g_edge_probe_enabled = 1;
 
 /* SDK version reported in hello.version. Stamped from VERSION by
  * scripts/bump-release.py (MANIFESTS entry below); -DETUNNEL_VERSION=..
@@ -199,6 +212,7 @@ typedef struct {
     uint32_t sid;          /* owning stream id: detects slot collisions (#48) */
     char method[16];
     char path[2048];
+    char fwd_host[256];    /* X-Forwarded-Host from the server: the local app's public host */
     unsigned char *body;
     size_t body_len;
 } stream_buf_t;
@@ -313,6 +327,14 @@ static void outq_drop(void) {
     pthread_mutex_unlock(&g_out_mtx);
 }
 
+/* 1 when nothing is queued. */
+static int outq_empty(void) {
+    pthread_mutex_lock(&g_out_mtx);
+    int empty = g_out_head == NULL;
+    pthread_mutex_unlock(&g_out_mtx);
+    return empty;
+}
+
 /* ---- wire frames ------------------------------------------------------------
  * All sends enqueue for the service loop; none touch the wsi directly. */
 
@@ -359,6 +381,7 @@ typedef struct {
     uint32_t sid;
     char method[16];
     char path[2048];
+    char fwd_host[256];
     unsigned char *body;
     size_t body_len;
     int local_port;
@@ -369,6 +392,7 @@ static void *serve_thread(void *arg) {
     CURL *curl = curl_easy_init();
     grow_t hdr = {0}, body = {0};
     long status = 502;
+    struct curl_slist *req_hdrs = NULL;
 
     char url[2300];
     if (g_nroutes > 0) {
@@ -387,6 +411,19 @@ static void *serve_thread(void *arg) {
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, a->method);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    /* Host header parity with the Go SDK (sdk/stream.go): the local app sees
+     * its public host (X-Forwarded-Host from the server) as Host, so absolute
+     * URLs and Origin/Host same-origin checks work through the tunnel; the
+     * X-Forwarded-Host header itself is forwarded too. libcurl replaces its
+     * own Host with a custom "Host:" header. */
+    if (a->fwd_host[0]) {
+        char h[280];
+        snprintf(h, sizeof(h), "Host: %s", a->fwd_host);
+        req_hdrs = curl_slist_append(req_hdrs, h);
+        snprintf(h, sizeof(h), "X-Forwarded-Host: %s", a->fwd_host);
+        req_hdrs = curl_slist_append(req_hdrs, h);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_hdrs);
+    }
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, grow_cb);
@@ -422,6 +459,7 @@ static void *serve_thread(void *arg) {
         hdr.data = strdup("Content-Type: text/html; charset=utf-8\r\n");
     }
     curl_easy_cleanup(curl);
+    curl_slist_free_all(req_hdrs);
 
     /* res json with headers from raw header block */
     json_object *hdrs = json_object_new_object();
@@ -462,6 +500,249 @@ static void *serve_thread(void *arg) {
 
     free(hdr.data); free(body.data); free(a->body); free(a);
     return NULL;
+}
+
+/* ---- edge liveness probe (PROTOCOL.md 3a; Go sdk/edge.go parity) -------------
+ * ping/pong only proves the control socket is alive - the public hostname
+ * can stop routing while the socket stays up. The probe thread GETs the
+ * tunnel's own URL + ET_EDGE_HEALTH_PATH on the host's default network path
+ * (libcurl defaults, environment proxies honoured), classifies the answer
+ * and makes it observable (et_edge_state()). Only the edge itself saying it
+ * no longer knows the hostname closes the tunnel, so a reconnect re-lands it. */
+
+#define ET_EDGE_HEALTH_PATH "/.well-known/etunnel-health"
+#define ET_EDGE_HEADER "X-Etunnel-Edge"
+#define ET_EDGE_LOST_REASON "edge lost tunnel"
+#define ET_EDGE_LOST_THRESHOLD 2          /* consecutive "tunnel unknown" answers */
+#define ET_EDGE_FAIL_LOG_EVERY_MS (5L * 60 * 1000)
+
+static long long now_ms(void);
+
+/* What the most recent edge probe established about the public hostname. */
+typedef enum et_edge_state {
+    ET_EDGE_UNKNOWN = 0,     /* no probe has completed yet (fresh tunnel / disabled) */
+    ET_EDGE_OK = 1,          /* the edge answered for this tunnel's hostname */
+    ET_EDGE_UNREACHABLE = 2  /* not reachable from this host; the tunnel stays up */
+} et_edge_state_t;
+
+static _Atomic int g_edge_state = ET_EDGE_UNKNOWN;
+static char g_edge_hostname[256];
+static pthread_t g_edge_th;
+static int g_edge_th_started = 0;
+static volatile sig_atomic_t g_edge_stop = 0;            /* set by the supervisor when the connection ends */
+static volatile sig_atomic_t g_edge_close_after_flush = 0; /* probe asked for a close; drop after the bye is flushed */
+
+/* et_edge_state returns the result of the most recent edge probe for the
+ * current tunnel (ET_EDGE_UNKNOWN while no tunnel is up). */
+et_edge_state_t et_edge_state(void) {
+    return (et_edge_state_t) atomic_load(&g_edge_state);
+}
+
+/* et_edge_state_str renders an et_edge_state_t as "unknown"|"ok"|"unreachable". */
+const char *et_edge_state_str(et_edge_state_t s) {
+    switch (s) {
+    case ET_EDGE_OK: return "ok";
+    case ET_EDGE_UNREACHABLE: return "unreachable";
+    default: return "unknown";
+    }
+}
+
+typedef struct {
+    long status;
+    int marked;
+    char err[256];
+} edge_result;
+
+typedef struct {
+    char url[1024];      /* public URL from welcome */
+    char hostname[256];  /* welcome.hostname: what the edge routes by */
+    char base[512];      /* override base URL ("" = url) */
+    long interval_ms;
+} edge_probe_args;
+
+static size_t edge_discard_cb(char *p, size_t s, size_t n, void *u) {
+    (void) p; (void) u;
+    return s * n;
+}
+
+typedef struct { int marked; } edge_hdr_ctx;
+
+static size_t edge_header_cb(char *p, size_t s, size_t n, void *u) {
+    edge_hdr_ctx *c = u;
+    size_t len = s * n;
+    if (len > sizeof(ET_EDGE_HEADER) && !strncasecmp(p, ET_EDGE_HEADER ":", sizeof(ET_EDGE_HEADER))) c->marked = 1;
+    return len;
+}
+
+/* Non-zero aborts the transfer: a probe in flight when the tunnel closes
+ * must not hold up the supervisor's pthread_join for the whole timeout. */
+static int edge_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                            curl_off_t ultotal, curl_off_t ulnow) {
+    (void) clientp; (void) dltotal; (void) dlnow; (void) ultotal; (void) ulnow;
+    return g_edge_stop ? 1 : 0;
+}
+
+/* One probe. Returns 0 when an HTTP answer arrived (status/marked filled),
+ * -1 on a transport error (err filled). */
+static int edge_probe_once(const char *url, const char *host_override, edge_result *r) {
+    CURL *c = curl_easy_init();
+    if (!c) { snprintf(r->err, sizeof(r->err), "curl init failed"); return -1; }
+    struct curl_slist *hdrs = NULL;
+    char buf[320];
+    hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    hdrs = curl_slist_append(hdrs, "Cache-Control: no-store");
+    snprintf(buf, sizeof(buf), "User-Agent: etunnel-edge-probe/%s", ETUNNEL_VERSION);
+    hdrs = curl_slist_append(hdrs, buf);
+    if (host_override && *host_override) {
+        /* Dial the override, but ask for the tunnel's own hostname: the edge
+         * routes (and vouches) by Host, not by IP. */
+        snprintf(buf, sizeof(buf), "Host: %s", host_override);
+        hdrs = curl_slist_append(hdrs, buf);
+    }
+    edge_hdr_ctx hc = {0};
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, edge_progress_cb);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, edge_discard_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, edge_header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    r->status = status;
+    r->marked = hc.marked;
+    if (rc != CURLE_OK) {
+        snprintf(r->err, sizeof(r->err), "%s", curl_easy_strerror(rc));
+        return -1;
+    }
+    return 0;
+}
+
+/* Probe loop: first probe after min(interval, 3s), then every interval, until
+ * the tunnel closes. Mirrors Go's edgeProbeLoop: marked 200 = ok; marked 404
+ * counts towards the lost threshold (state untouched); anything else is
+ * unreachable - logged on transition, then at most every 5 min - and the
+ * tunnel is kept. */
+static void *edge_probe_thread(void *arg) {
+    edge_probe_args *a = arg;
+    char target[1536];
+    snprintf(target, sizeof(target), "%s%s", a->base[0] ? a->base : a->url, ET_EDGE_HEALTH_PATH);
+    const char *host_override = a->base[0] ? a->hostname : NULL;
+    long delay = a->interval_ms < 3000 ? a->interval_ms : 3000;
+    int lost = 0;
+    long long last_fail_log = 0;
+    et_edge_state_t state = ET_EDGE_UNKNOWN;
+    while (!g_edge_stop) {
+        for (long slept = 0; slept < delay && !g_edge_stop; ) {  /* sliced: stop-responsive */
+            struct timespec ts;
+            long slice = delay - slept > 100 ? 100 : delay - slept;
+            ts.tv_sec = slice / 1000;
+            ts.tv_nsec = (slice % 1000) * 1000000L;
+            nanosleep(&ts, NULL);
+            slept += slice;
+        }
+        if (g_edge_stop) break;
+        delay = a->interval_ms;
+
+        et_edge_state_t st = ET_EDGE_UNREACHABLE;
+        int tunnel_lost = 0;
+        char err[400];
+        edge_result r;
+        memset(&r, 0, sizeof(r));
+        if (edge_probe_once(target, host_override, &r) != 0) {
+            snprintf(err, sizeof(err), "etunnel: edge probe: %s", r.err);
+        } else if (!r.marked) {
+            snprintf(err, sizeof(err), "etunnel: edge probe: %s answered %ld without %s (not an etunnel edge)",
+                     a->hostname, r.status, ET_EDGE_HEADER);
+        } else if (r.status == 200) {
+            st = ET_EDGE_OK;
+            err[0] = 0;
+        } else if (r.status == 404) {
+            st = ET_EDGE_UNKNOWN;
+            tunnel_lost = 1;
+            snprintf(err, sizeof(err), "etunnel: edge probe: %s: edge reports no tunnel for this hostname", a->hostname);
+        } else {
+            snprintf(err, sizeof(err), "etunnel: edge probe: %s: unexpected status %ld", a->hostname, r.status);
+        }
+        lost = tunnel_lost ? lost + 1 : 0;
+        if (!tunnel_lost) {
+            if (st != state) {
+                state = st;
+                atomic_store(&g_edge_state, (int) st);
+                if (st == ET_EDGE_OK) {
+                    fprintf(stderr, "etunnel: edge reachable: %s routes to this tunnel\n", a->hostname);
+                } else if (st == ET_EDGE_UNREACHABLE) {
+                    fprintf(stderr, "etunnel: edge unreachable: %s (the public URL may not work from this host; tunnel kept)\n", err);
+                    last_fail_log = now_ms();
+                }
+            } else if (st == ET_EDGE_UNREACHABLE && now_ms() - last_fail_log >= ET_EDGE_FAIL_LOG_EVERY_MS) {
+                fprintf(stderr, "etunnel: edge still unreachable: %s\n", err);
+                last_fail_log = now_ms();
+            }
+        }
+        if (lost >= ET_EDGE_LOST_THRESHOLD) {
+            fprintf(stderr, "etunnel: edge does not know this tunnel (%d consecutive probes): closing so a reconnect re-lands it\n", lost);
+            char bye[128];
+            snprintf(bye, sizeof(bye), "{\"type\":\"bye\",\"reason\":\"%s\"}", ET_EDGE_LOST_REASON);
+            send_text(bye);
+            /* the service loop flushes the queue, then closes the socket
+             * (LWS_CALLBACK_CLIENT_WRITEABLE below) */
+            g_edge_close_after_flush = 1;
+            break;
+        }
+    }
+    free(a);
+    return NULL;
+}
+
+/* welcome.hostname, or the URL's authority when the server omitted it. */
+static void edge_set_hostname(const char *hostname, const char *url) {
+    if (hostname && *hostname) {
+        snprintf(g_edge_hostname, sizeof(g_edge_hostname), "%s", hostname);
+        return;
+    }
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    size_t n = strcspn(p, "/?#" );
+    if (n >= sizeof(g_edge_hostname)) n = sizeof(g_edge_hostname) - 1;
+    memcpy(g_edge_hostname, p, n);
+    g_edge_hostname[n] = 0;
+}
+
+/* Starts the probe thread for the connection that just got its welcome. */
+static void edge_probe_start(const char *url, const char *hostname) {
+    g_edge_stop = 0;
+    g_edge_close_after_flush = 0;
+    atomic_store(&g_edge_state, (int) ET_EDGE_UNKNOWN);
+    edge_set_hostname(hostname, url);
+    if (!g_edge_probe_enabled || g_edge_th_started) return;
+    edge_probe_args *a = calloc(1, sizeof(*a));
+    if (!a) return;
+    snprintf(a->url, sizeof(a->url), "%s", url);
+    snprintf(a->hostname, sizeof(a->hostname), "%s", g_edge_hostname);
+    snprintf(a->base, sizeof(a->base), "%s", g_edge_base);
+    a->interval_ms = g_edge_interval_ms;
+    if (pthread_create(&g_edge_th, NULL, edge_probe_thread, a) == 0) {
+        g_edge_th_started = 1;
+    } else {
+        free(a);
+    }
+}
+
+/* Joins the probe thread after the connection ended (no leaked threads). */
+static void edge_probe_join(void) {
+    g_edge_stop = 1;
+    if (g_edge_th_started) {
+        pthread_join(g_edge_th, NULL);
+        g_edge_th_started = 0;
+    }
 }
 
 /* ---- libwebsockets ------------------------------------------------------------ */
@@ -521,6 +802,7 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     a->body = st->body;
                     a->body_len = st->body_len;
                     a->local_port = g_local_port;
+                    memcpy(a->fwd_host, st->fwd_host, sizeof(a->fwd_host));
                     st->body = NULL; st->body_len = 0;
                     st->method[0] = 0;  /* slot free: the stream moved to serve */
                     pthread_t th;
@@ -555,8 +837,9 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     }
                     const char *rt = json_object_get_string(json_object_object_get(m, "resumeToken"));
                     if (rt) snprintf(g_resume, sizeof(g_resume), "%s", rt);
-                    printf("TUNNEL_URL: %s\n",
-                        json_object_get_string(json_object_object_get(m, "url")));
+                    const char *url = json_object_get_string(json_object_object_get(m, "url"));
+                    edge_probe_start(url ? url : "", json_object_get_string(json_object_object_get(m, "hostname")));
+                    printf("TUNNEL_URL: %s\n", url);
                     fflush(stdout);
                 } else if (type && !strcmp(type, "req")) {
                     uint32_t sid = (uint32_t) json_object_get_int(json_object_object_get(m, "streamId"));
@@ -576,6 +859,12 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     snprintf(st->path, sizeof(st->path), "%s",
                         json_object_get_string(json_object_object_get(m, "path")) ?: "/");
                     free(st->body); st->body = NULL; st->body_len = 0;
+                    /* X-Forwarded-Host (set by the server) = the local app's
+                     * public host; serve_thread forwards it as Host. */
+                    json_object *hdrs = json_object_object_get(m, "headers");
+                    json_object *fh = hdrs ? json_object_object_get(hdrs, "X-Forwarded-Host") : NULL;
+                    const char *fh_s = fh ? json_object_get_string(json_object_array_get_idx(fh, 0)) : NULL;
+                    snprintf(st->fwd_host, sizeof(st->fwd_host), "%s", (fh_s && *fh_s) ? fh_s : "");
                     pthread_mutex_unlock(&g_streams_mtx);
                 } else if (type && !strcmp(type, "ping")) {
                     char pong[64];
@@ -610,6 +899,9 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
         /* The only place lws_write is legal: drain the outbound queue that
          * hello/pong/serve threads fill (#48 HIGH). */
         outq_drain(wsi);
+        /* The edge probe asked for a close (edge lost tunnel): once its bye
+         * is on the wire, drop the connection - a non-zero return closes it. */
+        if (g_edge_close_after_flush && outq_empty()) return -1;
         break;
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
         fprintf(stderr, "etunnel: connection error: %s\n", (char *) in);
@@ -620,6 +912,8 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
         /* the wsi dies here: everything still queued belongs to a dead
          * connection */
         outq_drop();
+        if (g_edge_close_after_flush)
+            fprintf(stderr, "etunnel: connection closed (%s)\n", ET_EDGE_LOST_REASON);
         g_stop = 1;
         break;
     default:
@@ -691,6 +985,30 @@ int main(int argc, char **argv) {
     }
     /* with ETUNNEL_ROUTES set, argv[1]/ETUNNEL_LOCAL may stay absent (unused) */
     parse_routes(getenv("ETUNNEL_ROUTES"));
+    /* edge liveness probe (PROTOCOL.md 3a): ETUNNEL_EDGE_PROBE_URL overrides
+     * the probe base URL; ETUNNEL_EDGE_PROBE_INTERVAL is seconds (0 = 60s
+     * default, negative = disabled). */
+    {
+        const char *u = getenv("ETUNNEL_EDGE_PROBE_URL");
+        if (u && *u) {
+            snprintf(g_edge_base, sizeof(g_edge_base), "%s", u);
+            size_t l = strlen(g_edge_base);
+            while (l > 0 && g_edge_base[l - 1] == '/') g_edge_base[--l] = 0;
+        }
+        const char *iv = getenv("ETUNNEL_EDGE_PROBE_INTERVAL");
+        if (iv && *iv) {
+            char *end = NULL;
+            double secs = strtod(iv, &end);
+            if (end == iv) {
+                fprintf(stderr, "etunnel: ETUNNEL_EDGE_PROBE_INTERVAL \"%s\" is not a number; using the 60s default\n", iv);
+            } else if (secs < 0) {
+                g_edge_probe_enabled = 0;
+            } else if (secs > 0) {
+                g_edge_interval_ms = (long) (secs * 1000);
+            }
+        }
+    }
+    curl_global_init(CURL_GLOBAL_DEFAULT); /* serve threads and the edge probe share libcurl */
     #ifndef ETUNNEL_DEFAULT_SERVER
 #define ETUNNEL_DEFAULT_SERVER "wss://t.etun.uk/tunnel"
 #endif
@@ -750,6 +1068,10 @@ int main(int argc, char **argv) {
 
         long long t0 = now_ms();
         g_stop = 0;
+        /* fresh connection: no stale close request from the previous tunnel's
+         * probe, and the edge state starts over (joined in edge_probe_join) */
+        g_edge_close_after_flush = 0;
+        atomic_store(&g_edge_state, (int) ET_EDGE_UNKNOWN);
         struct lws *wsi = lws_client_connect_via_info(&cc);
         if (!wsi) {
             fprintf(stderr, "etunnel: connect to %s failed\n", server);
@@ -760,6 +1082,8 @@ int main(int argc, char **argv) {
                 if (!g_stop && !g_stopped) lws_callback_on_writable(wsi);
             }
         }
+        /* the connection ended: stop and join the edge probe thread (#no leaks) */
+        edge_probe_join();
 
         if (g_stopped) break;      /* SIGINT/SIGTERM: no reconnect */
         if (!reconnect) break;     /* ETUNNEL_RECONNECT=0: no reconnect */

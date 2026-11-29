@@ -8,7 +8,9 @@
 // Run:
 //   ETUNNEL_SERVER=wss://t.etun.uk/tunnel ./etunnel 3000
 // Env: ETUNNEL_SERVER, ETUNNEL_LOCAL, ETUNNEL_TOKEN, ETUNNEL_SUBDOMAIN;
-//      ETUNNEL_RECONNECT=0 disables the reconnect supervisor.
+//      ETUNNEL_RECONNECT=0 disables the reconnect supervisor;
+//      ETUNNEL_EDGE_PROBE_URL / ETUNNEL_EDGE_PROBE_INTERVAL configure the
+//      edge liveness probe (PROTOCOL.md 3a); et_edge_state() exposes it.
 #include <websocketpp/config/asio_client.hpp>
 #include <websocketpp/client.hpp>
 #include <openssl/x509v3.h>
@@ -19,6 +21,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <iostream>
 #include <map>
@@ -48,6 +51,42 @@ static const size_t MAXP = 32768;
 static volatile sig_atomic_t g_stopped = 0;
 static std::string g_resume; // server-signed token: reclaim the subdomain on reconnect
 static void on_signal(int sig) { (void) sig; g_stopped = 1; }
+
+// ---- edge liveness probe (PROTOCOL.md 3a; Go sdk/edge.go parity) ------------
+// ping/pong only proves the control socket is alive - the public hostname can
+// stop routing while the socket stays up. A per-connection thread GETs the
+// tunnel's own URL + kEdgeHealthPath on the host's default network path
+// (libcurl defaults, environment proxies honoured), classifies the answer and
+// publishes it in g_edge_state. Only the edge itself saying it no longer knows
+// the hostname closes the tunnel (kEdgeLostReason), so a reconnect re-lands it.
+static const char *const kEdgeHealthPath = "/.well-known/etunnel-health";
+static const char *const kEdgeHeader = "X-Etunnel-Edge";
+static const char *const kEdgeLostReason = "edge lost tunnel";
+static const int kEdgeLostThreshold = 2;             // consecutive "tunnel unknown" answers
+static const long kEdgeDefaultIntervalMs = 60 * 1000;
+static const long kEdgeFirstDelayMs = 3000;
+static const long kEdgeFailLogEveryMs = 5 * 60 * 1000;
+
+// What the most recent edge probe established about the public hostname.
+enum class EdgeState { Unknown, Ok, Unreachable };
+static std::atomic<EdgeState> g_edge_state{EdgeState::Unknown};
+// ETUNNEL_EDGE_PROBE_URL override ("" = the tunnel's public URL) and
+// ETUNNEL_EDGE_PROBE_INTERVAL in ms (0 = 60s default, negative = disabled).
+static std::string g_edge_base;
+static long g_edge_interval_ms = kEdgeDefaultIntervalMs;
+static bool g_edge_probe_enabled = true;
+
+// et_edge_state returns the result of the most recent edge probe for the
+// current tunnel (EdgeState::Unknown while none is up).
+EdgeState et_edge_state() { return g_edge_state.load(); }
+// et_edge_state_str renders it as "unknown"|"ok"|"unreachable".
+const char *et_edge_state_str(EdgeState s) {
+    switch (s) {
+        case EdgeState::Ok: return "ok";
+        case EdgeState::Unreachable: return "unreachable";
+        default: return "unknown";
+    }
+}
 
 // ---- tiny JSON helpers (flat messages) ---------------------------------------
 
@@ -152,6 +191,41 @@ static long json_num_field(const std::string &j, const std::string &key) {
     return strtol(j.c_str() + i, nullptr, 10);
 }
 
+// First value of a request header from the "headers":{"K":["v",..],..}
+// object of a req message (a flat map of string arrays, Go encoding/json
+// compact). Empty when absent. Used for X-Forwarded-Host (Host parity).
+static std::string json_header_first(const std::string &j, const std::string &name) {
+    auto h = j.find("\"headers\":{");
+    if (h == std::string::npos) return "";
+    size_t i = h + 11;
+    while (i < j.size() && j[i] != '}') {
+        if (j[i] != '"') return "";
+        auto kq = j.find('"', i + 1);
+        if (kq == std::string::npos) return "";
+        std::string key = j.substr(i + 1, kq - i - 1);
+        auto colon = j.find(':', kq + 1);
+        auto lb = j.find('[', kq + 1);
+        if (colon == std::string::npos || lb == std::string::npos) return "";
+        auto rb = j.find(']', lb + 1);
+        if (rb == std::string::npos) return "";
+        if (key == name) {
+            auto q1 = j.find('"', lb + 1);
+            if (q1 == std::string::npos || q1 > rb) return "";
+            auto q2 = j.find('"', q1 + 1);
+            if (q2 == std::string::npos || q2 > rb) return "";
+            std::string raw = j.substr(q1 + 1, q2 - q1 - 1), out;
+            for (size_t k = 0; k < raw.size(); k++) {
+                if (raw[k] == '\\' && k + 1 < raw.size()) k++;
+                out += raw[k];
+            }
+            return out;
+        }
+        i = rb + 1;
+        if (i < j.size() && j[i] == ',') i++;
+    }
+    return "";
+}
+
 // ---- wire frames ---------------------------------------------------------------
 
 static std::vector<uint8_t> frame(uint8_t kind, uint32_t sid, const std::string &payload) {
@@ -169,6 +243,7 @@ static std::vector<uint8_t> frame(uint8_t kind, uint32_t sid, const std::string 
 struct StreamBuf {
     std::string method, path;
     std::string body;
+    std::string fwdHost; // X-Forwarded-Host from the server: the local app's public host
 };
 
 // ---- multi-target local routing (PROTOCOL.md §2) --------------------------
@@ -304,7 +379,8 @@ the tunnel stays connected and keeps retrying for you.</div>
 
 static void serve(std::shared_ptr<WsClient> client, websocketpp::connection_hdl hdl,
                   const std::string &method, const std::string &path,
-                  const std::string &body, uint32_t sid, int local_port) {
+                  const std::string &body, uint32_t sid, int local_port,
+                  const std::string &fwdHost = "") {
     CURL *curl = curl_easy_init();
     if (!curl) return;
     std::string pq = path;
@@ -325,6 +401,17 @@ static void serve(std::shared_ptr<WsClient> client, websocketpp::connection_hdl 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    // Host header parity with the Go SDK (sdk/stream.go): the local app sees
+    // its public host (X-Forwarded-Host from the server) as Host, so absolute
+    // URLs and Origin/Host same-origin checks work through the tunnel; the
+    // X-Forwarded-Host header itself is forwarded too. libcurl replaces its
+    // own Host with a custom "Host:" header.
+    curl_slist *reqHdrs = nullptr;
+    if (!fwdHost.empty()) {
+        reqHdrs = curl_slist_append(reqHdrs, ("Host: " + fwdHost).c_str());
+        reqHdrs = curl_slist_append(reqHdrs, ("X-Forwarded-Host: " + fwdHost).c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, reqHdrs);
+    }
     if (!body.empty() && method != "GET" && method != "HEAD") {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long) body.size());
@@ -348,6 +435,7 @@ static void serve(std::shared_ptr<WsClient> client, websocketpp::connection_hdl 
         respHeaders = "Content-Type: text/html; charset=utf-8";
     }
     curl_easy_cleanup(curl);
+    if (reqHdrs) curl_slist_free_all(reqHdrs);
 
     // re-serialize response headers
     std::string hdrJson;
@@ -391,6 +479,150 @@ static void serve(std::shared_ptr<WsClient> client, websocketpp::connection_hdl 
     send_ok(fin.data(), fin.size(), websocketpp::frame::opcode::binary);
 }
 
+// ---- edge probe implementation (libcurl, default proxy options) ------------
+
+struct EdgeProbeArgs {
+    std::string url;       // public URL from welcome
+    std::string hostname;  // welcome.hostname: what the edge routes by
+    std::string base;      // override base URL ("" = url)
+    long intervalMs;
+    std::atomic<bool> *stop;               // set when the connection ends
+    std::atomic<EdgeState> *state;
+    std::atomic<bool> *closeRequested;     // set when the edge lost the tunnel
+};
+
+struct EdgeHdrCtx { bool marked = false; };
+
+static size_t edge_discard_cb(char *p, size_t s, size_t n, void *u) {
+    (void) p; (void) u;
+    return s * n;
+}
+
+static size_t edge_header_cb(char *p, size_t s, size_t n, void *u) {
+    EdgeHdrCtx *c = static_cast<EdgeHdrCtx *>(u);
+    size_t len = s * n;
+    if (len > strlen(kEdgeHeader) && !strncasecmp(p, kEdgeHeader, strlen(kEdgeHeader)) && p[strlen(kEdgeHeader)] == ':')
+        c->marked = true;
+    return len;
+}
+
+// Non-zero aborts the transfer: a probe in flight when the tunnel closes must
+// not hold up the supervisor's join for the whole timeout.
+static int edge_progress_cb(void *stop, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return static_cast<std::atomic<bool> *>(stop)->load() ? 1 : 0;
+}
+
+// One probe. Returns 0 when an HTTP answer arrived (status/marked filled),
+// -1 on a transport error (err filled).
+static int edge_probe_once(const std::string &url, const std::string &hostOverride,
+                           std::atomic<bool> *stop, long &status, bool &marked, std::string &err) {
+    CURL *c = curl_easy_init();
+    if (!c) { err = "curl init failed"; return -1; }
+    curl_slist *hdrs = nullptr;
+    hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    hdrs = curl_slist_append(hdrs, "Cache-Control: no-store");
+    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: etunnel-edge-probe/") + ETUNNEL_VERSION).c_str());
+    if (!hostOverride.empty()) {
+        // Dial the override, but ask for the tunnel's own hostname: the edge
+        // routes (and vouches) by Host, not by IP.
+        hdrs = curl_slist_append(hdrs, ("Host: " + hostOverride).c_str());
+    }
+    status = 0;
+    marked = false;
+    EdgeHdrCtx hc;
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, edge_progress_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *) stop);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, edge_discard_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, edge_header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hc);
+    CURLcode rc = curl_easy_perform(c);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    marked = hc.marked;
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    if (rc != CURLE_OK) { err = curl_easy_strerror(rc); return -1; }
+    return 0;
+}
+
+// Probe loop: first probe after min(interval, 3s), then every interval, until
+// the connection ends. Mirrors Go's edgeProbeLoop: marked 200 = ok; marked 404
+// counts towards the lost threshold (state untouched); anything else is
+// unreachable - logged on transition, then at most every 5 min - and the
+// tunnel is kept. Never touches the websocket: a lost tunnel only raises
+// closeRequested, which the connection's own poll loop acts on.
+static void edge_probe_loop(EdgeProbeArgs a) {
+    std::string target = (a.base.empty() ? a.url : a.base) + kEdgeHealthPath;
+    std::string hostOverride = a.base.empty() ? "" : a.hostname;
+    long delay = std::min(a.intervalMs, kEdgeFirstDelayMs);
+    int lost = 0;
+    long long lastFailLog = 0;
+    EdgeState state = EdgeState::Unknown;
+    auto nowMs = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    while (!a.stop->load()) {
+        for (long slept = 0; slept < delay && !a.stop->load(); ) {  // sliced: stop-responsive
+            long slice = std::min<long>(100, delay - slept);
+            std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+            slept += slice;
+        }
+        if (a.stop->load()) break;
+        delay = a.intervalMs;
+
+        EdgeState st = EdgeState::Unreachable;
+        bool tunnelLost = false;
+        std::string err;
+        long status = 0;
+        bool marked = false;
+        if (edge_probe_once(target, hostOverride, a.stop, status, marked, err) != 0) {
+            err = "etunnel: edge probe: " + err;
+        } else if (!marked) {
+            err = "etunnel: edge probe: " + a.hostname + " answered " + std::to_string(status)
+                + " without " + kEdgeHeader + " (not an etunnel edge)";
+        } else if (status == 200) {
+            st = EdgeState::Ok;
+            err.clear();
+        } else if (status == 404) {
+            st = EdgeState::Unknown;
+            tunnelLost = true;
+            err = "etunnel: edge probe: " + a.hostname + ": edge reports no tunnel for this hostname";
+        } else {
+            err = "etunnel: edge probe: " + a.hostname + ": unexpected status " + std::to_string(status);
+        }
+        lost = tunnelLost ? lost + 1 : 0;
+        if (!tunnelLost) {
+            if (st != state) {
+                state = st;
+                a.state->store(st);
+                if (st == EdgeState::Ok) {
+                    std::cerr << "etunnel: edge reachable: " << a.hostname << " routes to this tunnel" << std::endl;
+                } else if (st == EdgeState::Unreachable) {
+                    std::cerr << "etunnel: edge unreachable: " << err
+                              << " (the public URL may not work from this host; tunnel kept)" << std::endl;
+                    lastFailLog = nowMs();
+                }
+            } else if (st == EdgeState::Unreachable && nowMs() - lastFailLog >= kEdgeFailLogEveryMs) {
+                std::cerr << "etunnel: edge still unreachable: " << err << std::endl;
+                lastFailLog = nowMs();
+            }
+        }
+        if (lost >= kEdgeLostThreshold) {
+            std::cerr << "etunnel: edge does not know this tunnel (" << lost
+                      << " consecutive probes): closing so a reconnect re-lands it" << std::endl;
+            a.closeRequested->store(true);
+            break;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *serverEnv = getenv("ETUNNEL_SERVER");
     #ifndef ETUNNEL_DEFAULT_SERVER
@@ -403,6 +635,25 @@ int main(int argc, char **argv) {
     else if (localEnv) local_port = atoi(localEnv);
     // with ETUNNEL_ROUTES set, argv[1]/ETUNNEL_LOCAL may stay absent (unused)
     parse_routes(getenv("ETUNNEL_ROUTES"));
+    curl_global_init(CURL_GLOBAL_DEFAULT); // serve threads and the edge probe share libcurl
+    // edge liveness probe (PROTOCOL.md 3a): ETUNNEL_EDGE_PROBE_URL overrides the
+    // probe base URL; ETUNNEL_EDGE_PROBE_INTERVAL is seconds (0 = 60s default,
+    // negative = disabled).
+    if (const char *u = getenv("ETUNNEL_EDGE_PROBE_URL")) {
+        g_edge_base = u;
+        while (!g_edge_base.empty() && g_edge_base.back() == '/') g_edge_base.pop_back();
+    }
+    if (const char *iv = getenv("ETUNNEL_EDGE_PROBE_INTERVAL"); iv && *iv) {
+        char *end = nullptr;
+        double secs = strtod(iv, &end);
+        if (end == iv) {
+            std::cerr << "etunnel: ETUNNEL_EDGE_PROBE_INTERVAL \"" << iv << "\" is not a number; using the 60s default" << std::endl;
+        } else if (secs < 0) {
+            g_edge_probe_enabled = false;
+        } else if (secs > 0) {
+            g_edge_interval_ms = (long) (secs * 1000);
+        }
+    }
 
     // supervisor: connect, wait for the disconnect, back off, retry. The message
     // handler prints TUNNEL_URL on every welcome frame, so a reconnect
@@ -505,6 +756,12 @@ int main(int argc, char **argv) {
         std::map<uint32_t, StreamBuf> streams;
         std::atomic<bool> gotUrl{false};
         std::atomic<bool> closed{false};
+        // edge liveness probe for THIS connection: started on welcome, asked to
+        // stop and joined once the connection ends (no leaked thread)
+        std::atomic<bool> edgeStop{false};
+        std::atomic<bool> edgeCloseRequested{false};
+        std::thread edgeThread;
+        g_edge_state = EdgeState::Unknown;
 
         // Outstanding serve threads. Finished ones are pruned on the next
         // spawn; the rest are joined at the end of the iteration, before the
@@ -532,9 +789,15 @@ int main(int argc, char **argv) {
                     g_resume = json_str_field(t, "resumeToken");
                     std::cout << "TUNNEL_URL: " << json_str_field(t, "url") << std::endl;
                     gotUrl = true;
+                    if (g_edge_probe_enabled) {
+                        EdgeProbeArgs a{json_str_field(t, "url"), json_str_field(t, "hostname"),
+                                        g_edge_base, g_edge_interval_ms, &edgeStop, &g_edge_state, &edgeCloseRequested};
+                        edgeThread = std::thread(edge_probe_loop, a);
+                    }
                 } else if (t.find("\"type\":\"req\"") != std::string::npos) {
                     uint32_t sid = (uint32_t) json_num_field(t, "streamId");
-                    streams[sid] = {json_str_field(t, "method"), json_str_field(t, "path"), ""};
+                    streams[sid] = {json_str_field(t, "method"), json_str_field(t, "path"), "",
+                                    json_header_first(t, "X-Forwarded-Host")};
                 } else if (t.find("\"type\":\"error\"") != std::string::npos) {
                     // Server error frame (protocol section 3). client_outdated and
                     // proto_version cannot be fixed by retrying: print the server's
@@ -572,7 +835,7 @@ int main(int argc, char **argv) {
                     // Value-capture the shared_ptr: the thread keeps the client
                     // alive even if the connection drops mid-curl (#49).
                     w->th = std::thread([client, hdl, st = std::move(st), sid, local_port, wr]() {
-                        serve(client, hdl, st.method, st.path, st.body, sid, local_port);
+                        serve(client, hdl, st.method, st.path, st.body, sid, local_port, st.fwdHost);
                         wr->done = true;
                     });
                     std::lock_guard<std::mutex> wl(wmtx);
@@ -607,20 +870,40 @@ int main(int argc, char **argv) {
 
         websocketpp::lib::error_code ec;
         auto con = client->get_connection(server, ec);
+        websocketpp::connection_hdl hdl;
         if (ec) {
             std::cerr << "etunnel: " << ec.message() << std::endl;
             closed = true;
         } else {
             con->add_subprotocol("etunnel-v1");
+            hdl = con->get_handle();
             client->connect(con);
             // Drive the asio loop by hand instead of client.run(), so that a
             // signal can break out of a live connection.
             while (!g_stopped && !closed) {
+                if (edgeCloseRequested.load()) {
+                    // The edge no longer knows this hostname (probe log above):
+                    // bye with the reason, give the write a moment to leave,
+                    // then drop - the supervisor reconnects and re-lands it.
+                    websocketpp::lib::error_code send_ec;
+                    client->send(hdl, std::string("{\"type\":\"bye\",\"reason\":\"") + kEdgeLostReason + "\"}",
+                                 websocketpp::frame::opcode::text, send_ec);
+                    std::cerr << "etunnel: connection closed (" << kEdgeLostReason << ")" << std::endl;
+                    for (int i = 0; i < 20 && !closed; i++) {
+                        client->poll();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    closed = true;
+                    break;
+                }
                 if (client->poll() == 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
             }
         }
+        // the connection ended: stop and join the edge probe thread
+        edgeStop = true;
+        if (edgeThread.joinable()) edgeThread.join();
         client->stop();
 
         // Wait for every serve thread before the next iteration touches the

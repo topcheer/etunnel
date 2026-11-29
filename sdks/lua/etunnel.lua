@@ -4,10 +4,25 @@
 -- Buffer-based protocol client (bodies buffered per stream; no WS upgrades).
 --
 -- Run: lua etunnel.lua 3000
--- Env: ETUNNEL_SERVER, ETUNNEL_LOCAL, ETUNNEL_TOKEN, ETUNNEL_SUBDOMAIN
+-- Env: ETUNNEL_SERVER, ETUNNEL_LOCAL, ETUNNEL_TOKEN, ETUNNEL_SUBDOMAIN,
+--      ETUNNEL_EDGE_PROBE_URL / ETUNNEL_EDGE_PROBE_INTERVAL (edge liveness probe,
+--      PROTOCOL.md 3a)
 
 local VERSION = "1.7.52" -- reported in hello.version (stamped by scripts/bump-release.py)
 local MAXP = 32768
+
+-- Edge liveness probe (PROTOCOL.md 3a; Go sdk/edge.go parity): ping/pong only
+-- proves the control socket is alive - the public hostname can stop routing
+-- while the socket stays up. The run loop therefore GETs the tunnel's own URL
+-- every so often and publishes the answer in t.edge_state, closing the tunnel
+-- only when the edge itself says it no longer knows the hostname.
+local EDGE_HEALTH_PATH = "/.well-known/etunnel-health" -- answered by the edge itself
+local EDGE_HEADER = "X-Etunnel-Edge"                     -- marks a genuine edge answer
+local EDGE_LOST_REASON = "edge lost tunnel"               -- bye reason when the edge forgot us
+local EDGE_DEFAULT_INTERVAL = 60                           -- seconds (0 option = this)
+local EDGE_TIMEOUT = 10                                    -- seconds per probe
+local EDGE_FAIL_LOG_EVERY = 300                            -- seconds between "still unreachable" lines
+local IDLE_TIMEOUT = 15                                    -- seconds without any frame = dropped (as before)
 
 local function frame(kind, sid, payload)
   payload = payload or ""
@@ -102,10 +117,44 @@ local function read_exact(sock, n)
   return got
 end
 
--- returns opcode, payload ; nil on close
+-- Like read_exact, but non-throwing: returns got on success, otherwise nil and
+-- the error. A timeout with nothing received is a clean "timeout" (a frame
+-- boundary, which the edge-probe tick in recv uses); a timeout after partial
+-- data is "timeout mid-frame" and stays fatal for the connection.
+local function recv_exact(sock, n)
+  local got = ""
+  while #got < n do
+    local chunk, err, partial = sock:receive(n - #got)
+    if not chunk then
+      if partial and #partial > 0 then got = got .. partial end
+      if #got >= n then return got end
+      if err == "timeout" then return nil, (#got > 0 and "timeout mid-frame" or "timeout") end
+      return nil, (err or "eof")
+    end
+    got = got .. chunk
+  end
+  return got
+end
+
+-- returns opcode, payload ; nil on close. With self.recv_timeout set (edge
+-- probe ticks), the wait for the NEXT frame header is bounded by it and a clean
+-- timeout returns "timeout" instead of raising; once a header has arrived the
+-- rest of the frame is read with the original 15s per-read budget.
 function Ws:recv()
   while true do
-    local h = read_exact(self.sock, 2)
+    local h
+    if self.recv_timeout then
+      self.sock:settimeout(self.recv_timeout)
+      local err
+      h, err = recv_exact(self.sock, 2)
+      if not h then
+        if err == "timeout" then return "timeout" end
+        error(err)
+      end
+      self.sock:settimeout(IDLE_TIMEOUT)
+    else
+      h = read_exact(self.sock, 2)
+    end
     local opcode = h:byte(1) & 0x0F
     local masked = (h:byte(2) & 0x80) ~= 0
     local len = h:byte(2) & 0x7F
@@ -198,15 +247,55 @@ local function json_field_num(s, key)
   return tonumber(s:match('"' .. key .. '"%s*:%s*([%-%d%.eE+]+)'))
 end
 
+-- First value of a request header in a req message's "headers":{"K":["v",..],..}
+-- object (a flat map of string arrays, Go encoding/json compact). nil when
+-- absent. Used for X-Forwarded-Host (Host header parity).
+local function json_header_first(s, name)
+  local h = s:find('"headers":{', 1, true)
+  if not h then return nil end
+  local i = h + #'"headers":{'
+  local n = #s
+  while i <= n do
+    while i <= n and (s:sub(i, i) == "," or s:sub(i, i) == " ") do i = i + 1 end
+    local c = s:sub(i, i)
+    if c == "" or c == "}" then return nil end
+    if c ~= '"' then return nil end
+    local kq = s:find('"', i + 1, true)
+    if not kq then return nil end
+    local key = s:sub(i + 1, kq - 1)
+    local colon = s:find(":", kq + 1, true)
+    local lb = s:find("[", kq + 1, true)
+    if not colon or not lb then return nil end
+    local rb = s:find("]", lb + 1, true)
+    if not rb then return nil end
+    if key == name then
+      local q1 = s:find('"', lb + 1, true)
+      if not q1 or q1 > rb then return nil end
+      local q2 = s:find('"', q1 + 1, true)
+      if not q2 or q2 > rb then return nil end
+      return json_unescape(s:sub(q1 + 1, q2 - 1))
+    end
+    i = rb + 1
+  end
+  return nil
+end
+
 -- -------- local HTTP over raw LuaSocket --------------------------------------
 
-local function local_request(host, port, method, path, body)
+-- fwd_host (X-Forwarded-Host from the server) becomes the Host header the local
+-- app sees - Go sdk/stream.go parity, so absolute URLs and Origin/Host
+-- same-origin checks work through the tunnel - and is forwarded as
+-- X-Forwarded-Host too.
+local function local_request(host, port, method, path, body, fwd_host)
   local socket = require("socket")
   local sock = socket.tcp()
   sock:settimeout(30000)
   assert(sock:connect(host, port))
-  local req = ("%s %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Length: %d\r\nConnection: close\r\n\r\n")
-    :format(method, path, host, port, body and #body or 0)
+  local has_fh = fwd_host and fwd_host ~= ""
+  local req = ("%s %s HTTP/1.1\r\nHost: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n")
+    :format(method, path, has_fh and fwd_host or (host .. ":" .. port),
+            has_fh and ("X-Forwarded-Host: " .. fwd_host .. "\r\n") or "",
+            body and #body or 0)
   sock:send(req .. (body or ""))
   local resp = ""
   repeat
@@ -273,6 +362,89 @@ local function local_error_page(msg)
   return ERR_PAGE_A .. esc .. ERR_PAGE_B
 end
 
+-- -------- edge liveness probe (PROTOCOL.md 3a) -------------------------------
+
+-- One probe over the host's default network path: a minimal HTTP/1.1 GET with
+-- LuaSocket's tcp (TLS via LuaSec for https, same trust setup as Ws.connect).
+-- No proxy environment is honoured - the SDK has no proxy-aware HTTP client.
+-- Returns ok, status, marked, err: ok=false on a transport error (err set);
+-- otherwise the HTTP status and whether the X-Etunnel-Edge marker was present.
+-- When host_override is set the override URL is dialed but Host: carries the
+-- tunnel's own hostname - the edge routes (and vouches) by Host, not by IP.
+function etunnel_edge_probe(url, host_override, timeout)
+  timeout = timeout or EDGE_TIMEOUT
+  local scheme, host, port, path = url:match("^(%w+)://([^/:]+):?(%d*)(.*)$")
+  if not scheme then return false, 0, false, "bad url " .. tostring(url) end
+  if scheme ~= "http" and scheme ~= "https" then
+    return false, 0, false, "unsupported scheme " .. scheme
+  end
+  local defport = scheme == "https" and 443 or 80
+  port = tonumber(port) or defport
+  path = (path and #path > 0) and path or "/"
+  local socket = require("socket")
+  local sock = socket.tcp()
+  sock:settimeout(timeout)
+  local ok, err = sock:connect(host, port)
+  if not ok then sock:close(); return false, 0, false, tostring(err) end
+  if scheme == "https" then
+    local ssl = require("ssl")
+    local ca = "/etc/ssl/certs/ca-certificates.crt"
+    if not io.open(ca) then ca = "/etc/ssl/cert.pem" end
+    local w, werr = ssl.wrap(sock, { mode = "client", protocol = "any", verify = "peer",
+      options = "all", cafile = ca, servername = host })
+    if not w then sock:close(); return false, 0, false, "tls: " .. tostring(werr) end
+    sock = w
+    sock:settimeout(timeout)
+    local hs, herr = sock:dohandshake()
+    if not hs then sock:close(); return false, 0, false, "tls handshake failed: " .. tostring(herr) end
+  end
+  local host_hdr = (host_override and host_override ~= "") and host_override
+    or (port ~= defport and (host .. ":" .. port) or host)
+  local req = ("GET %s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nCache-Control: no-store\r\n"
+    .. "User-Agent: etunnel-edge-probe/%s\r\nConnection: close\r\n\r\n"):format(path, host_hdr, VERSION)
+  local sent, serr = sock:send(req)
+  if not sent then sock:close(); return false, 0, false, tostring(serr) end
+  local head = ""
+  while not head:find("\r\n\r\n", 1, true) and not head:find("\n\n", 1, true) do
+    local line, lerr = sock:receive("*l")
+    if not line then sock:close(); return false, 0, false, tostring(lerr) end
+    head = head .. line .. "\r\n"
+  end
+  sock:close()
+  local status = tonumber(head:match("^HTTP/%d%.%d (%d+)")) or 0
+  local marked = head:lower():match("x%-etunnel%-edge:%s*([^%s]+)") ~= nil
+  return true, status, marked, nil
+end
+
+-- Edge probe settings for connect(): opts table > ETUNNEL_EDGE_PROBE_URL /
+-- ETUNNEL_EDGE_PROBE_INTERVAL (seconds) > defaults. nil = probe disabled.
+local function edge_probe_options(opts)
+  opts = opts or {}
+  local base = opts.edge_probe_url
+  if base == nil or base == "" then base = os.getenv("ETUNNEL_EDGE_PROBE_URL") end
+  if base and base ~= "" then
+    base = base:gsub("/+$", "")
+    if base == "" then base = nil end
+  else
+    base = nil
+  end
+  local interval = tonumber(opts.edge_probe_interval)
+  if interval == nil then
+    local env = os.getenv("ETUNNEL_EDGE_PROBE_INTERVAL")
+    if env and env ~= "" then
+      interval = tonumber(env)
+      if not interval then
+        io.stderr:write(('etunnel: ETUNNEL_EDGE_PROBE_INTERVAL "%s" is not a number; using the 60s default\n'):format(env))
+        interval = 0
+      end
+    end
+  end
+  if interval == nil then interval = 0 end
+  if interval < 0 then return nil end -- negative disables
+  if interval == 0 then interval = EDGE_DEFAULT_INTERVAL end
+  return { base = base, interval = interval }
+end
+
 -- ---- multi-target local routing (PROTOCOL.md §2) ------------------------
 -- Route table: { prefix = "/api", addr = "127.0.0.1:8080", strip = true }.
 -- Longest prefix wins; segment boundaries; strip keeps the query; no
@@ -313,11 +485,20 @@ function etunnel_route_for(routes, path_and_query)
   return nil
 end
 
-local function connect(server, local_port, token, subdomain, resume, routes)
+local function connect(server, local_port, token, subdomain, resume, routes, opts)
   if routes ~= nil then
     routes = etunnel_normalize_routes(routes)
     if #routes == 0 then error("etunnel: routes must not be empty") end
   end
+  opts = opts or {}
+  -- on_log(line) receives every "etunnel: ..." line (default: stderr);
+  -- on_edge_state(state) is called on every edge_state transition.
+  local on_log, on_edge_state = opts.on_log, opts.on_edge_state
+  local function log(fmt, ...)
+    local line = "etunnel: " .. string.format(fmt, ...)
+    if on_log then on_log(line) else io.stderr:write(line .. "\n") end
+  end
+  local probe = edge_probe_options(opts)
   local ws = Ws.connect(server)
   local hello = '{"type":"hello","proto":1,"version":"' .. VERSION .. '"'
   if subdomain then hello = hello .. ',"subdomain":"' .. json_escape(subdomain) .. '"' end
@@ -326,7 +507,7 @@ local function connect(server, local_port, token, subdomain, resume, routes)
   hello = hello .. ',"client":"etunnel-lua/' .. VERSION .. '"}'
   ws:send_text(hello)
 
-  local url, resume_token
+  local url, resume_token, hostname
   while true do
     local op, payload = ws:recv()
     if not op then error("closed before welcome") end
@@ -340,6 +521,8 @@ local function connect(server, local_port, token, subdomain, resume, routes)
         end
         url = json_field_str(payload, "url")
         resume_token = json_field_str(payload, "resumeToken")
+        -- welcome.hostname is what the edge routes (and vouches) by
+        hostname = json_field_str(payload, "hostname") or ""
         break
       elseif payload:find('"type":"error"', 1, true) then
         error("etunnel: " .. (json_field_str(payload, "code") or "?") .. ": " .. (json_field_str(payload, "message") or ""))
@@ -365,7 +548,7 @@ local function connect(server, local_port, token, subdomain, resume, routes)
       path = p
     end
     local ok, status, head, out = pcall(local_request, host, port,
-      st.method or "GET", path, st.body)
+      st.method or "GET", path, st.body, st.fwd_host)
     if not ok then
       ws:send_text(('{"type":"res","streamId":%d,"status":502,"headers":{"Content-Type":["text/html; charset=utf-8"]}}'):format(sid))
       ws:send_binary(frame(0x01, sid, local_error_page(tostring(status))))
@@ -390,48 +573,145 @@ local function connect(server, local_port, token, subdomain, resume, routes)
 
   -- single-threaded loop: Lua coroutines would be needed for concurrency; this
   -- serves requests sequentially (fine for webhooks/dev use).
-  return {
+  --
+  -- Edge liveness probe (PROTOCOL.md 3a): Lua has no threads, so the probe runs
+  -- inside the loop - the wait for the next frame is bounded by the time until
+  -- the next probe (Ws.recv_timeout), and a clean "timeout" tick runs it. The
+  -- tunnel's 15s no-traffic drop is preserved by tracking the idle time. The
+  -- probe itself classifies like Go's edgeProbeLoop: marked 200 = ok; marked
+  -- 404 counts towards the lost threshold (state untouched); anything else is
+  -- unreachable - logged on transition, then at most every 5 min - and the
+  -- tunnel is kept.
+  local socket = require("socket")
+  local t = {
     url = url,
+    hostname = (hostname and hostname ~= "") and hostname
+      or (url or ""):match("^%w+://([^/?#]+)") or "",
     resumeToken = resume_token or "",
-    run = function()
-      while true do
-        local op, payload = ws:recv()
-        if not op then return end
-        if op == 0x1 then
-          if payload:find('"type":"req"', 1, true) then
-            local sid = json_field_num(payload, "streamId")
-            local method = json_field_str(payload, "method") or "GET"
-            local path = json_field_str(payload, "path") or "/"
-            streams[sid] = { method = method, path = path, body = "" }
-          elseif payload:find('"type":"ping"', 1, true) then
-            local ts = json_field_num(payload, "ts") or 0
-            ws:send_text(('{"type":"pong","ts":%d}'):format(ts))
-          elseif payload:find('"type":"bye"', 1, true) then
-            return
+    edge_state = "unknown", -- "unknown" | "ok" | "unreachable"
+    close_reason = nil,     -- set when the tunnel was closed locally
+  }
+  local lost, last_fail = 0, nil
+  -- one probe step: updates t.edge_state and logs; returns the close reason
+  -- when the edge lost the tunnel, nil otherwise
+  local function edge_step()
+    local target = (probe.base or url:gsub("/+$", "")) .. EDGE_HEALTH_PATH
+    local host_override = probe.base and t.hostname or nil
+    local ok, status, marked, perr = etunnel_edge_probe(target, host_override, EDGE_TIMEOUT)
+    local st, lost_answer, err = "unreachable", false, nil
+    if not ok then
+      err = "etunnel: edge probe: " .. tostring(perr)
+    elseif not marked then
+      err = ("etunnel: edge probe: %s answered %d without %s (not an etunnel edge)"):format(t.hostname, status, EDGE_HEADER)
+    elseif status == 200 then
+      st = "ok"
+    elseif status == 404 then
+      st, lost_answer = "unknown", true
+      err = ("etunnel: edge probe: %s: edge reports no tunnel for this hostname"):format(t.hostname)
+    else
+      err = ("etunnel: edge probe: %s: unexpected status %d"):format(t.hostname, status)
+    end
+    lost = lost_answer and (lost + 1) or 0
+    if not lost_answer then
+      local now = socket.gettime()
+      if st ~= t.edge_state then
+        t.edge_state = st
+        if on_edge_state then on_edge_state(st) end
+        if st == "ok" then
+          log("edge reachable: %s routes to this tunnel", t.hostname)
+        elseif st == "unreachable" then
+          log("edge unreachable: %s (the public URL may not work from this host; tunnel kept)", err)
+          last_fail = now
+        end
+      elseif st == "unreachable" and now - (last_fail or 0) >= EDGE_FAIL_LOG_EVERY then
+        log("edge still unreachable: %s", err)
+        last_fail = now
+      end
+    end
+    if lost >= 2 then
+      log("edge does not know this tunnel (%d consecutive probes): closing so a reconnect re-lands it", lost)
+      return EDGE_LOST_REASON
+    end
+    return nil
+  end
+  t.run = function()
+    local interval = probe and probe.interval
+    local next_probe = probe and (socket.gettime() + math.min(interval, 3))
+    local idle = 0
+    while true do
+      local op, payload
+      if probe then
+        local now = socket.gettime()
+        local wait = math.max(0.05, math.min(next_probe - now, IDLE_TIMEOUT - idle))
+        ws.recv_timeout = wait
+        local ok, a, b = pcall(ws.recv, ws)
+        if not ok then
+          local msg = tostring(a)
+          if not msg:find("timeout", 1, true) then error(a) end
+          -- frame-boundary tick: keep the original no-traffic drop
+          idle = idle + wait
+          if idle >= IDLE_TIMEOUT then error(a) end
+          op = "timeout"
+        else
+          op, payload = a, b
+          idle = 0
+        end
+        now = socket.gettime()
+        if now >= next_probe then
+          next_probe = now + interval
+          local reason = edge_step()
+          if reason then
+            t.close_reason = reason
+            ws:send_text(("{\"type\":\"bye\",\"reason\":\"%s\"}"):format(reason))
+            ws.sock:close()
+            return reason
           end
-        elseif op == 0x2 and #payload >= 9 then
-          local kind = payload:byte(1)
-          local sid = string.unpack(">I4", payload, 2)
-          local n = string.unpack(">I4", payload, 6)
-          local st = streams[sid]
-          if st then
-            if kind == 0x01 then
-              st.body = st.body .. payload:sub(10, 9 + n)
-            elseif kind == 0x02 then
-              streams[sid] = nil
-              serve(st, sid)
-            elseif kind == 0x03 then
-              streams[sid] = nil
-            end
+        end
+      else
+        op, payload = ws:recv()
+      end
+      if op == "timeout" then goto continue end
+      if not op then return end
+      if op == 0x1 then
+        if payload:find('"type":"req"', 1, true) then
+          local sid = json_field_num(payload, "streamId")
+          local method = json_field_str(payload, "method") or "GET"
+          local path = json_field_str(payload, "path") or "/"
+          -- X-Forwarded-Host (set by the server) = the local app's public host
+          streams[sid] = { method = method, path = path, body = "",
+            fwd_host = json_header_first(payload, "X-Forwarded-Host") }
+        elseif payload:find('"type":"ping"', 1, true) then
+          local ts = json_field_num(payload, "ts") or 0
+          ws:send_text(("{\"type\":\"pong\",\"ts\":%d}"):format(ts))
+        elseif payload:find('"type":"bye"', 1, true) then
+          return
+        end
+      elseif op == 0x2 and #payload >= 9 then
+        local kind = payload:byte(1)
+        local sid = string.unpack(">I4", payload, 2)
+        local n = string.unpack(">I4", payload, 6)
+        local st = streams[sid]
+        if st then
+          if kind == 0x01 then
+            st.body = st.body .. payload:sub(10, 9 + n)
+          elseif kind == 0x02 then
+            streams[sid] = nil
+            serve(st, sid)
+          elseif kind == 0x03 then
+            streams[sid] = nil
           end
         end
       end
-    end,
-    close = function()
-      ws:send_text('{"type":"bye","reason":"client closed"}')
-      ws.sock:close()
-    end,
-  }
+      ::continue::
+    end
+  end
+  -- close([reason]): bye with the reason (default "client closed") and drop
+  t.close = function(self, reason)
+    self.close_reason = (reason and reason ~= "") and reason or "client closed"
+    ws:send_text(("{\"type\":\"bye\",\"reason\":\"%s\"}"):format(self.close_reason))
+    ws.sock:close()
+  end
+  return t
 end
 
 -- -------- main ----------------------------------------------------------------
@@ -474,12 +754,17 @@ while true do
     if t.resumeToken and t.resumeToken ~= "" then resume = t.resumeToken end
     print("TUNNEL_URL: " .. tostring(t.url))
     io.stdout:flush()
-    local rok, rerr = pcall(t.run) -- blocks until the tunnel drops
+    local rok, rerr = pcall(t.run) -- blocks until the tunnel drops; returns a close reason when the SDK closed it
     if not rok then io.stderr:write("etunnel: " .. tostring(rerr) .. "\n") end
-    pcall(t.close) -- best effort: the socket may already be gone
+    if rok and type(rerr) == "string" and rerr ~= "" then
+      -- closed on our side (edge lost tunnel): the bye is already on the wire
+      io.stderr:write("etunnel: connection closed (" .. rerr .. ")\n")
+    else
+      pcall(t.close) -- best effort: the socket may already be gone
+    end
     if not rok then
       io.stderr:write("etunnel: disconnected: " .. tostring(rerr) .. "\n")
-    else
+    elseif not (type(rerr) == "string" and rerr ~= "") then
       io.stderr:write("etunnel: disconnected\n")
     end
   else
