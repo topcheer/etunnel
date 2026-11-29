@@ -349,7 +349,7 @@ localized governing-language note.
   default 6 per minute; /24 for IPv4, /64 for IPv6). Bursts that rotate
   inside one NAT pool are rejected with `too_many_tunnels` and page the
   Telegram admin channel once per prefix per 10 minutes.
-- SDK version gate (`-client-version-lag`, default 5, `-1` disables): a
+- SDK version gate (`-client-version-lag`, default 10, `-1` disables): a
   `hello` whose `version` is missing or more than N patches behind the
   server (same major.minor) is rejected with `client_outdated` and a message
   naming the download URL (`-client-download-url`). Active only on builds

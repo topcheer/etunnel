@@ -18,7 +18,7 @@ var Version = "dev"
 
 // Defaults for Config.ClientVersionLag / Config.ClientDownloadURL.
 const (
-	defaultClientVersionLag  = 5
+	defaultClientVersionLag  = 10                // patches; room for a fast release cadence without stranding last-week's SDKs
 	defaultClientDownloadURL = "https://etun.uk" // product site; carries the SDK table and install commands
 )
 

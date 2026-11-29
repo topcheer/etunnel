@@ -38,6 +38,33 @@ func TestParseSemver(t *testing.T) {
 	}
 }
 
+// The default gate is a product decision, not a mechanism detail: with the
+// server at 1.7.54 a lag of 10 keeps every SDK >= 1.7.44 working, so a fast
+// release cadence does not strand last week's SDKs (5 already rejected 1.7.48).
+func TestDefaultClientVersionLagIsTen(t *testing.T) {
+	if defaultClientVersionLag != 10 {
+		t.Fatalf("defaultClientVersionLag = %d, want 10", defaultClientVersionLag)
+	}
+	c := baseCfg() // ClientVersionLag unset -> normalize fills the default
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	setServerVersion(t, "1.7.54")
+	p := newClientVersionPolicy(c.ClientVersionLag, c.ClientDownloadURL)
+	if !p.Enabled {
+		t.Fatal("policy disabled on a semver server")
+	}
+	if got, want := p.floorVersion(), "1.7.44"; got != want {
+		t.Fatalf("floor = %s, want %s", got, want)
+	}
+	if err := p.Check("1.7.44"); err != nil {
+		t.Fatalf("1.7.44 rejected: %v", err)
+	}
+	if err := p.Check("1.7.43"); err == nil {
+		t.Fatal("1.7.43 admitted, want client_outdated")
+	}
+}
+
 func TestFloorVersion(t *testing.T) {
 	cases := map[string]string{"1.7.40": "1.7.35", "1.7.3": "1.7.0", "2.0.0": "2.0.0", "dev": "", "1.7": "1.7.0"}
 	for sv, want := range cases {

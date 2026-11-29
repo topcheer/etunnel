@@ -204,7 +204,7 @@ sentinel errors `ErrConnect`, `ErrWelcomeTimeout`, `ErrParseWelcome`
 
 A release server knows its own semver (`server.Version`, injected with
 `-ldflags "-X github.com/topcheer/etunnel/server.Version=<VERSION>"`) and
-gates `hello.version` with `-client-version-lag N` (default 5, `-1` disables).
+gates `hello.version` with `-client-version-lag N` (default 10, `-1` disables).
 With S = server and C = client (`major.minor.patch`, a missing patch is 0):
 
 | case | result |
