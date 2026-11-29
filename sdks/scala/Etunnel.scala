@@ -15,7 +15,8 @@ import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse, WebSocket}
 import java.nio.ByteBuffer
 import java.time.Duration
-import java.util.concurrent.{CompletionStage, ConcurrentHashMap, CountDownLatch}
+import java.util.concurrent.{CompletionStage, ConcurrentHashMap, CountDownLatch, Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 object MiniJson {
@@ -95,8 +96,176 @@ object Etunnel {
    * reconnecting. The message is the server's own, Upgrade URL included. */
   class ClientOutdatedException(message: String) extends RuntimeException(message)
 
-  /** A live tunnel: the assigned URL plus the token that reclaims it on reconnect. */
-  case class Tunnel(url: String, resumeToken: String)
+  /** A live tunnel: the assigned URL plus the token that reclaims it on reconnect.
+    * `hostname` is the public name the edge routes. The edge liveness probe
+    * started by connect() lives in a body field (not a constructor parameter),
+    * so equality/apply/copy stay on the three welcome values. */
+  final case class Tunnel(url: String, resumeToken: String, hostname: String = "") {
+    /** Started by connect(); null when probing is disabled. */
+    private[etunnel] var probe: EdgeProbe = _
+
+    /** Result of the most recent edge probe (Unknown until the first one completes). */
+    def edgeState(): EdgeState = if (probe == null) EdgeState.Unknown else probe.state
+
+    /** Reason carried by the bye that closed this tunnel ("" while open). */
+    def closeReason(): String = if (probe == null) "" else probe.closeReason
+
+    /** True once close() ran or the socket is gone. */
+    def isClosed: Boolean = probe != null && probe.isClosed
+
+    def close(): Unit = close("client closed")
+
+    /** Sends bye with `reason` and closes the socket; idempotent. Stops the edge probe. */
+    def close(reason: String): Unit = if (probe != null) probe.close(reason)
+  }
+
+  // --- Edge liveness probe (PROTOCOL.md 3a, mirrors sdk/edge.go) ---
+  // ping/pong only proves the control socket is alive; the public hostname can
+  // stop routing while the socket stays up. The SDK therefore probes its own
+  // URL periodically and makes the result observable (Tunnel.edgeState),
+  // closing the tunnel only when the edge itself says it no longer knows the
+  // hostname (a reconnect re-lands it).
+
+  /** Probe path answered by the edge itself (literal mirror of server.EdgeHealthPath). */
+  val EdgeHealthPath = "/.well-known/etunnel-health"
+  /** Marks a genuine edge answer (200 or 404); anything without it is "unreachable". */
+  val EdgeHeader = "X-Etunnel-Edge"
+  /** connect(edgeProbeInterval = 0) means this cadence (ms). */
+  val DefaultEdgeProbeIntervalMs = 60_000L
+  /** Bounds one probe request (ms). */
+  val EdgeProbeTimeoutMs = 10_000L
+  // Caps the wait before the very first probe so a short interval in tests is
+  // not stretched by the production delay.
+  private val EdgeProbeFirstDelayMs = 3_000L
+  // Consecutive "tunnel unknown" answers from the edge that close the tunnel.
+  private val EdgeLostThreshold = 2
+  // Bounds how often a persistently unreachable edge is reported after the
+  // first transition line.
+  private val EdgeProbeFailLogEveryMs = 5 * 60_000L
+
+  /** What the last edge probe established about the public hostname. */
+  sealed trait EdgeState { def label: String; override def toString: String = label }
+  object EdgeState {
+    /** No probe has completed yet (fresh tunnel, or probes disabled). */
+    case object Unknown extends EdgeState { val label = "unknown" }
+    /** The edge answered for this tunnel's hostname. */
+    case object Ok extends EdgeState { val label = "ok" }
+    /** The probe did not reach an etunnel edge from this host (offline, DNS,
+      * captive portal, proxy). Visitors may still be fine - the tunnel stays up. */
+    case object Unreachable extends EdgeState { val label = "unreachable" }
+  }
+
+  // The probe deliberately uses the host's default network path (default proxy
+  // selector, environment proxies honoured): it must see what a local browser
+  // would see, not localHttp, which bypasses proxies for the local service.
+  private val edgeHttp = HttpClient.newBuilder()
+    .connectTimeout(Duration.ofMillis(EdgeProbeTimeoutMs))
+    .build()
+
+  /** One tunnel's edge probe loop: runs on a daemon timer until the tunnel
+    * closes; never touches the local-service transport. */
+  private[etunnel] final class EdgeProbe(ws: WebSocket, url: String, hostname: String, intervalMs: Long, base: String)
+      extends Runnable {
+    @volatile var state: EdgeState = EdgeState.Unknown
+    @volatile var closeReason: String = ""
+    private val closed = new AtomicBoolean(false)
+    private val exec: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r =>
+      val t = new Thread(r, "etunnel-edge-probe")
+      t.setDaemon(true)
+      t
+    }
+    private var lost = 0
+    private var lastFailLog = 0L
+
+    // First probe after min(interval, 3s) - a short interval is not stretched
+    // by the production delay.
+    exec.scheduleWithFixedDelay(this, math.min(intervalMs, EdgeProbeFirstDelayMs), intervalMs, TimeUnit.MILLISECONDS)
+
+    def isClosed: Boolean = closed.get || ws.isInputClosed || ws.isOutputClosed
+    def stop(): Unit = exec.shutdownNow()
+
+    def close(reason: String): Unit = {
+      if (!closed.compareAndSet(false, true)) return
+      closeReason = if (reason == null || reason.isEmpty) "client closed" else reason
+      stop()
+      try ws.sendText(s"""{"type":"bye","reason":"${MiniJson.esc(closeReason)}"}""", true).join()
+      catch { case _: Exception => }
+      try ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye") catch { case _: Exception => }
+    }
+
+    override def run(): Unit =
+      try {
+        // Stop with the tunnel (no leaked timer): a dead socket needs no probe.
+        if (isClosed) { stop(); return }
+        step()
+      } catch {
+        // scheduleWithFixedDelay silently cancels a task that throws; keep looping.
+        case e: Throwable => System.err.println(s"etunnel: edge probe: $e")
+      }
+
+    private def step(): Unit = {
+      val r = probe()
+      lost = if (r.lost) lost + 1 else 0
+      if (r.state != state) {
+        state = r.state
+        r.state match {
+          case EdgeState.Ok => System.err.println(s"etunnel: edge reachable: $hostname routes to this tunnel")
+          case EdgeState.Unreachable =>
+            System.err.println(s"etunnel: edge unreachable: ${r.err} (the public URL may not work from this host; tunnel kept)")
+            lastFailLog = System.currentTimeMillis()
+          case EdgeState.Unknown => ()
+        }
+      } else if (state == EdgeState.Unreachable && System.currentTimeMillis() - lastFailLog >= EdgeProbeFailLogEveryMs) {
+        System.err.println(s"etunnel: edge still unreachable: ${r.err}")
+        lastFailLog = System.currentTimeMillis()
+      }
+      if (lost >= EdgeLostThreshold) {
+        System.err.println(s"etunnel: edge does not know this tunnel ($lost consecutive probes): closing so a reconnect re-lands it")
+        close("edge lost tunnel")
+        stop()
+      }
+    }
+
+    private case class Probe(state: EdgeState, lost: Boolean, err: String)
+
+    private def unreachable(err: String) = Probe(EdgeState.Unreachable, lost = false, err)
+
+    /** One GET classified per PROTOCOL.md 3a. lost is true only for a marked
+      * 404; every other failure is unreachable. */
+    private def probe(): Probe = {
+      val target = (if (base.isEmpty) url else base) + EdgeHealthPath
+      val resp =
+        try {
+          val req = HttpRequest.newBuilder(URI.create(target))
+            .timeout(Duration.ofMillis(EdgeProbeTimeoutMs))
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-store")
+            .header("User-Agent", "etunnel-edge-probe/" + VERSION)
+            .GET()
+            .build()
+          // When `base` overrides the URL the Go SDK still sends
+          // Host: <welcome.hostname> (the edge routes and vouches by Host).
+          // java.net.http refuses a restricted Host header on the builder, so
+          // the override is probed under its own host.
+          Some(edgeHttp.send(req, HttpResponse.BodyHandlers.ofByteArray()))
+        } catch {
+          case e: Exception =>
+            return unreachable("etunnel: edge probe: " + Option(e.getMessage).getOrElse(e.toString))
+        }
+      val code = resp.get.statusCode()
+      if (!resp.get.headers().firstValue(EdgeHeader).isPresent)
+        return unreachable(s"etunnel: edge probe: $hostname answered $code without $EdgeHeader (not an etunnel edge)")
+      code match {
+        case 200 => Probe(EdgeState.Ok, lost = false, null)
+        case 404 => Probe(EdgeState.Unknown, lost = true, s"etunnel: edge probe: $hostname: edge reports no tunnel for this hostname")
+        case _   => unreachable(s"etunnel: edge probe: $hostname: unexpected status $code")
+      }
+    }
+  }
+
+  /** ETUNNEL_EDGE_PROBE_INTERVAL_MS (CLI): absent/0 = 60s default, negative disables. */
+  def envEdgeProbeIntervalMs: Long =
+    sys.env.get("ETUNNEL_EDGE_PROBE_INTERVAL_MS").flatMap(s => scala.util.Try(s.trim.toLong).toOption).getOrElse(0L)
 
   /** The one stdout line every SDK prints once a tunnel is up. Bare URL only:
     * never the Tunnel case class, whose toString would also leak resumeToken
@@ -372,7 +541,8 @@ the tunnel stays connected and keeps retrying for you.</div>
   }
 
   def connect(server: String, localPort: Int, token: String = null, subdomain: String = null,
-              resume: String = null, routes: Seq[Route] = null): Tunnel = {
+              resume: String = null, routes: Seq[Route] = null,
+              edgeProbeInterval: Long = 0, edgeProbeUrl: String = null): Tunnel = {
     val http = localHttp
     val norm = if (routes != null) normalizeRoutes(routes) else null
     if (norm != null && norm.isEmpty) throw new IllegalArgumentException("etunnel: routes must not be empty")
@@ -407,7 +577,16 @@ the tunnel stays connected and keeps retrying for you.</div>
       if (h.errCode == "client_outdated") throw new ClientOutdatedException(s"etunnel: ${h.err}")
       throw new RuntimeException(s"etunnel: ${h.err}")
     }
-    Tunnel(h.info("url").toString, h.info.get("resumeToken").map(_.toString).getOrElse(""))
+    // Edge liveness probe (PROTOCOL.md 3a): negative interval = disabled. The
+    // base override is trimmed of trailing slashes like the Go SDK.
+    val url = h.info("url").toString
+    val resumeTok = h.info.get("resumeToken").map(_.toString).getOrElse("")
+    val hostname = h.info.get("hostname").map(_.toString).getOrElse("")
+    val intervalMs = if (edgeProbeInterval == 0) DefaultEdgeProbeIntervalMs else edgeProbeInterval
+    val base = Option(edgeProbeUrl).map(_.replaceAll("/+$", "")).getOrElse("")
+    val t = new Tunnel(url, resumeTok, hostname)
+    if (intervalMs >= 0) t.probe = new EdgeProbe(ws, url, hostname, intervalMs, base)
+    t
   }
 
   // --- CLI loopback login (RFC 8252 style; server /auth/cli/* endpoints) ---
@@ -503,7 +682,7 @@ object Main {
     if (sys.env.get("ETUNNEL_RECONNECT").contains("0")) {
       // original single-shot behavior
       try {
-        val tunnel = Etunnel.connect(server, port, token, subdomain)
+        val tunnel = Etunnel.connect(server, port, token, subdomain, edgeProbeInterval = Etunnel.envEdgeProbeIntervalMs)
         // connect() returns the Tunnel case class - printing it whole emitted
         // "TUNNEL_URL: Tunnel(http://..., <resumeToken>)".
         println(Etunnel.tunnelUrlLine(tunnel))
@@ -523,7 +702,8 @@ object Main {
     var resume = "" // server-signed token: reclaim the same subdomain on reconnect
     while (!stopped.get()) {
       var tunnel: Etunnel.Tunnel = null
-      try tunnel = Etunnel.connect(server, port, token, subdomain, if (resume.isEmpty) null else resume)
+      try tunnel = Etunnel.connect(server, port, token, subdomain, if (resume.isEmpty) null else resume,
+        edgeProbeInterval = Etunnel.envEdgeProbeIntervalMs)
       catch {
         case e: Etunnel.ClientOutdatedException =>
           System.err.println(s"etunnel: ${e.getMessage}")

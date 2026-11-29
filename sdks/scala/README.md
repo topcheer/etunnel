@@ -57,7 +57,7 @@ object Main {
     Thread.currentThread().join()
   }
 }
-- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive. This SDK has no close() method: the tunnel lives as long as the JVM (or close the socket with Etunnel.lastWs.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, "bye")). It is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Named arguments: Etunnel.connect(server, 3000, token = "...", subdomain = "myapp", routes = Seq(Etunnel.Route("/api", "127.0.0.1:8080", strip = true))).
+- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive; call t.close() on shutdown to release the subdomain (or Etunnel.lastWs.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, "bye")). It is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Named arguments: Etunnel.connect(server, 3000, token = "...", subdomain = "myapp", routes = Seq(Etunnel.Route("/api", "127.0.0.1:8080", strip = true)), edgeProbeInterval = 0, edgeProbeUrl = null). The local app sees the public host in the X-Forwarded-Host header (Host stays the local address).
 - Do not invent other options. Full API/options: https://github.com/topcheer/etunnel/blob/main/sdks/scala/README.md#api and #multi-target-routing. Wire protocol: https://github.com/topcheer/etunnel/blob/main/PROTOCOL.md
 ```
 
@@ -86,6 +86,17 @@ server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 exactly `TUNNEL_URL: <url>`; 1.7.35 printed `Tunnel(<url>,<resumeToken>)`
 there instead).
 
+**Checks its own public URL.** Every 60 s the tunnel probes
+`https://<hostname>/.well-known/etunnel-health` (answered by the edge
+itself; PROTOCOL.md 3a). Two consecutive "edge does not know this tunnel"
+answers close the tunnel with reason `edge lost tunnel` so the reconnect loop
+re-lands it; an edge that cannot be reached from this host only flips
+`t.edgeState()` to `Unreachable` (tunnel kept). Options:
+`edgeProbeInterval` (ms; `0` = 60 s, negative disables), `edgeProbeUrl`
+(override probe base URL); state via `t.edgeState()` → `EdgeState.Unknown` /
+`Ok` / `Unreachable` (`toString` = `unknown` / `ok` / `unreachable`). CLI knob:
+`ETUNNEL_EDGE_PROBE_INTERVAL_MS`.
+
 ## Embed
 
 ```scala
@@ -109,13 +120,21 @@ tool. With the Maven Central artifacts the same `Main` ran from sbt
 `scala-maven-plugin` project - each printed the URL and the probe through the
 tunnel returned the local service.
 
+**Host header:** `java.net.http` forbids overriding `Host`, so the local app
+sees `Host` as the local address (`127.0.0.1:<port>`); it must read the
+public host from the `X-Forwarded-Host` request header (forwarded unchanged),
+e.g. for absolute URLs or Origin checks.
+
 ## API
 
 | Symbol | Returns / effect |
 |---|---|
-| `Etunnel.connect(server, localPort, token = null, subdomain = null, resume = null, routes = null)` | `Tunnel` (blocking until `welcome`; `localPort` may be `0` when `routes` is set) |
-| `Tunnel.url` / `.resumeToken` | case-class fields from the `welcome` frame (pass `resumeToken` back as `resume` to reclaim the subdomain) |
-| `Etunnel.lastWs` | the live `java.net.http.WebSocket` (there is no `close()`; `sendClose(...)` on it releases the subdomain) |
+| `Etunnel.connect(server, localPort, token = null, subdomain = null, resume = null, routes = null, edgeProbeInterval = 0, edgeProbeUrl = null)` | `Tunnel` (blocking until `welcome`; `localPort` may be `0` when `routes` is set; `edgeProbeInterval` is ms, negative disables) |
+| `Tunnel.url` / `.resumeToken` / `.hostname` | case-class fields from the `welcome` frame (pass `resumeToken` back as `resume` to reclaim the subdomain) |
+| `Tunnel.edgeState()` | `Etunnel.EdgeState` from the last edge probe: `Unknown` / `Ok` / `Unreachable` |
+| `Tunnel.close()` / `Tunnel.close(reason)` | sends `bye` (with the reason) + a WebSocket close, releasing the subdomain; idempotent, stops the edge probe (added with the edge probe; before that only `Etunnel.lastWs.sendClose(...)` existed) |
+| `Tunnel.closeReason()` / `Tunnel.isClosed` | the bye reason of the close (`"edge lost tunnel"` when the edge probe closed it) / whether the tunnel is gone |
+| `Etunnel.lastWs` | the live `java.net.http.WebSocket` (the tunnel object the CLI watches) |
 | `Etunnel.Route(prefix, addr, strip = false)` | one route row for `routes: Seq[Route]` |
 | `Etunnel.normalizeRoutes(Seq[Route])` / `Etunnel.routeFor(Array[Route], pathAndQuery)` | the route-table helpers the tunnel itself uses |
 
@@ -130,6 +149,7 @@ Options: default arguments keep call sites short - `Etunnel.connect(server, 3000
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL_MS` | edge probe cadence in ms (0/absent = 60 s, negative disables) | `60000` |
 
 ## License
 

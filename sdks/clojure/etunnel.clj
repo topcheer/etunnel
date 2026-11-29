@@ -9,10 +9,57 @@
   (:require [cheshire.core :as json])
   (:import [java.net URI]
            [java.net.http HttpClient HttpClient$Version HttpRequest
-            HttpRequest$BodyPublishers HttpResponse$BodyHandlers WebSocket
+            HttpRequest$BodyPublishers HttpResponse HttpResponse$BodyHandlers WebSocket
             WebSocket$Listener]
            [java.nio ByteBuffer]
-           [java.util.concurrent ConcurrentHashMap]))
+           [java.util.concurrent ConcurrentHashMap Executors ScheduledExecutorService
+            ThreadFactory TimeUnit]))
+
+;; --- Edge liveness probe (PROTOCOL.md 3a, mirrors sdk/edge.go) ---
+;; ping/pong only proves the control socket is alive; the public hostname can
+;; stop routing while the socket stays up. The SDK therefore probes its own URL
+;; periodically and makes the result observable (:edge-state in the tunnel map,
+;; `edge-state`), closing the tunnel only when the edge itself says it no
+;; longer knows the hostname (a reconnect re-lands it).
+
+(def ^:const edge-health-path
+  "Probe path answered by the edge itself (literal mirror of the server's)."
+  "/.well-known/etunnel-health")
+
+(def ^:const edge-header
+  "Marks a genuine edge answer (200 or 404); anything without it is unreachable."
+  "X-Etunnel-Edge")
+
+(def ^:const default-edge-probe-interval-ms
+  "connect! with :edge-probe-interval nil/0 probes this often (ms)."
+  60000)
+
+(def ^:const edge-probe-timeout-ms
+  "Bounds one probe request (ms)."
+  10000)
+
+;; Caps the wait before the very first probe so a short interval in tests is
+;; not stretched by the production delay.
+(def ^:private edge-probe-first-delay-ms 3000)
+;; Consecutive "tunnel unknown" answers from the edge that close the tunnel.
+(def ^:private edge-lost-threshold 2)
+;; Bounds how often a persistently unreachable edge is reported after the first
+;; transition line.
+(def ^:private edge-probe-fail-log-every-ms 300000)
+
+;; The probe deliberately uses the host's default network path (default proxy
+;; selector, environment proxies honoured): it must see what a local browser
+;; would see, not the local-service client, which bypasses proxies.
+(def ^:private edge-http
+  (.. (HttpClient/newBuilder)
+      (connectTimeout (java.time.Duration/ofMillis edge-probe-timeout-ms))
+      build))
+
+(defn- logf
+  "One lifecycle line on stderr, in the SDK's usual `etunnel: ...` style."
+  [fmt & args]
+  (binding [*out* *err*]
+    (println (str "etunnel: " (apply format fmt args)))))
 
 (def ^:const maxp 32768)
 (def ^:private hop
@@ -170,6 +217,122 @@ the tunnel stays connected and keeps retrying for you.</div>
 ;; SDK version reported in hello.version; stamped by scripts/bump-release.py.
 (def version "1.7.52")
 
+(defn- edge-probe-once!
+  "One GET classified per PROTOCOL.md 3a. Returns {:state :ok|:unreachable|:unknown
+   :lost bool :err string}; :lost is true only for a marked 404 - every other
+   failure is unreachable."
+  [^WebSocket ws url hostname base]
+  (let [target (str (if (clojure.string/blank? base) url base) edge-health-path)
+        unreachable (fn [err] {:state :unreachable :lost false :err err})]
+    (try
+      (let [builder (-> (HttpRequest/newBuilder)
+                        (.uri (URI/create target))
+                        (.timeout (java.time.Duration/ofMillis edge-probe-timeout-ms))
+                        (.header "Accept" "application/json")
+                        (.header "Cache-Control", "no-store")
+                        (.header "User-Agent" (str "etunnel-edge-probe/" version))
+                        .GET)
+            resp (.send ^HttpClient edge-http (.build builder) (HttpResponse$BodyHandlers/ofByteArray))
+            code (.statusCode ^HttpResponse resp)]
+        ;; When `base` overrides the URL the Go SDK still sends
+        ;; Host: <welcome.hostname> (the edge routes and vouches by Host).
+        ;; java.net.http refuses a restricted Host header on the builder, so
+        ;; the override is probed under its own host.
+        (if-not (.isPresent (.firstValue (.headers resp) edge-header))
+          (unreachable (format "etunnel: edge probe: %s answered %d without %s (not an etunnel edge)"
+                               hostname code edge-header))
+          (case code
+            200 {:state :ok :lost false :err nil}
+            404 {:state :unknown :lost true
+                 :err (format "etunnel: edge probe: %s: edge reports no tunnel for this hostname" hostname)}
+            (unreachable (format "etunnel: edge probe: %s: unexpected status %d" hostname code)))))
+      (catch Exception e
+        (unreachable (str "etunnel: edge probe: " (or (.getMessage e) (str e))))))))
+
+(defn- edge-probe-step!
+  "One scheduled run: classify, record state transitions (logged once each, then
+   at most every 5 min while unreachable), and close when the edge has forgotten
+   the tunnel edge-lost-threshold probes in a row. Returns true when it closed."
+  [t close-with! lost last-fail-log]
+  (let [r (edge-probe-once! ^WebSocket (:ws t) (:url t) (:hostname t) (:edge-probe-base t))
+        state (:state r)
+        edge-state (:edge-state t)]
+    (reset! lost (if (:lost r) (inc @lost) 0))
+    (if (= state @edge-state)
+      (when (and (= state :unreachable)
+                 (>= (- (System/currentTimeMillis) @last-fail-log) edge-probe-fail-log-every-ms))
+        (logf "edge still unreachable: %s" (:err r))
+        (reset! last-fail-log (System/currentTimeMillis)))
+      (do
+        (reset! edge-state state)
+        (case state
+          :ok          (logf "edge reachable: %s routes to this tunnel" (:hostname t))
+        :unreachable (do (logf "edge unreachable: %s (the public URL may not work from this host; tunnel kept)" (:err r))
+                         (reset! last-fail-log (System/currentTimeMillis)))
+        nil)))
+    (when (>= @lost edge-lost-threshold)
+      (logf "edge does not know this tunnel (%d consecutive probes): closing so a reconnect re-lands it" @lost)
+      (close-with! "edge lost tunnel")
+      true)))
+
+(defn- start-edge-probe!
+  "Schedules the edge probe loop for tunnel map `t` on a daemon timer. Returns
+   the ScheduledExecutorService, or nil when probing is disabled (negative
+   interval-ms). The loop stops with the tunnel: close-with! shuts the executor
+   down, and a dead socket is noticed on the next tick."
+  [t close-with! interval-ms]
+  (when-not (neg? interval-ms)
+    (let [^WebSocket ws (:ws t)
+          closed (:closed t)
+          exec ^ScheduledExecutorService
+          (Executors/newSingleThreadScheduledExecutor
+            (reify ThreadFactory
+              (newThread [_ r]
+                (doto (Thread. ^Runnable r "etunnel-edge-probe") (.setDaemon true)))))
+          lost (atom 0)
+          last-fail-log (atom 0)
+          every (max 1 interval-ms)
+          task (fn []
+                 (try
+                   ;; Stop with the tunnel (no leaked timer): a dead socket needs no probe.
+                   (if (or @closed (.isInputClosed ws) (.isOutputClosed ws))
+                     (.shutdownNow exec)
+                     (when (edge-probe-step! t close-with! lost last-fail-log)
+                       (.shutdownNow exec)))
+                   (catch Throwable e
+                     ;; scheduleWithFixedDelay silently cancels a task that throws; keep looping.
+                     (binding [*out* *err*] (println "etunnel: edge probe:" (.getMessage e))))))]
+      ;; First probe after min(interval, 3s) - a short interval is not
+      ;; stretched by the production delay.
+      (.scheduleWithFixedDelay exec task (min every edge-probe-first-delay-ms) every TimeUnit/MILLISECONDS)
+      exec)))
+
+(defn edge-state
+  "Result of the most recent edge probe for tunnel map t (PROTOCOL.md 3a):
+   :unknown (no probe completed / probing disabled), :ok, or :unreachable.
+   Also readable as @(:edge-state t)."
+  [t]
+  (some-> t :edge-state deref))
+
+(defn close-reason
+  "Reason carried by the bye that closed the tunnel (\"\" while open)."
+  [t]
+  (some-> t :close-reason deref))
+
+(defn closed?
+  "True once close! ran (with any reason) or the socket is gone."
+  [t]
+  (boolean
+   (or (some-> t :closed deref)
+       (let [^WebSocket ws (:ws t)]
+         (or (.isInputClosed ws) (.isOutputClosed ws))))))
+
+(defn- env-edge-probe-interval
+  "ETUNNEL_EDGE_PROBE_INTERVAL_MS (CLI): nil/0 = 60s default, negative disables."
+  []
+  (when-let [s (not-empty (some-> (System/getenv "ETUNNEL_EDGE_PROBE_INTERVAL_MS") .trim))]
+    (try (Long/parseLong s) (catch Exception _ nil))))
+
 (defn- handle-text
   [ws ctx m]
   (case (:type m)
@@ -180,7 +343,7 @@ the tunnel stays connected and keeps retrying for you.</div>
                         {:proto-error (str "etunnel: proto_version: server speaks protocol v" (:proto m) "; update the SDK")
                          :ws ws})
                 (reset! (:state ctx)
-                {:url (:url m) :ws ws
+                {:url (:url m) :ws ws :hostname (or (:hostname m) "")
                  ;; server-signed token: reclaim the same subdomain on reconnect
                  :resume-token (or (:resumeToken m) "")
                  :close! (fn []
@@ -243,9 +406,15 @@ the tunnel stays connected and keeps retrying for you.</div>
 (defn connect!
   "Connects to the etunnel server exposing the local service at local
   (\"127.0.0.1:3000\" or a port number). Blocks until the server's welcome
-  (15s timeout) and returns the state map with :url, :ws, :resume-token and
-  :close! - a plain map, so (:url t) / (close! t), no deref."
-  [server local & {:keys [token subdomain resume routes]}]
+  (15s timeout) and returns the state map with :url, :hostname, :ws,
+  :resume-token and :close! - a plain map, so (:url t) / (close! t), no deref.
+  Edge probe (PROTOCOL.md 3a): :edge-probe-interval (ms; nil/0 = 60s default,
+  negative disables) and :edge-probe-url (override base URL; probed under its
+  own host - java.net.http forbids setting Host). The result is exposed via
+  (edge-state t) / (:edge-state t) - an atom holding :unknown|:ok|:unreachable -
+  and (close-reason t); two consecutive 'edge does not know this tunnel'
+  answers close the tunnel with reason \"edge lost tunnel\"."
+  [server local & {:keys [token subdomain resume routes edge-probe-interval edge-probe-url]}]
   (let [routes (when routes (normalize-routes routes))
         _ (when (and routes (empty? routes))
             (throw (ex-info "etunnel: routes must not be empty" {})))
@@ -301,16 +470,48 @@ the tunnel stays connected and keeps retrying for you.</div>
         ;; server error frame (e.g. client_outdated): surface code + message
         ;; verbatim instead of letting connect! time out with the text lost.
         (throw (ex-info e {:code (:code s)})))
-      s)))
+      ;; Edge liveness probe (PROTOCOL.md 3a): negative interval disables it.
+      ;; The base override is trimmed of trailing slashes like the Go SDK.
+      (let [interval-ms (long (if (nil? edge-probe-interval) 0 edge-probe-interval))
+            interval-ms (if (zero? interval-ms) default-edge-probe-interval-ms interval-ms)
+            base (clojure.string/replace (str (or edge-probe-url "")) #"/+$" "")
+            ^WebSocket ws ws
+            closed (atom false)
+            close-reason (atom "")
+            exec (atom nil)
+            close-with!
+            (fn close-with! [reason]
+              ;; idempotent: the first close wins and records its reason.
+              (when (compare-and-set! closed false true)
+                (reset! close-reason (if (clojure.string/blank? (str reason)) "client closed" (str reason)))
+                (some-> ^ScheduledExecutorService @exec (.shutdownNow))
+                (try (send-text! ws (json/generate-string {:type "bye" :reason @close-reason}))
+                     (catch Exception _))
+                (try (.join (.sendClose ws WebSocket/NORMAL_CLOSURE "bye"))
+                     (catch Exception _)))
+              nil)
+            t (assoc s
+                     :edge-probe-base base
+                     :edge-state (atom :unknown)
+                     :close-reason close-reason
+                     :closed closed
+                     :close-with! close-with!
+                     :close! #(close-with! "client closed"))]
+        (reset! exec (start-edge-probe! t close-with! interval-ms))
+        t))))
 
 (defn close!
-  "Closes a tunnel opened by connect!: sends `bye` and releases the socket.
-  The state map is immutable, so closing the same tunnel twice throws (the
-  underlying WebSocket is already closed)."
-  [t]
-  (when-let [f (:close! t)]
-    (f))
-  nil)
+  "Closes a tunnel opened by connect!: sends `bye` (reason `client closed`, or
+  the given reason) and releases the socket. The state map is immutable, so
+  closing the same tunnel twice is a no-op (the reason of the first close wins)."
+  ([t]
+   (when-let [f (:close! t)]
+     (f))
+   nil)
+  ([t reason]
+   (when-let [f (:close-with! t)]
+     (f reason))
+   nil))
 
 (defn- next-delay
   "Exponential backoff step, capped at 30s."
@@ -327,7 +528,8 @@ the tunnel stays connected and keeps retrying for you.</div>
    client_outdated is terminal (retrying cannot help): exits non-zero."
   [server local token subdomain resume]
   (try
-    (connect! server local :token token :subdomain subdomain :resume resume)
+    (connect! server local :token token :subdomain subdomain :resume resume
+              :edge-probe-interval (env-edge-probe-interval))
     (catch clojure.lang.ExceptionInfo e
       (binding [*out* *err*]
         (println "etunnel:" (.getMessage e)))
@@ -353,7 +555,8 @@ the tunnel stays connected and keeps retrying for you.</div>
     (if (= "0" (System/getenv "ETUNNEL_RECONNECT"))
       ;; original single-shot behavior: connect once, keep alive until interrupted
       (try
-        (let [t (connect! server local :token token :subdomain subdomain)]
+        (let [t (connect! server local :token token :subdomain subdomain
+                           :edge-probe-interval (env-edge-probe-interval))]
           (println "TUNNEL_URL:" (:url t))
           (flush)
           @(promise))

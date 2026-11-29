@@ -40,7 +40,7 @@ Integrate etunnel (Clojure SDK) into this project to expose the local service on
 (def t (et/connect! "wss://t.etun.uk/tunnel" 3000))
 (println "TUNNEL_URL:" (:url t))
 @(promise) ; keep the tunnel alive; it closes with the JVM
-- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive; call (et/close! t) on shutdown to release the subdomain (connect! returns a plain map with :url, :ws, :resume-token and :close!, not an atom). This SDK is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Keyword arguments: (et/connect! server 3000 :token "..." :subdomain "myapp" :routes [{:prefix "/api" :addr "127.0.0.1:8080" :strip true}]).
+- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive; call (et/close! t) on shutdown to release the subdomain (connect! returns a plain map with :url, :ws, :resume-token and :close!, not an atom; :edge-state is an atom read via (etunnel/edge-state t)). This SDK is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Keyword arguments: (et/connect! server 3000 :token "..." :subdomain "myapp" :routes [{:prefix "/api" :addr "127.0.0.1:8080" :strip true}] :edge-probe-interval nil :edge-probe-url nil). The local app sees the public host in the X-Forwarded-Host header (Host stays the local address).
 - Do not invent other options. Full API/options: https://github.com/topcheer/etunnel/blob/main/sdks/clojure/README.md#api and #multi-target-routing. Wire protocol: https://github.com/topcheer/etunnel/blob/main/PROTOCOL.md
 ```
 
@@ -65,6 +65,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Checks its own public URL.** Every 60 s the tunnel probes
+`https://<hostname>/.well-known/etunnel-health` (answered by the edge
+itself; PROTOCOL.md 3a). Two consecutive "edge does not know this tunnel"
+answers close the tunnel with reason `edge lost tunnel` so the reconnect loop
+re-lands it; an edge that cannot be reached from this host only flips the
+state to `:unreachable` (tunnel kept). Options: `:edge-probe-interval` (ms;
+nil/`0` = 60 s, negative disables), `:edge-probe-url` (override probe base
+URL); state via `(etunnel/edge-state t)` / `@(:edge-state t)` → `:unknown` |
+`:ok` | `:unreachable`. CLI knob: `ETUNNEL_EDGE_PROBE_INTERVAL_MS`.
+
 ## Embed
 
 ```clojure
@@ -82,14 +92,21 @@ Verified against the published 1.7.36 artifact with `clojure -M -m app` and a
 deps.edn listing only `etunnel-clj`; `(et/close! t)` closed the session
 (server log: `close ... reason=read closed`).
 
+**Host header:** `java.net.http` forbids overriding `Host`, so the local app
+sees `Host` as the local address (`127.0.0.1:<port>`); it must read the
+public host from the `X-Forwarded-Host` request header (forwarded unchanged),
+e.g. for absolute URLs or Origin checks.
+
 ## API
 
 | Symbol | Returns / effect |
 |---|---|
-| `(connect! server local & {:keys [token subdomain resume routes]})` | state map `{:url :ws :resume-token :close!}` (blocking until `welcome`; `local` is a port or `"host:port"`, may be `nil` when `:routes` is given) |
+| `(connect! server local & {:keys [token subdomain resume routes edge-probe-interval edge-probe-url]})` | state map `{:url :hostname :ws :resume-token :close! :edge-state :close-reason ...}` (blocking until `welcome`; `local` is a port or `"host:port"`, may be `nil` when `:routes` is given) |
 | `(:url t)` | public HTTPS URL from the `welcome` frame |
 | `(:resume-token t)` | server-signed token; pass it back as `:resume` to reclaim the subdomain |
-| `(close! t)` | sends `bye` + a WebSocket close, releasing the subdomain (same as `((:close! t))`; closing twice throws) |
+| `(edge-state t)` / `@(:edge-state t)` | `:unknown` / `:ok` / `:unreachable` from the last edge probe (PROTOCOL.md 3a) |
+| `(close! t)` / `(close! t reason)` | sends `bye` (with the reason) + a WebSocket close, releasing the subdomain (same as `((:close! t))`); a second close is a no-op, stops the edge probe |
+| `(close-reason t)` / `(closed? t)` | the bye reason of the close (`"edge lost tunnel"` when the edge probe closed it) / whether the tunnel is gone |
 
 Options: keyword arguments - `(et/connect! server 3000 :subdomain "myapp" :token "et_...")`; `:routes` takes `{:prefix :addr :strip}` rows (see below).
 
@@ -102,6 +119,7 @@ Options: keyword arguments - `(et/connect! server 3000 :subdomain "myapp" :token
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL_MS` | edge probe cadence in ms (0/absent = 60 s, negative disables) | `60000` |
 
 ## License
 
