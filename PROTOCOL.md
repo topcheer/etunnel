@@ -256,9 +256,14 @@ bidirectional pipe (§5).
 headers: any client-supplied `X-Forwarded-For`, `X-Forwarded-Host` or
 `X-Real-Ip` is discarded and replaced with the observed peer address
 (`X-Forwarded-For`), the public `Host` (`X-Forwarded-Host`) and the same peer
-IP (`X-Real-Ip`), alongside `X-Forwarded-Proto`. The canonical Go SDK restores
-`X-Forwarded-Host` as the request `Host` the local service sees; other SDKs
-should read the header for absolute URLs and same-origin checks.
+IP (`X-Real-Ip`), alongside `X-Forwarded-Proto`. `X-Forwarded-Host` is the
+authoritative public host in every SDK. SDKs whose HTTP client allows a
+`Host` override replay it as the request `Host` the local service sees (Go,
+Python, Ruby, PHP, Perl, Rust, C, C++, Lua, Swift, Dart, C#, Android, Elixir);
+`fetch`- and `java.net.http`-based SDKs cannot override `Host` (Node,
+TypeScript, Deno, Java, Kotlin, Scala, Clojure; HarmonyOS undocumented), so
+there the local service sees its own address as `Host` and apps must read
+`X-Forwarded-Host` for absolute URLs and same-origin checks.
 
 The client executes the request against the local service and answers:
 

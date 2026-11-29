@@ -458,8 +458,12 @@ func forwardRequestHeaders(r *http.Request, isUpgrade bool) map[string][]string 
 	out["X-Forwarded-For"] = []string{remoteIP(r)}
 	out["X-Forwarded-Proto"] = []string{schemeOf(r)}
 	// Original public host (Go keeps r.Host out of r.Header): local apps
-	// need it for absolute URLs and Origin/Host same-origin checks. The Go
-	// SDK restores it as the request Host; other SDKs read the header.
+	// need it for absolute URLs and Origin/Host same-origin checks. SDKs whose
+	// HTTP client allows a Host override replay it as the request Host (Go,
+	// Python, Ruby, PHP, Perl, Rust, C, C++, Lua, Swift, Dart, C#, Android,
+	// Elixir); fetch- and java.net.http-based SDKs cannot (Node, TS, Deno,
+	// Java, Kotlin, Scala, Clojure, HarmonyOS) and document that apps read
+	// this header - it is the authoritative value in every SDK.
 	out["X-Forwarded-Host"] = []string{r.Host}
 	out["X-Real-Ip"] = []string{remoteIP(r)}
 	return out
