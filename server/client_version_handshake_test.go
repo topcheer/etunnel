@@ -68,26 +68,27 @@ func dialHello(t *testing.T, ts *httptest.Server, version string) map[string]any
 	return m
 }
 
-// End-to-end gate on the real handshake path: server 1.7.40 (lag 5) admits
-// 1.7.35, rejects 1.7.34 and version-less hellos with client_outdated + URL.
+// End-to-end gate on the real handshake path with the default lag (10):
+// server 1.7.40 admits 1.7.30, rejects 1.7.29 and version-less hellos with
+// client_outdated + URL.
 func TestHandshakeClientVersionGate(t *testing.T) {
 	const url = "https://dl.example/etunnel"
 	setServerVersion(t, "1.7.40")
 	ts := newVersionGateServer(t, func(c *Config) { c.ClientDownloadURL = url })
 
-	if m := dialHello(t, ts, "1.7.35"); m["type"] != "welcome" {
-		t.Fatalf("1.7.35 (lag 5): want welcome, got %v", m)
+	if m := dialHello(t, ts, "1.7.30"); m["type"] != "welcome" {
+		t.Fatalf("1.7.30 (default lag): want welcome, got %v", m)
 	}
 	if m := dialHello(t, ts, "1.7.41"); m["type"] != "welcome" {
 		t.Fatalf("1.7.41 (newer): want welcome, got %v", m)
 	}
-	for _, ver := range []string{"", "garbage", "1.7.34", "1.6.99"} {
+	for _, ver := range []string{"", "garbage", "1.7.29", "1.6.99"} {
 		m := dialHello(t, ts, ver)
 		if m["type"] != "error" || m["code"] != protocol.ErrCodeClientOutdated {
 			t.Fatalf("hello version %q: want error %s, got %v", ver, protocol.ErrCodeClientOutdated, m)
 		}
 		msg, _ := m["message"].(string)
-		for _, sub := range []string{"Upgrade: " + url, "this server runs 1.7.40", "requires SDK >= 1.7.35"} {
+		for _, sub := range []string{"Upgrade: " + url, "this server runs 1.7.40", "requires SDK >= 1.7.30"} {
 			if !strings.Contains(msg, sub) {
 				t.Errorf("hello version %q: message %q misses %q", ver, msg, sub)
 			}
@@ -105,8 +106,8 @@ func TestHandshakeClientVersionGateLogsRejection(t *testing.T) {
 	if m := dialHello(t, ts, "1.7.40"); m["type"] != "welcome" {
 		t.Fatalf("1.7.40: want welcome, got %v", m)
 	}
-	if m := dialHello(t, ts, "1.7.30"); m["code"] != protocol.ErrCodeClientOutdated {
-		t.Fatalf("1.7.30: want client_outdated, got %v", m)
+	if m := dialHello(t, ts, "1.7.29"); m["code"] != protocol.ErrCodeClientOutdated {
+		t.Fatalf("1.7.29: want client_outdated, got %v", m)
 	}
 	lines := cap.all()
 	var rejected []string
@@ -118,7 +119,7 @@ func TestHandshakeClientVersionGateLogsRejection(t *testing.T) {
 	if len(rejected) != 1 {
 		t.Fatalf("want exactly one client_outdated log line (admitted hellos log none), got %d: %v", len(rejected), lines)
 	}
-	for _, sub := range []string{`version="1.7.30"`, `floor 1.7.35`} {
+	for _, sub := range []string{`version="1.7.29"`, `floor 1.7.30`} {
 		if !strings.Contains(rejected[0], sub) {
 			t.Errorf("log line misses %s: %s", sub, rejected[0])
 		}
