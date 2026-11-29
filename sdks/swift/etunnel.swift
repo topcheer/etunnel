@@ -5,7 +5,7 @@
 import Foundation
 
 /// SDK version reported in hello.version (stamped by scripts/bump-release.py).
-public let etunnelSDKVersion = "1.7.52"
+public let etunnelSDKVersion = "1.7.53"
 
 // --- Edge liveness probe (PROTOCOL.md 3a; mirrors sdk/edge.go) ---
 // ping/pong only proves the control socket is alive. The public hostname can

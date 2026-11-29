@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.53 — 2026-11-29
+
+- **feat (server, all 22 SDKs)**: edge liveness probe. `ping`/`pong` only proved the control socket was alive; the public hostname could stop routing while it stayed up (peer lost the session, LB landed elsewhere, a middlebox rewrote `Host`) and apps kept publishing a dead URL. The edge now answers `GET <sub>.<domain>/.well-known/etunnel-health` itself (never forwarded to the local service; 200 = it knows the tunnel, 404 = it does not; both marked `X-Etunnel-Edge: 1`). Every SDK probes it every 60s: marked 200 → `edgeState` ok; marked 404 twice → close with reason `edge lost tunnel` so a reconnecting client re-lands the same subdomain; anything else → `edgeState` unreachable, logged, tunnel kept (visitors elsewhere may still be fine). Options `edgeProbeUrl` / `edgeProbeInterval` (env `ETUNNEL_EDGE_PROBE_URL` / `ETUNNEL_EDGE_PROBE_INTERVAL`), `edgeState` accessor per SDK; PROTOCOL.md 3a is normative. Also: Host header parity with the Go SDK in the 13 SDKs whose HTTP client allows it (Python, Ruby, PHP, Perl, Rust, C, C++, Lua, Swift, Dart, C#, Android, Elixir); fetch / java.net.http SDKs document `X-Forwarded-Host` instead. Fixes: TypeScript supervisor now replays `resumeToken` on reconnect; Python `close()` no longer deadlocks against the reader; stale CHANGELOG placeholders removed (PR #449)
+
 ## v1.7.52 — 2026-11-27
 
 - **fix (server, telegram)**: the admin bot's token can no longer reach the journal (net/http quotes the full `/bot<token>/...` URL in `*url.Error`; every Telegram error is now redacted), and a failing `getUpdates` poll loop is visible: first failure logged, then at most one line per 5 minutes, one `recovered` line when it clears, shutdown cancellation not logged. Root cause of the 14 h silent outage (2026-11-26): warp-svc leaked ~28k UDP sockets and exhausted the box's ephemeral ports, so every DNS lookup failed (PR #448)
