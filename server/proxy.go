@@ -26,6 +26,17 @@ var hopHeaders = []string{
 	"Upgrade",
 }
 
+// EdgeHealthPath is answered by the edge itself and never forwarded to the
+// tunnel: SDKs probe `https://<hostname><EdgeHealthPath>` to verify that the
+// public hostname still routes to a live session. 200 = this (or a peer's)
+// registry holds the tunnel; 404 = the edge does not know the tunnel. Both
+// carry EdgeHeader so an SDK can tell the edge from a captive portal, a
+// transparent proxy or any other middlebox answering for the name.
+const (
+	EdgeHealthPath = "/.well-known/etunnel-health"
+	EdgeHeader     = "X-Etunnel-Edge"
+)
+
 func isHopHeader(k string) bool {
 	for _, h := range hopHeaders {
 		if strings.EqualFold(k, h) {
@@ -126,6 +137,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
+	// SDK liveness probe: answered by this edge (or vouched for by the peer
+	// that owns the tunnel) before any forwarding, so it never costs a stream.
+	if r.URL.Path == EdgeHealthPath {
+		s.edgeHealth(w, r, s.tunnelLive(sub))
+		return
+	}
 	// Cluster: another peer may own this subdomain (L4 LB landed us wrong).
 	if s.router != nil {
 		if target := s.router.Lookup(sub); target != "" {
@@ -142,6 +159,46 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveTunnelRequest(w, r, sess)
+}
+
+// tunnelLive reports whether the edge can vouch for a subdomain: the local
+// registry holds it, or (cluster) a peer owns it.
+func (s *Server) tunnelLive(sub string) bool {
+	if s.reg.Lookup(sub) != nil {
+		return true
+	}
+	return s.router != nil && s.router.Lookup(sub) != ""
+}
+
+// LookupSession returns the live session owning a subdomain label, or nil.
+// Read-only inspection (admin tooling, tests); the registry stays unexported.
+func (s *Server) LookupSession(sub string) *Session { return s.reg.Lookup(sub) }
+
+// edgeHealth answers the SDK liveness probe for a tunnel hostname. The
+// answer is final at this edge: it costs the tunnel nothing (no stream is
+// opened, the local service never sees the path) and a local app cannot
+// forge it. The X-Etunnel-Edge marker is what separates a real edge answer
+// (200 or 404) from anything else that answered for the name (#449: a
+// transparent proxy rewriting Host made the edge 404 while the SDK's own
+// ping/pong liveness stayed green, so apps kept publishing a dead URL).
+func (s *Server) edgeHealth(w http.ResponseWriter, r *http.Request, live bool) {
+	w.Header().Set(EdgeHeader, "1")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	status, body := http.StatusOK, "{\"ok\":true}\n"
+	if !live {
+		status, body = http.StatusNotFound, "{\"ok\":false,\"error\":\"tunnel_not_found\"}\n"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, body)
 }
 
 // serveTunnelRequest forwards one external HTTP exchange over a session

@@ -54,6 +54,16 @@ type Options struct {
 	// OnReconnect, when set, fires after each successful reconnect with the
 	// attempt number and the new public URL.
 	OnReconnect func(attempt int, url string)
+	// EdgeProbeInterval is how often the tunnel verifies that its public
+	// hostname still routes to it (GET https://<hostname>/.well-known/
+	// etunnel-health, answered by the edge; see PROTOCOL.md 3a). 0 = 60s,
+	// negative disables. Two consecutive "edge does not know this tunnel"
+	// answers close the tunnel (reason "edge lost tunnel") so a reconnecting
+	// client re-lands it; an unreachable edge only flips Tunnel.EdgeState.
+	EdgeProbeInterval time.Duration
+	// EdgeProbeURL overrides the probe base URL (default: the tunnel's public
+	// URL). Only needed for self-hosted edges reachable under another name.
+	EdgeProbeURL string
 
 	// resume carries the previous Welcome's ResumeToken so a reconnect can
 	// reclaim the same subdomain. Unexported on purpose: only
@@ -115,6 +125,10 @@ type Tunnel struct {
 
 	lastPong     atomic.Int64
 	lastActivity atomic.Int64
+
+	edgeState     atomic.Int32 // EdgeState
+	edgeProbeBase atomic.Value // string: probe base URL override ("" = tunnel URL)
+	edgeClient    *http.Client
 
 	onLog func(string, ...any)
 }
@@ -222,6 +236,13 @@ func newTunnel(ws *websocket.Conn, local string, routes []*compiledRoute, tctx c
 		},
 	}
 	t.httpClient = &http.Client{Transport: t.transport}
+	// The probe deliberately uses the host's default path (DefaultTransport,
+	// environment proxies): it must see what a local browser would see, not
+	// the tunnel's private local-service transport.
+	t.edgeClient = &http.Client{Timeout: EdgeProbeTimeout}
+	if base := strings.TrimRight(opts.EdgeProbeURL, "/"); base != "" {
+		t.edgeProbeBase.Store(base)
+	}
 	return t
 }
 
@@ -241,6 +262,12 @@ func Connect(ctx context.Context, opts Options) (*Tunnel, error) {
 	}
 	go t.writeLoop()
 	go t.pingLoop()
+	if interval := opts.EdgeProbeInterval; interval >= 0 {
+		if interval == 0 {
+			interval = DefaultEdgeProbeInterval
+		}
+		go t.edgeProbeLoop(interval)
+	}
 	now := time.Now().UnixNano()
 	t.lastPong.Store(now)
 	t.lastActivity.Store(now)

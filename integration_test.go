@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -473,5 +474,106 @@ func TestTunnelServesOwnAssets(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("tunneled homepage: %d", resp.StatusCode)
+	}
+}
+
+// PROTOCOL.md 3a: the edge answers /.well-known/etunnel-health itself - 200
+// for a live tunnel, 404 when it does not know the hostname, always marked
+// X-Etunnel-Edge so SDKs can tell the edge from a middlebox - and the path
+// never reaches the local service.
+func TestEdgeHealthEndpoint(t *testing.T) {
+	var localHits atomic.Int32
+	local := newLocalService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		_, _ = w.Write([]byte("local"))
+	}))
+	_, serverURL := startTestServer(t, nil)
+	tun := connectTunnel(t, serverURL, local, nil)
+	client := clientThroughServer(t, serverURL)
+	host := tun.Hostname()
+
+	get := func(method, host string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, "http://"+host+server.EdgeHealthPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+
+	live := get(http.MethodGet, host)
+	if live.StatusCode != http.StatusOK || live.Header.Get(server.EdgeHeader) != "1" {
+		t.Fatalf("live tunnel: status=%d marker=%q", live.StatusCode, live.Header.Get(server.EdgeHeader))
+	}
+	if cc := live.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	body, _ := io.ReadAll(live.Body)
+	if !strings.Contains(string(body), "\"ok\":true") {
+		t.Errorf("live body = %q", body)
+	}
+	if head := get(http.MethodHead, host); head.StatusCode != http.StatusOK || head.Header.Get(server.EdgeHeader) != "1" {
+		t.Errorf("HEAD: status=%d", head.StatusCode)
+	}
+	if post := get(http.MethodPost, host); post.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST on live tunnel: status=%d, want 405", post.StatusCode)
+	}
+	unknown := get(http.MethodGet, "never-opened-zzz."+testDomain)
+	if unknown.StatusCode != http.StatusNotFound || unknown.Header.Get(server.EdgeHeader) != "1" {
+		t.Fatalf("unknown tunnel: status=%d marker=%q, want 404 + marker", unknown.StatusCode, unknown.Header.Get(server.EdgeHeader))
+	}
+	if body, _ = io.ReadAll(unknown.Body); !strings.Contains(string(body), "tunnel_not_found") {
+		t.Errorf("unknown body = %q", body)
+	}
+
+	// Once the client leaves, the edge must stop vouching for the name.
+	tun.Close("test done")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		gone := get(http.MethodGet, host)
+		if gone.StatusCode == http.StatusNotFound {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("edge still vouches for %s after close (status %d)", host, gone.StatusCode)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := localHits.Load(); n != 0 {
+		t.Fatalf("probe path reached the local service %d time(s)", n)
+	}
+}
+
+// End to end through PROTOCOL.md 3a with the real server: the SDK's probe
+// against the live edge (dialled via the test listener, Host = tunnel
+// hostname) settles on EdgeOK and leaves a healthy tunnel open. The "edge
+// does not know this tunnel" path is covered by TestEdgeHealthEndpoint (the
+// marked 404) and the sdk package's TestEdgeProbeClosesWhenEdgeLostTunnel
+// (the client reaction); reproducing it here would need a live socket with a
+// dropped registry entry, which only a cluster peer split produces.
+func TestEdgeProbeAgainstRealEdge(t *testing.T) {
+	local := newLocalService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	_, serverURL := startTestServer(t, nil)
+
+	healthy := connectTunnel(t, serverURL, local, func(o *etunnel.Options) {
+		o.EdgeProbeInterval = 50 * time.Millisecond
+		o.EdgeProbeURL = serverURL
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for healthy.EdgeState() != etunnel.EdgeOK && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if healthy.EdgeState() != etunnel.EdgeOK {
+		t.Fatalf("state = %s, want ok against the real edge", healthy.EdgeState())
+	}
+	select {
+	case <-healthy.Done():
+		t.Fatalf("healthy probe must not close the tunnel (reason %q)", healthy.CloseReason())
+	case <-time.After(300 * time.Millisecond):
 	}
 }
