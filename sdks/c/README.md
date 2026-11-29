@@ -75,11 +75,26 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md section 1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+- **Edge liveness probe** (PROTOCOL.md 3a): every 60s the client GETs its own
+  URL + `/.well-known/etunnel-health` (first probe after 3s, 10s timeout) over
+  the host's default network path. A `200` from the edge is state `ok`; an edge
+  that cannot be reached from this host (offline, DNS, proxy, captive portal) is
+  `unreachable` and logged - the tunnel stays up; when the edge answers `404`
+  twice in a row it no longer routes this hostname, so the tunnel closes with
+  `bye` reason `edge lost tunnel` and the supervisor re-lands it. Options:
+  `ETUNNEL_EDGE_PROBE_URL` (probe another base URL; `Host:` stays the tunnel's
+  hostname), `ETUNNEL_EDGE_PROBE_INTERVAL` (seconds; 0 = 60s, negative =
+  disabled). The state is `et_edge_state()` -> `ET_EDGE_UNKNOWN` |
+  `ET_EDGE_OK` | `ET_EDGE_UNREACHABLE` (`et_edge_state_str()` gives
+  `unknown`|`ok`|`unreachable`); every transition is logged on stderr.
+
 ## Embed
 
 There is no `et_connect()` library entry point: the only non-`static`
-functions are the CLI-login helpers `et_login()` / `et_login_free()`. The
-supported embedding is a child process whose `TUNNEL_URL:` line you parse
+functions are the CLI-login helpers `et_login()` / `et_login_free()` and the
+edge-probe state getters `et_edge_state()` / `et_edge_state_str()` (see
+[Environment variables](#environment-variables)). The supported embedding is a
+child process whose `TUNNEL_URL:` line you parse
 (stdout is flushed right after the line is written):
 
 ```sh
@@ -120,6 +135,8 @@ connection ends (the reconnect loop then applies, as before).
 | `ETUNNEL_SUBDOMAIN` | requested static subdomain (needs a key that holds it) | random |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_ROUTES` | multi-target route table, see below | - |
+| `ETUNNEL_EDGE_PROBE_URL` | override the edge probe base URL (default: the tunnel's public URL; `Host:` stays the tunnel hostname) | - |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | edge probe interval in seconds (fractions allowed); 0 = 60s, negative disables the probe | `60` |
 
 A non-loopback host in `ETUNNEL_LOCAL` is rejected up front (`exit 2`): this
 SDK always dials `127.0.0.1`.

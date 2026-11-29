@@ -60,6 +60,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Edge liveness probe.** Every 60 s the SDK fetches its own public URL's
+`/.well-known/etunnel-health` (first probe 3 s after `welcome`) and records the
+result in `$tunnel->edgeState` (and `Etunnel::$lastEdgeState`): `'ok'`,
+`'unreachable'` (DNS, offline, proxy - logged once to STDERR, tunnel kept) or
+`'unknown'` (no probe yet). Two consecutive "edge does not know this tunnel"
+answers close the tunnel with reason `edge lost tunnel` (`$tunnel->closeReason`),
+so a reconnect re-lands it. Options: `edgeProbeInterval` (seconds; 0 = 60,
+negative = off), `edgeProbeUrl` (probe another base URL, `Host` stays the
+tunnel's hostname); CLI: `ETUNNEL_EDGE_PROBE_INTERVAL`, `ETUNNEL_EDGE_PROBE_URL`.
+
 ## Embed
 
 ```php
@@ -73,13 +83,17 @@ Etunnel::connect('wss://t.etun.uk/tunnel', 3000, null, null, function (string $u
 ```
 
 `Etunnel::connect(string $server, $local, ?string $token = null, ?string $subdomain = null,
-?callable $onUrl = null, ?string $resume = null, ?array $routes = null)` is
+?callable $onUrl = null, ?string $resume = null, ?array $routes = null,
+?string $edgeProbeUrl = null, $edgeProbeInterval = null, ?callable $onLog = null)` is
 **blocking**: it sends `hello`, waits for `welcome`, calls `$onUrl($url)`, then
 serves requests until the server closes the tunnel - only then does it return
-the `Etunnel` object (`$tunnel->url`, `$tunnel->close()`). There is no `run()`
+the `Etunnel` object (`$tunnel->url`, `$tunnel->hostname`, `$tunnel->close($reason)`,
+`$tunnel->closeReason`, `$tunnel->edgeState`). There is no `run()`
 method and no thread: requests are served sequentially. `Etunnel::$lastResumeToken`
 holds the server-signed token of the last `welcome`; replay it via `$resume` to
-reclaim the same subdomain.
+reclaim the same subdomain; `Etunnel::$lastEdgeState` mirrors the newest tunnel's
+edge probe state, `$onLog` receives the edge probe lines (default: STDERR) while
+`connect()` is still blocking.
 
 ## Environment variables
 
@@ -90,6 +104,8 @@ reclaim the same subdomain.
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | seconds between edge liveness probes (0 = 60, negative = off) | `60` |
+| `ETUNNEL_EDGE_PROBE_URL` | probe this base URL instead of the public URL | - |
 
 ## License
 

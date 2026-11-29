@@ -16,10 +16,13 @@ package dev.ggcode.etunnel
 
 import java.io.ByteArrayOutputStream
 import java.net.Proxy
+import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,6 +35,55 @@ import okio.ByteString.Companion.toByteString
 
 /** Local route (PROTOCOL.md §2): path prefix -> local addr ("host:port"). */
 data class Route(val prefix: String, val addr: String, val strip: Boolean = false)
+
+// --- edge liveness probe (PROTOCOL.md "3a. Edge liveness probe", sdk/edge.go parity) ---
+// ping/pong only proves the control socket is alive. The public hostname can
+// stop routing while the socket stays up - the edge peer lost the session, a
+// load balancer landed elsewhere, or a middlebox rewrote Host on the way in.
+// The SDK therefore probes its own URL periodically and makes the result
+// observable (edgeState, onLog), closing the tunnel only when the edge itself
+// says it no longer knows the hostname (a reconnect re-lands it).
+
+/** Probe path answered by the edge itself (literal mirror of server.EdgeHealthPath). */
+const val EDGE_HEALTH_PATH = "/.well-known/etunnel-health"
+
+/** Marks a genuine edge answer (200 or 404); anything without it is "unreachable". */
+const val EDGE_HEADER = "X-Etunnel-Edge"
+
+/** Default probe cadence (edgeProbeInterval null / 0 = this). */
+const val DEFAULT_EDGE_PROBE_INTERVAL_MS = 60_000L
+
+/** Bound on one probe request (connect + call). */
+const val EDGE_PROBE_TIMEOUT_MS = 10_000L
+
+/** The very first probe runs at most this long after welcome; a shorter
+ *  interval (tests) is not stretched by the production delay. */
+internal const val EDGE_PROBE_FIRST_DELAY_MS = 3_000L
+
+/** Consecutive "tunnel unknown" answers from the edge before the tunnel is
+ *  closed. Two tolerates one in-flight cluster hand-off. */
+internal const val EDGE_LOST_THRESHOLD = 2
+
+/** How often a persistently unreachable edge is re-reported after the first line. */
+internal const val EDGE_FAIL_LOG_EVERY_MS = 5 * 60_000L
+
+/** What the last edge probe established about the public hostname. */
+enum class EdgeState {
+    /** No probe has completed yet (fresh tunnel, or probes disabled). */
+    UNKNOWN,
+    /** The edge answered for this tunnel's hostname. */
+    OK,
+    /** The probe did not reach an etunnel edge from this host (offline, DNS,
+     *  captive portal, proxy). Visitors may still be fine - the tunnel stays up. */
+    UNREACHABLE;
+
+    /** Lower-case wire name, same as the Go SDK's EdgeState.String(). */
+    override fun toString(): String = when (this) {
+        OK -> "ok"
+        UNREACHABLE -> "unreachable"
+        else -> "unknown"
+    }
+}
 
 object Json {
     // minimal JSON reader for flat control messages
@@ -209,7 +261,17 @@ internal fun ctlFrame(kind: Byte, sid: Int): ByteArray {
 // Public API surface (README "Use"): connect()/url/resumeToken/close(). The
 // constructor stays internal - clients obtain an instance only through
 // connect(), which has already completed the hello/welcome handshake.
-class Etunnel internal constructor(val url: String, val resumeToken: String, private val ws: WebSocket) {
+class Etunnel internal constructor(
+    val url: String,
+    val resumeToken: String,
+    private val ws: WebSocket,
+    /** Public hostname from welcome: the Host the edge routes (and vouches) by. */
+    val hostname: String = "",
+    /** edgeProbeUrl option: probe base URL override; empty = the welcome url. */
+    private val edgeProbeUrl: String = "",
+    /** edgeProbeInterval option in ms: 0 = 60 s default, negative = disabled. */
+    private val edgeProbeIntervalMs: Long = 0,
+) {
     companion object {
         const val MAXP = 32768
         /** SDK version reported in hello.version; stamped by scripts/bump-release.py. */
@@ -246,6 +308,25 @@ class Etunnel internal constructor(val url: String, val resumeToken: String, pri
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(30, TimeUnit.SECONDS)
             .build()
+        // Edge probe client (PROTOCOL.md 3a): the platform's DEFAULT network
+        // path - default proxy selector, unlike LOCAL_HTTP - because the probe
+        // must see what a visitor's DNS/proxy path sees, not the local-service
+        // transport. One call is bounded by EDGE_PROBE_TIMEOUT in total.
+        private val EDGE_HTTP = OkHttpClient.Builder()
+            .connectTimeout(EDGE_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(EDGE_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+        // Edge probe scheduler, shared by every tunnel of the process (daemon,
+        // so it never blocks exit). Each tunnel cancels its own probe future on
+        // close - the loop never outlives the tunnel.
+        private val PROBE_POOL: ScheduledThreadPoolExecutor =
+            ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, "etunnel-edge-probe").apply { isDaemon = true }
+            }
+
+        /** Test diagnostic: delays (ms) of the pending probe-scheduler tasks. */
+        internal fun probeQueueDelays(): List<Long> =
+            PROBE_POOL.queue.mapNotNull { (it as? ScheduledFuture<*>)?.getDelay(TimeUnit.MILLISECONDS) }
 
         private val HOP = setOf("connection", "transfer-encoding", "keep-alive", "upgrade",
             "proxy-connection", "te", "trailer", "content-length", "host")
@@ -279,6 +360,15 @@ class Etunnel internal constructor(val url: String, val resumeToken: String, pri
             @Volatile var open = false
             val streams = ConcurrentHashMap<Int, Pair<Map<String, Any?>, ByteArrayOutputStream>>()
             @Volatile lateinit var ws: WebSocket
+            /** Invoked once when the socket ends from either side (close frame,
+             *  failure) so the tunnel stops its edge probe loop. */
+            @Volatile var onSocketClosed: (() -> Unit)? = null
+
+            private fun socketEnded() {
+                open = false
+                onSocketClosed?.invoke()
+                welcome.countDown()
+            }
 
             /** #282-3: protocol-violation path - drop the socket (code 1009)
              *  so the supervisor reconnects instead of limping on poisoned state. */
@@ -303,14 +393,12 @@ class Etunnel internal constructor(val url: String, val resumeToken: String, pri
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                open = false
-                welcome.countDown()
+                socketEnded()
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: okhttp3.Response?) {
-                open = false
                 if (error == null) error = t.message ?: "connection failed"
-                welcome.countDown()
+                socketEnded()
             }
 
             fun handleText(msg: String) {
@@ -414,6 +502,13 @@ class Etunnel internal constructor(val url: String, val resumeToken: String, pri
                             vs.forEach { rb.addHeader(k, it) }
                         }
                     }
+                    // Host parity with the Go SDK (sdk/stream.go): restore the public
+                    // host so the local app sees it in Host - absolute URLs and
+                    // Origin/Host same-origin checks depend on it. OkHttp honours an
+                    // explicit Host header; X-Forwarded-Host is still forwarded above.
+                    (req["headers"] as? Map<String, List<String>>)?.entries
+                        ?.firstOrNull { it.key.equals("X-Forwarded-Host", ignoreCase = true) }
+                        ?.value?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { rb.header("Host", it) }
                     val noBody = method == "GET" || method == "HEAD"
                     rb.method(method,
                         if (noBody) null else body.toRequestBody(JSON))
@@ -577,7 +672,16 @@ the tunnel stays connected and keeps retrying for you.</div>
         /** `local` is a port number or "host:port" / "[v6]:port" (#282-5, the
          *  AGENTS.md contract allows host:port; bare host defaults to port 80). */
         fun connect(server: String, local: String, token: String? = null, subdomain: String? = null,
-                    resume: String? = null, routes: List<Route>? = null): Etunnel {
+                    resume: String? = null, routes: List<Route>? = null): Etunnel =
+            connect(server, local, token, subdomain, resume, routes, null, null)
+
+        /** As above, plus the edge liveness probe options (PROTOCOL.md 3a):
+         *  `edgeProbeUrl` overrides the probed base URL (dialed, but asked for the
+         *  tunnel's own hostname via Host); `edgeProbeInterval` is the cadence
+         *  (null or zero = 60 s default, negative = probes disabled). */
+        fun connect(server: String, local: String, token: String? = null, subdomain: String? = null,
+                    resume: String? = null, routes: List<Route>? = null,
+                    edgeProbeUrl: String? = null, edgeProbeInterval: Duration? = null): Etunnel {
             val norm = routes?.let { normalizeRoutes(it) }
             if (norm != null && norm.isEmpty()) throw IllegalArgumentException("etunnel: routes must not be empty")
             val hello = buildHello(subdomain, token, resume)
@@ -601,15 +705,144 @@ the tunnel stays connected and keeps retrying for you.</div>
             }
             val info = h.info ?: error("no welcome")
             lastHandler = h
-            return Etunnel(info["url"] as String, info["resumeToken"] as? String ?: "", ws)
+            val t = Etunnel(
+                info["url"] as String,
+                info["resumeToken"] as? String ?: "",
+                ws,
+                hostname = info["hostname"] as? String ?: "",
+                edgeProbeUrl = edgeProbeUrl?.takeIf { it.isNotBlank() } ?: "",
+                edgeProbeIntervalMs = edgeProbeInterval?.toMillis() ?: 0L,
+            )
+            // the socket ending from any side (server bye, drop, cancel) stops
+            // the probe loop with the tunnel - no leaked scheduled task
+            h.onSocketClosed = { t.socketClosed() }
+            t.startEdgeProbe()
+            return t
         }
     }
 
-    fun close() {
-        // Library users need a way to send bye and release the socket
-        // (mirrors the Kotlin SDK's Tunnel.close()).
-        try { ws.send("{\"type\":\"bye\",\"reason\":\"client closed\"}") } catch (_: Exception) {}
-        try { ws.close(1000, "bye") } catch (_: Exception) {}
+    /** Result of the most recent edge probe (UNKNOWN until the first probe
+     *  completes, or while probes are disabled). */
+    @Volatile var edgeState: EdgeState = EdgeState.UNKNOWN
+        internal set
+
+    /** Why the tunnel was closed through `close(reason)` ("client closed",
+     *  "edge lost tunnel"), or null while the socket has not been closed by us. */
+    @Volatile var closeReason: String? = null
+        private set
+
+    private val closed = AtomicBoolean(false)
+    private val socketEnded = AtomicBoolean(false)
+    @Volatile private var probeFuture: ScheduledFuture<*>? = null
+
+    /** Send `bye` and release the socket (mirrors the Kotlin SDK's Tunnel.close()). */
+    fun close() = close("client closed")
+
+    /** Send `bye` with `reason`, send the WebSocket close and stop the edge
+     *  probe. Idempotent: only the first call frames the reason. */
+    fun close(reason: String) {
+        if (!closed.compareAndSet(false, true)) return
+        closeReason = reason
+        stopEdgeProbe()
+        try { ws.send("{\"type\":\"bye\",\"reason\":\"${Json.esc(reason)}\"}") } catch (_: Exception) {}
+        try { ws.close(1000, reason) } catch (_: Exception) {}
+        // A graceful WebSocket close waits for the peer's close frame (read
+        // timeout is infinite on WS_HTTP). The fixture server and some peers
+        // never echo it, which would leave a half-closed socket the reconnect
+        // supervisor cannot see: force the socket down shortly after the bye
+        // has flushed, unless the peer already closed it.
+        PROBE_POOL.schedule({
+            if (!socketEnded.get()) {
+                try { ws.cancel() } catch (_: Exception) {}
+            }
+        }, 1, TimeUnit.SECONDS)
+    }
+
+    /** The socket ended (server close frame, bye, drop): stop the probe loop.
+     *  Called from the Handler's onClosed/onFailure. */
+    internal fun socketClosed() {
+        if (!closed.compareAndSet(false, true)) return
+        stopEdgeProbe()
+    }
+
+    private fun stopEdgeProbe() {
+        probeFuture?.let { it.cancel(false) }
+        probeFuture = null
+    }
+
+    // Edge probe loop (sdk/edge.go edgeProbeLoop parity): first probe after
+    // min(interval, 3s), then every interval. Each run reschedules itself, so
+    // the loop ends with the tunnel; close()/socketClosed() also cancel the
+    // pending run. Runs on the shared daemon probe thread, never the WS reader.
+    private fun startEdgeProbe() {
+        if (edgeProbeIntervalMs < 0) return // negative = disabled
+        val interval = if (edgeProbeIntervalMs == 0L) DEFAULT_EDGE_PROBE_INTERVAL_MS else edgeProbeIntervalMs
+        var lost = 0
+        var lastFailLog = 0L
+        fun tick() {
+            if (closed.get() || socketEnded.get()) return
+            val (state, tunnelLost, err) = probeEdge()
+            lost = if (tunnelLost) lost + 1 else 0
+            val prev = edgeState
+            if (state != prev) {
+                edgeState = state
+                when (state) {
+                    EdgeState.OK -> logMsg("edge reachable: $hostname routes to this tunnel")
+                    EdgeState.UNREACHABLE -> {
+                        logMsg("edge unreachable: $err (the public URL may not work from this host; tunnel kept)")
+                        lastFailLog = System.currentTimeMillis()
+                    }
+                    EdgeState.UNKNOWN -> {}
+                }
+            } else if (state == EdgeState.UNREACHABLE &&
+                System.currentTimeMillis() - lastFailLog >= EDGE_FAIL_LOG_EVERY_MS) {
+                logMsg("edge still unreachable: $err")
+                lastFailLog = System.currentTimeMillis()
+            }
+            if (lost >= EDGE_LOST_THRESHOLD) {
+                logMsg("edge does not know this tunnel ($lost consecutive probes): closing so a reconnect re-lands it")
+                close("edge lost tunnel")
+                return
+            }
+            if (!closed.get() && !socketEnded.get()) {
+                probeFuture = PROBE_POOL.schedule({ tick() }, interval, TimeUnit.MILLISECONDS)
+            }
+        }
+        probeFuture = PROBE_POOL.schedule(
+            { tick() }, minOf(interval, EDGE_PROBE_FIRST_DELAY_MS), TimeUnit.MILLISECONDS)
+    }
+
+    /** One probe, classified like sdk/edge.go probeEdge: tunnelLost is true only
+     *  for a marked 404 from the edge; every other failure is UNREACHABLE. */
+    internal fun probeEdge(): Triple<EdgeState, Boolean, String> {
+        val unreachable = { e: String -> Triple(EdgeState.UNREACHABLE, false, "etunnel: edge probe: $e") }
+        val base = edgeProbeUrl.ifEmpty { url }
+        val rb = Request.Builder().url(base + EDGE_HEALTH_PATH)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-store")
+            .header("User-Agent", "etunnel-edge-probe/$VERSION")
+        if (edgeProbeUrl.isNotEmpty() && hostname.isNotEmpty()) {
+            // Dial the override, but ask for the tunnel's own hostname: the edge
+            // routes (and vouches) by Host, not by IP.
+            rb.header("Host", hostname)
+        }
+        val resp = try {
+            EDGE_HTTP.newCall(rb.build()).execute()
+        } catch (e: Exception) {
+            return unreachable(e.message ?: e.toString())
+        }
+        resp.use {
+            // drain the (tiny) body so the connection can be reused
+            it.body?.bytes()
+            if (it.headers[EDGE_HEADER].isNullOrBlank()) {
+                return unreachable("$hostname answered ${it.code} without $EDGE_HEADER (not an etunnel edge)")
+            }
+            return when (it.code) {
+                200 -> Triple(EdgeState.OK, false, "")
+                404 -> Triple(EdgeState.UNKNOWN, true, "etunnel: edge probe: $hostname: edge reports no tunnel for this hostname")
+                else -> unreachable("$hostname: unexpected status ${it.code}")
+            }
+        }
     }
 }
 

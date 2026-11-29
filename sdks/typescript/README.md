@@ -79,6 +79,19 @@ Run it with `node app.mts` (type stripping; verified on Node 22.23.5 and
 `"type": "commonjs"`. Do not run this file through a strict `tsc` build - see
 Known issues.
 
+Requests reach your app with the public hostname in `X-Forwarded-Host`: read
+that header (absolute URLs, origin checks) - `Host` stays the local address
+(`127.0.0.1:<port>`), because Node's `fetch` cannot override it.
+
+**Edge liveness probe.** Besides the websocket keepalive, the SDK verifies its
+own public URL every 60 s (`GET <url>/.well-known/etunnel-health`,
+[PROTOCOL.md §3a](../../PROTOCOL.md)): `tunnel.edgeState` is `unknown` until
+the first probe, then `ok` or `unreachable` (logged, tunnel kept). When the
+edge twice in a row answers that it no longer knows the hostname, the tunnel
+closes with reason `edge lost tunnel` so a reconnect re-lands it. Tune it with
+`opts.edgeProbeInterval` (ms; `0` = 60 s, negative = off) and
+`opts.edgeProbeUrl` (probe another base URL); lines go to `opts.onLog` or stderr.
+
 Or through the npm package (option B), from an ESM file (`.mts`, or `.ts` with
 `"type": "module"` in package.json):
 
@@ -98,6 +111,7 @@ import. Add a declaration file (type-checked with `strict`):
 ```ts
 // et-sdk.d.ts
 declare module '@easytunnel/et-sdk' {
+  export type EdgeState = 'unknown' | 'ok' | 'unreachable';
   export interface Route { prefix: string; addr: string; strip?: boolean }
   export interface Options {
     routes?: Route[];
@@ -107,6 +121,9 @@ declare module '@easytunnel/et-sdk' {
     resume?: string;
     onClose?: (reason: string) => void;
     wsFactory?: (url: string) => WebSocket;
+    edgeProbeInterval?: number;
+    edgeProbeUrl?: string;
+    onLog?: (message: string) => void;
   }
   export interface Tunnel {
     url: string;
@@ -114,6 +131,7 @@ declare module '@easytunnel/et-sdk' {
     subdomain: string;
     resumeToken: string;
     plan: string;
+    readonly edgeState: EdgeState;
     close(reason?: string): void;
   }
   export function connect(server: string, local: string | number | null, opts?: Options): Promise<Tunnel>;
@@ -131,6 +149,7 @@ declare module '@easytunnel/et-sdk' {
 | `connect(server, local, opts?)` | `Promise<Tunnel>` — resolves after the server's `welcome` frame |
 | `Tunnel.url` / `.hostname` / `.subdomain` / `.plan` | connection facts from the `welcome` frame |
 | `Tunnel.resumeToken` | server-signed token; pass it back as `opts.resume` to reclaim the subdomain |
+| `Tunnel.edgeState` | `EdgeState` = `unknown` \| `ok` \| `unreachable` - result of the most recent edge liveness probe ([PROTOCOL.md §3a](../../PROTOCOL.md)); `unknown` until the first probe or when disabled |
 | `Tunnel.close(reason?)` | sends `bye`, closes the socket, frees the subdomain |
 | `normalizeRoutes(routes)` / `routeFor(routes, path)` | exported helpers (same semantics as the Node SDK) |
 | `login(server, opts?)` | `Promise<Credentials>` — browser login; not exercised in this audit |
@@ -144,7 +163,10 @@ declare module '@easytunnel/et-sdk' {
 | `client` | `string` | client identifier sent in `hello` (default `etunnel-ts/<version>`) |
 | `resume` | `string` | `resumeToken` of an earlier tunnel: reclaim the same subdomain |
 | `routes` | `Route[]` | multi-target routing, see below. `local` stays required: pass any port, it is unused when `routes` is set (`null` throws `etunnel: local address is required`) |
-| `onClose` | `(reason: string) => void` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout or a dropped socket |
+| `onClose` | `(reason: string) => void` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout, an `edge lost tunnel` probe or a dropped socket |
+| `edgeProbeInterval` | `number` | edge probe cadence in ms: `0`/omitted = 60000, negative = disabled (first probe after min(interval, 3 s)) |
+| `edgeProbeUrl` | `string` | probe this base URL instead of the public `url`; the probe still asks for the tunnel's hostname, but `fetch` cannot send that `Host` |
+| `onLog` | `(message: string) => void` | receives the SDK's log lines (edge reachable/unreachable, ...); default `console.error('etunnel: ...')` |
 | `wsFactory` | `(url: string) => WebSocket` | WebSocket constructor to use instead of the global `WebSocket` |
 
 ## Environment variables
@@ -156,6 +178,7 @@ declare module '@easytunnel/et-sdk' {
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL_MS` | edge probe cadence in ms (CLI): `0` = 60 s, negative = off | `60000` |
 
 ## License
 

@@ -14,6 +14,7 @@ import json
 import os
 import random
 import signal
+import struct
 import sys
 import threading
 import time
@@ -43,6 +44,61 @@ MAX_WS_MSG = 128 * 1024
 # a NAT blackhole keeps the client believing the tunnel is alive.
 PING_INTERVAL = 30.0
 PING_DEADLINE = 150.0
+
+# Edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity): ping/pong only
+# proves the control socket is alive; the public hostname can stop routing while
+# the socket stays up. The SDK probes its own URL periodically and makes the
+# result observable (tunnel["edge_state"], on_log), closing the tunnel only when
+# the edge itself says it no longer knows the hostname (a reconnect re-lands it).
+EDGE_HEALTH_PATH = "/.well-known/etunnel-health"
+# EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it - a
+# captive portal, a transparent proxy's error page - is "unreachable", not "lost".
+EDGE_HEADER = "X-Etunnel-Edge"
+EDGE_PROBE_INTERVAL = 60.0      # opts["edge_probe_interval"] in SECONDS, 0 = this
+EDGE_PROBE_TIMEOUT = 10.0       # bounds one probe request
+EDGE_PROBE_FIRST_DELAY = 3.0    # caps the wait before the very first probe: min(interval, this)
+EDGE_PROBE_FAIL_LOG_EVERY = 300.0  # "edge still unreachable" cadence after the transition line
+EDGE_LOST_THRESHOLD = 2         # consecutive marked 404s that close the tunnel
+
+
+def _opt(opts: dict, *names: str, default=None):
+    """First present option among names (snake_case, then camelCase alias)."""
+    for n in names:
+        if n in opts and opts[n] is not None:
+            return opts[n]
+    return default
+
+
+def _edge_interval(opts: dict) -> float:
+    """opts["edge_probe_interval"] (alias edgeProbeInterval) in seconds.
+    0 / absent = EDGE_PROBE_INTERVAL, negative = disabled."""
+    v = _opt(opts, "edge_probe_interval", "edgeProbeInterval")
+    try:
+        v = float(v) if v is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v:  # NaN
+        return 0.0
+    return v
+
+
+class Tunnel(dict):
+    """The dict connect() returns (url, hostname, close, ...) plus the live
+    edge probe state: ``tunnel.edge_state`` / ``tunnel["edge_state"]`` is the
+    string 'unknown' | 'ok' | 'unreachable' at the time of the read."""
+
+    def __init__(self, fields: dict, state: dict):
+        super().__init__(fields)
+        self._state = state
+
+    @property
+    def edge_state(self) -> str:
+        return self._state["edge_state"]
+
+    def __missing__(self, key):
+        if key == "edge_state":
+            return self._state["edge_state"]
+        raise KeyError(key)
 
 HOP = {
     "connection", "proxy-connection", "keep-alive", "proxy-authenticate",
@@ -154,8 +210,11 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     """Connect to an etunnel server exposing the local service.
 
     local: port number or "host:port".
-    opts: {token, subdomain, client, on_close}.
-    Returns a dict {url, hostname, subdomain, plan, close()}.
+    opts: {token, subdomain, client, on_close, on_log, routes, resume,
+           edge_probe_url, edge_probe_interval}.
+    Returns a Tunnel dict {url, hostname, subdomain, plan, close, edge_state}:
+    edge_state ("unknown" | "ok" | "unreachable") is the last edge probe result
+    (tunnel["edge_state"] / tunnel.edge_state - always the current value).
     """
     opts = opts or {}
     routes = _normalize_routes(opts["routes"]) if opts.get("routes") else None
@@ -214,13 +273,33 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     # the socket timeout once the welcome exchange is done.
     ws.settimeout(None)
 
-    state = {"closed": False}
+    state = {"closed": False, "edge_state": "unknown"}
     streams: dict[int, dict] = {}
     lock = threading.Lock()
+    stop = threading.Event()  # set once the tunnel ends: stops the edge probe loop
+
+    def log(msg: str) -> None:
+        # Same sink shape as the other SDKs: an on_log callback when given,
+        # stderr otherwise (only state transitions are logged, never every probe).
+        sink = opts.get("on_log")
+        if sink:
+            try:
+                sink(msg)
+            except Exception:  # noqa: BLE001 - a broken sink must not kill the loop
+                pass
+        else:
+            print("etunnel: " + msg, file=sys.stderr, flush=True)
 
     def handle(req: dict, body: bytes, sid: int) -> None:
         headers = {k: ", ".join(vs) for k, vs in (req.get("headers") or {}).items()
                    if k.lower() not in HOP}
+        # Go parity (sdk/stream.go): the local app should see its public host.
+        # urllib lets the caller set Host, so the request's Host is the
+        # X-Forwarded-Host the server attached (X-Forwarded-Host is kept too).
+        xfh = next((v for k, v in headers.items() if k.lower() == "x-forwarded-host"), "")
+        if xfh:
+            headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+            headers["Host"] = xfh
         method = req.get("method", "GET")
         data = body if method not in ("GET", "HEAD") else None
         target, dial_path = local, req.get('path', '/')
@@ -269,14 +348,93 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
         if state["closed"]:
             return
         state["closed"] = True
+        stop.set()
         try:
             with lock:
                 ws.send(json.dumps({"type": "bye", "reason": reason}))
         except Exception:
             pass
-        ws.close()
+        # Not ws.close(): websocket-client's close() waits for the peer's close
+        # frame under the frame-buffer lock, which the reader thread holds for
+        # as long as it blocks in recv() - from any other thread (the edge
+        # probe, a supervisor) that deadlocks. Send the WS close frame without
+        # waiting, then drop the socket; the reader wakes with a read error.
+        try:
+            ws.send(struct.pack("!H", 1000), websocket.ABNF.OPCODE_CLOSE)
+        except Exception:
+            pass
+        try:
+            ws.shutdown()
+        except Exception:
+            pass
         if opts.get("on_close"):
             opts["on_close"](reason)
+
+    # --- edge liveness probe (PROTOCOL.md §3a) ------------------------------
+    edge_base = str(_opt(opts, "edge_probe_url", "edgeProbeUrl") or "").rstrip("/")
+    hostname = info.get("hostname", "")
+
+    def probe_edge():
+        """One probe, classified per EDGE_PROBE.md. Returns (state, lost, err);
+        lost is True only for a marked 404 from the edge."""
+        url = (edge_base or info["url"]) + EDGE_HEALTH_PATH
+        req = urllib.request.Request(url, method="GET", headers={
+            "Accept": "application/json", "Cache-Control": "no-store",
+            "User-Agent": f"etunnel-edge-probe/{__version__}",
+        })
+        if edge_base:
+            # Dial the override, but ask for the tunnel's own hostname: the
+            # edge routes (and vouches) by Host, not by IP.
+            req.add_header("Host", hostname)
+        try:
+            # urllib's default opener honours the environment proxies.
+            with urllib.request.urlopen(req, timeout=EDGE_PROBE_TIMEOUT) as resp:
+                status, marked = resp.status, bool(resp.headers.get(EDGE_HEADER))
+        except urllib.error.HTTPError as e:  # 4xx/5xx raise; still an edge answer
+            status, marked = e.code, bool(e.headers.get(EDGE_HEADER))
+            e.close()
+        except Exception as e:  # noqa: BLE001
+            return "unreachable", False, f"etunnel: edge probe: {e}"
+        if not marked:
+            return ("unreachable", False,
+                    f"etunnel: edge probe: {hostname} answered {status} without "
+                    f"{EDGE_HEADER} (not an etunnel edge)")
+        if status == 200:
+            return "ok", False, ""
+        if status == 404:
+            return "unknown", True, f"etunnel: edge probe: {hostname}: edge reports no tunnel for this hostname"
+        return "unreachable", False, f"etunnel: edge probe: {hostname}: unexpected status {status}"
+
+    def edge_prober() -> None:
+        # Own thread (like the reader and the pinger): a slow probe - up to
+        # EDGE_PROBE_TIMEOUT - must never delay a request or a pong.
+        interval = _edge_interval(opts) or EDGE_PROBE_INTERVAL
+        delay = min(interval, EDGE_PROBE_FIRST_DELAY)
+        lost = 0
+        last_fail_log = 0.0
+        while not stop.is_set():
+            if stop.wait(delay):
+                return
+            delay = interval
+            new_state, lost_now, err = probe_edge()
+            if stop.is_set():  # torn down while the probe was in flight
+                return
+            lost = lost + 1 if lost_now else 0
+            if new_state != state["edge_state"]:
+                state["edge_state"] = new_state
+                if new_state == "ok":
+                    log(f"edge reachable: {hostname} routes to this tunnel")
+                elif new_state == "unreachable":
+                    log(f"edge unreachable: {err} (the public URL may not work from this host; tunnel kept)")
+                    last_fail_log = time.monotonic()
+            elif new_state == "unreachable" and time.monotonic() - last_fail_log >= EDGE_PROBE_FAIL_LOG_EVERY:
+                log(f"edge still unreachable: {err}")
+                last_fail_log = time.monotonic()
+            if lost >= EDGE_LOST_THRESHOLD:
+                log(f"edge does not know this tunnel ({lost} consecutive probes): "
+                    "closing so a reconnect re-lands it")
+                close("edge lost tunnel")
+                return
 
     def reader() -> None:
         try:
@@ -316,6 +474,7 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
                         # SECOND time -> ['read closed', 'my reason'].
                         already = state["closed"]
                         state["closed"] = True
+                        stop.set()
                         if opts.get("on_close") and not already:
                             opts["on_close"](msg.get("reason", ""))
                         ws.close()
@@ -353,6 +512,7 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
             if state["closed"]:
                 return
             state["closed"] = True
+            stop.set()
             if opts.get("on_close"):
                 opts["on_close"]("read closed")
 
@@ -379,15 +539,17 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     state["last_activity"] = time.monotonic()
     threading.Thread(target=reader, daemon=True).start()
     threading.Thread(target=pinger, daemon=True).start()
+    if _edge_interval(opts) >= 0:  # negative edge_probe_interval disables the probe
+        threading.Thread(target=edge_prober, daemon=True).start()
 
-    return {
+    return Tunnel({
         "url": info["url"],
         "hostname": info["hostname"],
         "subdomain": info["subdomain"],
         "resumeToken": info.get("resumeToken", ""),
         "plan": info.get("plan", ""),
         "close": close,
-    }
+    }, state)
 
 
 def _main() -> None:
@@ -396,6 +558,9 @@ def _main() -> None:
     opts = {
         "token": os.environ.get("ETUNNEL_TOKEN"),
         "subdomain": os.environ.get("ETUNNEL_SUBDOMAIN"),
+        # Edge liveness probe (PROTOCOL.md §3a): seconds; 0/absent = 60, negative = off.
+        "edge_probe_url": os.environ.get("ETUNNEL_EDGE_PROBE_URL"),
+        "edge_probe_interval": os.environ.get("ETUNNEL_EDGE_PROBE_INTERVAL"),
     }
     reconnect = os.environ.get("ETUNNEL_RECONNECT", "1") != "0"
     stopped = threading.Event()

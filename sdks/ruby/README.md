@@ -54,6 +54,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Edge liveness probe.** Every 60 s the SDK fetches its own public URL's
+`/.well-known/etunnel-health` (first probe 3 s after `welcome`) and exposes the
+result as `t.edge_state`: `"ok"`, `"unreachable"` (DNS, offline, proxy -
+logged once via `warn`, tunnel kept) or `"unknown"` (no probe yet). Two
+consecutive "edge does not know this tunnel" answers close the tunnel with
+reason `edge lost tunnel` (`t.close_reason`), so a reconnect re-lands it.
+`connect` options: `edge_probe_interval:` (seconds; 0 = 60, negative = off),
+`edge_probe_url:` (probe another base URL, `Host` stays the tunnel's hostname);
+CLI: `ETUNNEL_EDGE_PROBE_INTERVAL`, `ETUNNEL_EDGE_PROBE_URL`.
+
 ## Embed
 
 ```ruby
@@ -67,10 +77,14 @@ trap('INT') { t.close; exit }   # sends `bye`, frees the subdomain
 sleep                          # keep the process alive
 ```
 
-`Etunnel.connect(server, local, token: nil, subdomain: nil, resume: nil, routes: nil)`
+`Etunnel.connect(server, local, token: nil, subdomain: nil, resume: nil, routes: nil,
+edge_probe_url: nil, edge_probe_interval: nil, on_close: nil, on_log: nil)`
 blocks until `welcome` and returns an `Etunnel::Tunnel`: `t.url` (public URL),
-`t.resume_token` (server-signed token; replay it via `resume:` to reclaim the
-same subdomain), `t.close` (sends `bye`).
+`t.hostname`, `t.resume_token` (server-signed token; replay it via `resume:` to
+reclaim the same subdomain), `t.close` (sends `bye`; `t.close(reason)`),
+`t.closed?` / `t.close_reason`, `t.edge_state` (last edge probe result:
+`"unknown"` | `"ok"` | `"unreachable"`). `on_close:` is called once with the
+tunnel's end reason, `on_log:` receives the edge probe lines (default: `warn`).
 `local` is a port, `"host:port"`, or `nil` when `routes` is given. Each
 request is served on a worker thread; EventMachine runs in a background
 thread if no reactor is running (Rails: call `connect` from an initializer).
@@ -84,6 +98,8 @@ thread if no reactor is running (Rails: call `connect` from an initializer).
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | seconds between edge liveness probes (0 = 60, negative = off) | `60` |
+| `ETUNNEL_EDGE_PROBE_URL` | probe this base URL instead of the public URL | - |
 
 ## License
 

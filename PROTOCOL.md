@@ -256,9 +256,14 @@ bidirectional pipe (§5).
 headers: any client-supplied `X-Forwarded-For`, `X-Forwarded-Host` or
 `X-Real-Ip` is discarded and replaced with the observed peer address
 (`X-Forwarded-For`), the public `Host` (`X-Forwarded-Host`) and the same peer
-IP (`X-Real-Ip`), alongside `X-Forwarded-Proto`. The canonical Go SDK restores
-`X-Forwarded-Host` as the request `Host` the local service sees; other SDKs
-should read the header for absolute URLs and same-origin checks.
+IP (`X-Real-Ip`), alongside `X-Forwarded-Proto`. `X-Forwarded-Host` is the
+authoritative public host in every SDK. SDKs whose HTTP client allows a
+`Host` override replay it as the request `Host` the local service sees (Go,
+Python, Ruby, PHP, Perl, Rust, C, C++, Lua, Swift, Dart, C#, Android, Elixir);
+`fetch`- and `java.net.http`-based SDKs cannot override `Host` (Node,
+TypeScript, Deno, Java, Kotlin, Scala, Clojure; HarmonyOS undocumented), so
+there the local service sees its own address as `Host` and apps must read
+`X-Forwarded-Host` for absolute URLs and same-origin checks.
 
 The client executes the request against the local service and answers:
 
@@ -361,7 +366,32 @@ Reasons a server ends a tunnel proactively:
 
 Client-initiated `bye` reasons seen from the reference SDKs: `client closed`
 (CLI exit), `app exiting` (embedding app), `read closed`, `write failed`,
-`ping timeout`, `malformed control frame`, `server error: <message>`.
+`ping timeout`, `malformed control frame`, `server error: <message>`,
+`edge lost tunnel` (see 3a).
+
+### 3a. Edge liveness probe (HTTP, outside the WebSocket)
+
+`ping`/`pong` only proves the control socket is alive. The public hostname
+can stop routing while the socket stays up (edge peer lost the session,
+load balancer landed elsewhere, a middlebox rewrote `Host`). Every SDK
+therefore probes its own URL periodically:
+
+```
+GET https://<hostname>/.well-known/etunnel-health
+```
+
+The edge answers itself and never forwards the path to the tunnel (a local
+app cannot forge it, the probe costs the tunnel no stream):
+
+| Answer | Meaning | SDK behaviour |
+|---|---|---|
+| `200` + `X-Etunnel-Edge: 1` | the edge knows this tunnel | edge state = ok |
+| `404` + `X-Etunnel-Edge: 1` | the edge does **not** know this tunnel | after 2 consecutive answers close the tunnel with `bye` reason `edge lost tunnel` so a reconnecting client re-lands it (resume token keeps the subdomain) |
+| anything else (error, timeout, no marker header) | the probe did not reach an etunnel edge from the SDK host (DNS, offline, captive portal, transparent proxy) | edge state = unreachable; log it, keep the tunnel - visitors may still be fine |
+
+Cadence: first probe ~3s after `welcome`, then every 60s; request timeout
+10s. State transitions are logged once each (`edge unreachable: ...`, `edge
+reachable again`).
 
 ### 5. WebSocket pass-through (101 upgrade)
 

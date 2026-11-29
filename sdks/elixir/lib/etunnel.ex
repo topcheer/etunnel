@@ -14,12 +14,41 @@ defmodule Etunnel do
   the process state and delivered to the `start_link` caller as
   `{:etunnel_resume_token, token}`. Replay it via `resume: token` on the next
   `start_link` to reclaim the same subdomain after a disconnect.
+
+  Edge liveness (PROTOCOL.md 3a): the tunnel probes its own public URL every
+  60 s (`edge_probe_interval:` in ms; `edge_probe_url:` overrides the base
+  URL) and `Etunnel.edge_state/1` returns `:unknown | :ok | :unreachable`.
+  Only when the edge itself answers 404 twice in a row the tunnel sends `bye`
+  with reason `"edge lost tunnel"`, stops with that exit reason and tells the
+  owner `{:etunnel_closed, "edge lost tunnel"}`, so a supervisor reconnects
+  and re-lands the subdomain.
   """
   use WebSockex
 
   @maxp 32_768
   @hop ~w(connection transfer-encoding keep-alive upgrade proxy-connection te trailer content-length host)
   @url_timeout 10_000
+
+  # Edge liveness probe (PROTOCOL.md "3a. Edge liveness probe", sdk/edge.go
+  # parity). ping/pong only proves the control socket is alive; the public
+  # hostname can stop routing while the socket stays up (edge peer lost the
+  # session, load balancer landed elsewhere, a middlebox rewrote Host). The
+  # tunnel probes its own URL periodically and makes the result observable
+  # (edge_state/1, stderr logs), closing only when the edge itself says it no
+  # longer knows the hostname (a reconnect re-lands it).
+  @edge_health_path "/.well-known/etunnel-health"
+  @edge_header "x-etunnel-edge"
+  @edge_default_probe_interval_ms 60_000
+  @edge_probe_timeout_ms 10_000
+  # the first probe runs at most this long after welcome; a shorter interval
+  # (tests) is not stretched by the production delay
+  @edge_probe_first_delay_ms 3_000
+  # consecutive "tunnel unknown" answers from the edge before the tunnel is
+  # closed - two tolerates one in-flight cluster hand-off
+  @edge_lost_threshold 2
+  # how often a persistently unreachable edge is re-reported after the first line
+  @edge_fail_log_every_ms 300_000
+  @edge_lost_reason "edge lost tunnel"
 
   # #243 M2: Go-parity resource limits (sdk/stream.go: maxClientStreams=256,
   # SetReadLimit(128KiB)). A hostile or buggy server must not be able to OOM
@@ -139,7 +168,15 @@ defmodule Etunnel do
       # and the ping loop reads last_pong/last_activity, which raised
       # KeyError {:last_activity, nil} on the very first frame.
       last_activity: now_ms(),
-      last_pong: now_ms()
+      last_pong: now_ms(),
+      # edge liveness probe (PROTOCOL.md 3a): armed on welcome, when the
+      # public url and hostname are known; see arm_edge_probe/1
+      edge_probe_url: opts[:edge_probe_url],
+      edge_probe_interval_ms: opts[:edge_probe_interval],
+      hostname: nil,
+      edge_state: :unknown,
+      edge_lost: 0,
+      edge_fail_log_at: nil
     }
 
     WebSockex.start_link(server, __MODULE__, state,
@@ -199,6 +236,19 @@ defmodule Etunnel do
     :exit, _ -> :ok
   end
 
+  @doc """
+  Result of the most recent edge liveness probe (PROTOCOL.md 3a):
+  `:unknown` (no probe completed yet, or probes disabled), `:ok` (the edge
+  answered for this tunnel's hostname) or `:unreachable` (no etunnel edge
+  reached from this host; the tunnel stays up). `:unknown` for a dead pid.
+  """
+  @spec edge_state(pid) :: :unknown | :ok | :unreachable
+  def edge_state(pid) do
+    GenServer.call(pid, :etunnel_edge_state)
+  catch
+    :exit, _ -> :unknown
+  end
+
   @impl true
   def handle_connect(_conn, state) do
     send(self(), :etunnel_hello)
@@ -239,6 +289,13 @@ defmodule Etunnel do
           else
             state
           end
+
+        # PROTOCOL.md 3a: the public url (and hostname) are known now - arm
+        # the edge liveness probe unless edge_probe_interval disables it.
+        state =
+          state
+          |> Map.put(:hostname, w["hostname"])
+          |> arm_edge_probe()
 
         {:ok, %{state | url: w["url"], url_waiter: nil}}
         end
@@ -363,6 +420,54 @@ defmodule Etunnel do
     end
   end
 
+  def handle_info({:"$gen_call", from, :etunnel_edge_state}, state) do
+    GenServer.reply(from, Map.get(state, :edge_state, :unknown))
+    {:ok, state}
+  end
+
+  # --- edge liveness probe (PROTOCOL.md 3a, sdk/edge.go edgeProbeLoop parity) ---
+  # One :etunnel_edge_probe timer per tunnel, re-armed after every answer (so
+  # the cadence is interval-after-probe, like Go). The request runs in a Task
+  # (up to 10 s) and the answer comes back as :etunnel_edge_result, keeping
+  # the tunnel process responsive for pongs and replays. The loop ends with the
+  # tunnel: a dying process drops its timers.
+  def handle_info(:etunnel_edge_probe, state) do
+    case Map.get(state, :url) do
+      nil ->
+        {:ok, state}
+
+      url ->
+        me = self()
+        Task.start(fn -> send(me, {:etunnel_edge_result, edge_probe(url, state)}) end)
+        {:ok, state}
+    end
+  end
+
+  def handle_info({:etunnel_edge_result, result}, state) do
+    state = classify_edge_result(state, result)
+
+    if state.edge_lost >= @edge_lost_threshold do
+      log("edge does not know this tunnel (#{state.edge_lost} consecutive probes): closing so a reconnect re-lands it")
+      send(state.owner, {:etunnel_closed, @edge_lost_reason})
+      # bye first (flushed synchronously by the reply), then the exit; the
+      # exit is deferred one message so the frame is on the wire before the
+      # socket dies with the process
+      Process.send_after(self(), :etunnel_edge_close, 0)
+      {:reply, {:text, Jason.encode!(%{type: "bye", reason: @edge_lost_reason})}, state}
+    else
+      Process.send_after(self(), :etunnel_edge_probe, edge_probe_interval_ms(state))
+      {:ok, state}
+    end
+  end
+
+  # WebSockex's own {:close, state} waits up to 5 s for the peer's close echo
+  # and ends as :normal when it arrives; a supervisor must see the drop right
+  # away and why, so exit with the reason (linked callers get
+  # {:EXIT, pid, "edge lost tunnel"}; the bye went out just before).
+  def handle_info(:etunnel_edge_close, _state) do
+    Process.exit(self(), @edge_lost_reason)
+  end
+
   def handle_info({:etunnel_url_timeout, from}, state) do
     if state.url_waiter == from, do: GenServer.reply(from, {:error, :timeout})
     {:noreply, state}
@@ -371,6 +476,121 @@ defmodule Etunnel do
   def handle_info(_msg, state), do: {:ok, state}
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp log(msg), do: IO.puts(:stderr, "etunnel: " <> msg)
+
+  # Probe cadence: nil/0 = 60 s default, negative = disabled (nil).
+  defp edge_probe_interval_ms(state) do
+    case Map.get(state, :edge_probe_interval_ms) do
+      n when is_integer(n) and n < 0 -> nil
+      n when is_integer(n) and n > 0 -> n
+      _ -> @edge_default_probe_interval_ms
+    end
+  end
+
+  defp arm_edge_probe(state) do
+    case edge_probe_interval_ms(state) do
+      nil -> state
+      ms ->
+        Process.send_after(self(), :etunnel_edge_probe, min(ms, @edge_probe_first_delay_ms))
+        state
+    end
+  end
+
+  # One probe through :httpc (like login_post, default profile - environment
+  # proxies honoured, not the local-replay transport), classified like
+  # sdk/edge.go probeEdge: lost is true only for a marked 404 from the edge;
+  # every other failure is unreachable. Never raises.
+  defp edge_probe(url, state) do
+    :application.ensure_all_started(:inets)
+    override = state |> Map.get(:edge_probe_url) |> override_base()
+    base = override || url
+    hostname = Map.get(state, :hostname) || ""
+
+    headers = [
+      {'accept', 'application/json'},
+      {'cache-control', 'no-store'},
+      {'user-agent', String.to_charlist("etunnel-edge-probe/" <> sdk_version())}
+    ]
+
+    # Dial the override, but ask for the tunnel's own hostname: the edge
+    # routes (and vouches) by Host, not by IP.
+    headers =
+      if override && hostname != "",
+        do: [{'host', String.to_charlist(hostname)} | headers],
+        else: headers
+
+    case :httpc.request(:get, {String.to_charlist(base <> @edge_health_path), headers},
+           [{:timeout, @edge_probe_timeout_ms}], body_format: :binary) do
+      {:ok, {{_, status, _}, resp_headers, _}} ->
+        marked =
+          Enum.any?(resp_headers, fn {k, v} ->
+            String.downcase(to_string(k)) == @edge_header and to_string(v) != ""
+          end)
+
+        cond do
+          not marked ->
+            {:error, "#{hostname} answered #{status} without X-Etunnel-Edge (not an etunnel edge)"}
+
+          status == 200 ->
+            {:ok, :ok}
+
+          status == 404 ->
+            {:ok, :lost, "#{hostname}: edge reports no tunnel for this hostname"}
+
+          true ->
+            {:error, "#{hostname}: unexpected status #{status}"}
+        end
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
+    end
+  rescue
+    e -> {:error, Exception.message(e)}
+  end
+
+  defp override_base(nil), do: nil
+  defp override_base(""), do: nil
+  defp override_base(base), do: base
+
+  defp sdk_version, do: to_string(Mix.Project.config()[:version])
+
+  # Apply one probe answer (state transition logs once each; a persistently
+  # unreachable edge is re-reported at most every 5 minutes).
+  defp classify_edge_result(state, result) do
+    {new_state, lost?, err} =
+      case result do
+        {:ok, :ok} -> {:ok, false, nil}
+        {:ok, :lost, err} -> {:unknown, true, err}
+        {:error, err} -> {:unreachable, false, "etunnel: edge probe: #{err}"}
+      end
+
+    state = %{state | edge_lost: if(lost?, do: state.edge_lost + 1, else: 0)}
+    hostname = state.hostname || ""
+
+    cond do
+      new_state != state.edge_state ->
+        case new_state do
+          :ok ->
+            log("edge reachable: #{hostname} routes to this tunnel")
+            %{state | edge_state: :ok}
+
+          :unreachable ->
+            log("edge unreachable: #{err} (the public URL may not work from this host; tunnel kept)")
+            %{state | edge_state: :unreachable, edge_fail_log_at: now_ms()}
+
+          :unknown ->
+            %{state | edge_state: :unknown}
+        end
+
+      new_state == :unreachable and now_ms() - (state.edge_fail_log_at || 0) >= @edge_fail_log_every_ms ->
+        log("edge still unreachable: #{err}")
+        %{state | edge_fail_log_at: now_ms()}
+
+      true ->
+        state
+    end
+  end
 
   defp reply_url(state, value) do
     if from = state.url_waiter, do: GenServer.reply(from, value)
@@ -456,6 +676,16 @@ defmodule Etunnel do
       (req["headers"] || %{})
       |> Enum.reject(fn {k, _v} -> String.downcase(k) in @hop end)
       |> Enum.flat_map(fn {k, vs} -> Enum.map(vs, &{String.to_charlist(k), String.to_charlist(&1)}) end)
+
+    # Host parity with the Go SDK (sdk/stream.go): restore the public host so
+    # the local app sees it in Host (absolute URLs, Origin/Host same-origin
+    # checks). :httpc honours a 'host' header over the URL's; X-Forwarded-Host
+    # itself is still forwarded above.
+    headers =
+      case Enum.find(req["headers"] || %{}, fn {k, _} -> String.downcase(k) == "x-forwarded-host" end) do
+        {_, [h | _]} when h != "" -> [{'host', String.to_charlist(h)} | headers]
+        _ -> headers
+      end
 
     case Map.fetch(@http_methods, String.downcase(method)) do
       :error ->

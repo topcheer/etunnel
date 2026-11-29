@@ -270,6 +270,17 @@ plain `error` values prefixed `etunnel: `.
   frames (32 KiB each), then `fin`; a client can answer with `rst` to abort.
 - **Liveness** - application-level `ping`/`pong` plus WebSocket pings. A stalled
   stream is reset individually instead of freezing the tunnel.
+- **Edge probe** - `ping`/`pong` only proves the control socket is alive; the
+  public hostname can stop routing while it stays up (PROTOCOL.md 3a). Every
+  60s the SDK therefore fetches `https://<hostname>/.well-known/etunnel-health`,
+  which the edge answers itself. `Tunnel.EdgeState()` reports `EdgeOK` /
+  `EdgeUnreachable` (the edge could not be reached *from this host* - offline,
+  DNS, captive portal, proxy; the tunnel is kept and visitors elsewhere may
+  still be fine) / `EdgeUnknown`. Two consecutive answers in which the edge
+  itself no longer knows the hostname close the tunnel with reason
+  `edge lost tunnel`, so `ConnectReconnecting` re-lands it on the same
+  subdomain. Tune with `Options.EdgeProbeInterval` (negative disables) and
+  `Options.EdgeProbeURL`; transitions are reported through `Options.OnLog`.
 - **Grace** - `Close(reason)` sends `bye`, waits for the writer to drain and
   closes the socket. Dropping the process has the same effect server-side.
 

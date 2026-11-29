@@ -109,19 +109,54 @@ public sealed class Etunnel
     static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(30);
     static readonly TimeSpan PingDeadline = TimeSpan.FromSeconds(150);
 
+    // PROTOCOL.md 3a: edge liveness probe (Go sdk/edge.go parity). ping/pong only
+    // proves the control socket is alive; the public hostname can stop routing
+    // while the socket stays up. The tunnel probes its own URL periodically and
+    // publishes Tunnel.EdgeState; only the edge itself saying "no tunnel for this
+    // hostname" twice in a row closes the tunnel (reason "edge lost tunnel") so a
+    // supervisor re-lands it. An unreachable edge keeps the tunnel.
+    /// <summary>Probe path answered by the edge itself (never forwarded to the local app).</summary>
+    public const string EdgeHealthPath = "/.well-known/etunnel-health";
+    /// <summary>Marks a genuine edge answer (200 or 404); without it an answer is "unreachable", not "lost".</summary>
+    public const string EdgeHeader = "X-Etunnel-Edge";
+    /// <summary>How often a tunnel verifies its public hostname (edgeProbeInterval zero = this).</summary>
+    public static readonly TimeSpan DefaultEdgeProbeInterval = TimeSpan.FromSeconds(60);
+    /// <summary>Bounds one probe request.</summary>
+    public static readonly TimeSpan EdgeProbeTimeout = TimeSpan.FromSeconds(10);
+    // Caps the wait before the very first probe, so a short interval in tests is
+    // not stretched by the production delay.
+    static readonly TimeSpan EdgeProbeFirstDelay = TimeSpan.FromSeconds(3);
+    // How many consecutive "tunnel unknown" answers from the edge close the tunnel.
+    const int EdgeLostThreshold = 2;
+    // Bounds how often a persistently unreachable edge is reported after the
+    // first transition line.
+    static readonly TimeSpan EdgeProbeFailLogEvery = TimeSpan.FromMinutes(5);
+
     public sealed class Tunnel
     {
         public string Url { get; }
+        /// <summary>Public hostname from the welcome frame: the name the edge routes by.</summary>
+        public string Hostname { get; }
         /// <summary>Live socket state; the CLI supervisor polls it to detect a drop.</summary>
         public WebSocketState State => _ws.State;
         /// <summary>Server-signed token; send it back on reconnect to reclaim the same subdomain.</summary>
         public string ResumeToken { get; }
+        /// <summary>Result of the most recent edge liveness probe (PROTOCOL.md 3a).</summary>
+        public EdgeState EdgeState => (EdgeState)Interlocked.CompareExchange(ref _edgeState, 0, 0);
+        /// <summary>Why the tunnel was closed: our own Close(reason) (e.g. "edge lost tunnel") or the server's bye.</summary>
+        public string CloseReason => Volatile.Read(ref _closeReason) ?? "";
         readonly ClientWebSocket _ws;
         readonly Sender _sender;
-        internal Tunnel(ClientWebSocket ws, Sender sender, string url, string resumeToken) => (_ws, _sender, Url, ResumeToken) = (ws, sender, url, resumeToken);
-        public async Task Close()
+        internal int _edgeState; // EdgeState
+        internal string? _closeReason;
+        internal Tunnel(ClientWebSocket ws, Sender sender, string url, string hostname, string resumeToken) =>
+            (_ws, _sender, Url, Hostname, ResumeToken) = (ws, sender, url, hostname, resumeToken);
+        /// <summary>Records the close reason once (the first wins, e.g. "edge lost tunnel").</summary>
+        internal void SetClosed(string reason) => Interlocked.CompareExchange(ref _closeReason, reason, null);
+        public async Task Close(string reason = "client closed")
         {
-            try { await _sender.Atomic(() => _sender.SendText("{\"type\":\"bye\",\"reason\":\"client closed\"}")); }
+            SetClosed(reason);
+            try { await _sender.Atomic(() => _sender.SendText("{\"type\":\"bye\",\"reason\":\"" + Escape(reason) + "\"}")); }
             catch { }
             try
             {
@@ -216,7 +251,8 @@ public sealed class Etunnel
         }
 
     public static async Task<Tunnel> Connect(string server, string? local,
-        string? token = null, string? subdomain = null, string? resume = null, Route[]? routes = null)
+        string? token = null, string? subdomain = null, string? resume = null, Route[]? routes = null,
+        string? edgeProbeUrl = null, TimeSpan edgeProbeInterval = default)
     {
         Route[]? norm = routes != null ? NormalizeRoutes(routes) : null;
         if (norm != null && norm.Length == 0)
@@ -228,20 +264,21 @@ public sealed class Etunnel
         var sender = new Sender(ws);
         try
         {
-        // The handshake must not hang forever on a black-holed address (#54 LOW).
-        using (var dialCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
-            await ws.ConnectAsync(new Uri(server), dialCts.Token);
+            // The handshake must not hang forever on a black-holed address (#54 LOW).
+            using (var dialCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+                await ws.ConnectAsync(new Uri(server), dialCts.Token);
 
-        var hello = new StringBuilder("{\"type\":\"hello\",\"proto\":1");
-        if (subdomain != null) hello.Append($",\"subdomain\":\"{Escape(subdomain)}\"");
-        if (token != null) hello.Append($",\"token\":\"{Escape(token)}\"");
-        if (!string.IsNullOrEmpty(resume))
-            hello.Append($",\"resume\":\"{resume.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"");
-        hello.Append($",\"client\":\"etunnel-csharp/{Version}\",\"version\":\"{Version}\"}}");
-        await sender.SendText(hello.ToString());
+            var hello = new StringBuilder("{\"type\":\"hello\",\"proto\":1");
+            if (subdomain != null) hello.Append($",\"subdomain\":\"{Escape(subdomain)}\"");
+            if (token != null) hello.Append($",\"token\":\"{Escape(token)}\"");
+            if (!string.IsNullOrEmpty(resume))
+                hello.Append($",\"resume\":\"{resume.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"");
+            hello.Append($",\"client\":\"etunnel-csharp/{Version}\",\"version\":\"{Version}\"}}");
+            await sender.SendText(hello.ToString());
 
-        string url;
-        var resumeToken = "";
+            string url;
+            string hostname = "";
+            string resumeToken = "";
         using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
         {
             while (true)
@@ -258,6 +295,10 @@ public sealed class Etunnel
                     if (doc.TryGetProperty("proto", out var pv) && pv.GetInt32() > 1)
                         throw new IOException($"etunnel: proto_version: server speaks protocol v{pv.GetInt32()}; update the SDK");
                     url = doc.GetProperty("url").GetString()!;
+                    if (doc.TryGetProperty("hostname", out var hn) && hn.ValueKind == JsonValueKind.String)
+                        hostname = hn.GetString() ?? "";
+                    if (hostname.Length == 0)
+                        try { hostname = new Uri(url).Host; } catch { /* keep "" */ }
                     if (doc.TryGetProperty("resumeToken", out var rt))
                         resumeToken = rt.GetString() ?? "";
                     break;
@@ -278,9 +319,12 @@ public sealed class Etunnel
             }
         }
 
-        var runner = new Runner(ws, sender, local, norm);
+        var tunnel = new Tunnel(ws, sender, url, hostname, resumeToken);
+        // PROTOCOL.md 3a: probe base override (null = the public URL itself).
+        var probeBase = string.IsNullOrEmpty(edgeProbeUrl) ? null : edgeProbeUrl.TrimEnd('/');
+        var runner = new Runner(ws, sender, local, norm, tunnel, probeBase, edgeProbeInterval);
         _ = Task.Run(() => runner.Loop());
-        return new Tunnel(ws, sender, url, resumeToken);
+        return tunnel;
         }
         catch
         {
@@ -296,13 +340,22 @@ public sealed class Etunnel
         readonly string? _local;
         readonly Route[]? _routes; // null = single-target (pre-routes behaviour)
         readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
+        readonly Tunnel _tunnel;
+        readonly string? _edgeProbeBase; // null = probe the tunnel's own URL
+        readonly TimeSpan _edgeProbeInterval; // zero = 60s default, negative = disabled
+        // The probe deliberately uses the host's default path (default handler,
+        // environment proxies): it must see what a local browser would see, not
+        // the tunnel's private local-service client.
+        readonly HttpClient _edgeHttp = new() { Timeout = EdgeProbeTimeout };
         readonly Dictionary<uint, (JsonElement req, List<byte[]> body, long size)> _streams = new();
         long _lastPong = Environment.TickCount64; // #243 M3: last pong received
         long _lastActivity = Environment.TickCount64; // #243 M3: last inbound ws message
 
-        internal Runner(ClientWebSocket ws, Sender sender, string? local, Route[]? routes = null)
+        internal Runner(ClientWebSocket ws, Sender sender, string? local, Route[]? routes,
+            Tunnel tunnel, string? edgeProbeBase, TimeSpan edgeProbeInterval)
         {
             _ws = ws; _sender = sender; _local = local; _routes = routes;
+            _tunnel = tunnel; _edgeProbeBase = edgeProbeBase; _edgeProbeInterval = edgeProbeInterval;
         }
 
         internal async Task Loop()
@@ -310,6 +363,7 @@ public sealed class Etunnel
             // One HttpClient per connection, released with it: the supervisor's
             // reconnect loop used to accumulate clients (and their pools)
             // forever (#54 MED).
+            using var probeCts = new CancellationTokenSource();
             try
             {
                 // #243 M3: keepalive loop - ping every 30s; when neither a pong
@@ -344,6 +398,10 @@ public sealed class Etunnel
                         }
                     }
                 });
+                // PROTOCOL.md 3a: edge liveness loop - like the pinger it only
+                // runs while the socket is open and is cancelled with the loop.
+                if (_edgeProbeInterval >= TimeSpan.Zero)
+                    _ = Task.Run(() => EdgeProbeLoop(probeCts.Token));
                 while (_ws.State == WebSocketState.Open)
             {
                 WebSocketMessageType kind;
@@ -378,7 +436,100 @@ public sealed class Etunnel
             }
             finally
             {
+                probeCts.Cancel();
                 _http.Dispose();
+                _edgeHttp.Dispose();
+            }
+        }
+
+        // PROTOCOL.md 3a: edge liveness loop. First probe after min(interval, 3s),
+        // then every interval; state transitions are logged once each.
+        async Task EdgeProbeLoop(CancellationToken ct)
+        {
+            var interval = _edgeProbeInterval == TimeSpan.Zero ? DefaultEdgeProbeInterval : _edgeProbeInterval;
+            var delay = interval < EdgeProbeFirstDelay ? interval : EdgeProbeFirstDelay;
+            var lost = 0;
+            var lastFailLog = DateTime.MinValue;
+            while (_ws.State == WebSocketState.Open)
+            {
+                try { await Task.Delay(delay, ct); }
+                catch (OperationCanceledException) { return; }
+                if (_ws.State != WebSocketState.Open) return;
+                delay = interval;
+                var (state, tunnelLost, err) = await ProbeEdge(ct);
+                lost = tunnelLost ? lost + 1 : 0;
+                var now = DateTime.UtcNow;
+                if (state != _tunnel.EdgeState)
+                {
+                    Interlocked.Exchange(ref _tunnel._edgeState, (int)state);
+                    switch (state)
+                    {
+                        case EdgeState.Ok:
+                            Console.Error.WriteLine($"[etunnel] edge reachable: {_tunnel.Hostname} routes to this tunnel");
+                            break;
+                        case EdgeState.Unreachable:
+                            Console.Error.WriteLine($"[etunnel] edge unreachable: {err} (the public URL may not work from this host; tunnel kept)");
+                            lastFailLog = now;
+                            break;
+                    }
+                }
+                else if (state == EdgeState.Unreachable && now - lastFailLog >= EdgeProbeFailLogEvery)
+                {
+                    Console.Error.WriteLine($"[etunnel] edge still unreachable: {err}");
+                    lastFailLog = now;
+                }
+                if (lost >= EdgeLostThreshold)
+                {
+                    Console.Error.WriteLine($"[etunnel] edge does not know this tunnel ({lost} consecutive probes): closing so a reconnect re-lands it");
+                    await _tunnel.Close("edge lost tunnel");
+                    return;
+                }
+            }
+        }
+
+        // One probe, classified: TunnelLost only for a marked 404 from the edge;
+        // every other failure is Unreachable.
+        async Task<(EdgeState State, bool TunnelLost, string Error)> ProbeEdge(CancellationToken ct)
+        {
+            var target = (_edgeProbeBase ?? _tunnel.Url) + EdgeHealthPath;
+            var host = _tunnel.Hostname;
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, target);
+                req.Headers.Accept.ParseAdd("application/json");
+                req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                req.Headers.UserAgent.ParseAdd("etunnel-edge-probe/" + Version);
+                if (_edgeProbeBase != null)
+                    // Dial the override, but ask for the tunnel's own hostname: the
+                    // edge routes (and vouches) by Host, not by IP.
+                    req.Headers.Host = host;
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(EdgeProbeTimeout);
+                using var resp = await _edgeHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                if (!resp.Headers.Contains(EdgeHeader))
+                    return (EdgeState.Unreachable, false,
+                        $"etunnel: edge probe: {host} answered {(int)resp.StatusCode} without {EdgeHeader} (not an etunnel edge)");
+                switch (resp.StatusCode)
+                {
+                    case System.Net.HttpStatusCode.OK:
+                        return (EdgeState.Ok, false, "");
+                    case System.Net.HttpStatusCode.NotFound:
+                        return (EdgeState.Unknown, true, $"etunnel: edge probe: {host}: edge reports no tunnel for this hostname");
+                    default:
+                        return (EdgeState.Unreachable, false, $"etunnel: edge probe: {host}: unexpected status {(int)resp.StatusCode}");
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return (EdgeState.Unreachable, false, "etunnel: edge probe: cancelled"); // the tunnel is closing
+            }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return (EdgeState.Unreachable, false, $"etunnel: edge probe: no answer within {EdgeProbeTimeout.TotalSeconds}s");
+            }
+            catch (Exception e)
+            {
+                return (EdgeState.Unreachable, false, $"etunnel: edge probe: {e.Message}");
             }
         }
 
@@ -408,6 +559,7 @@ public sealed class Etunnel
                     _lastPong = Environment.TickCount64; // #243 M3
                     break;
                 case "bye":
+                    _tunnel.SetClosed(m.TryGetProperty("reason", out var byeReason) ? byeReason.GetString() ?? "server closed" : "server closed");
                     await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "server closed", CancellationToken.None);
                     break;
             }
@@ -461,15 +613,23 @@ public sealed class Etunnel
                     path = hit.Value.Path;
                 }
                 using var hr = new HttpRequestMessage(new HttpMethod(method), $"http://{target}{path}");
+                string? forwardedHost = null;
                 if (req.TryGetProperty("headers", out var hdrs))
                     foreach (var kv in hdrs.EnumerateObject())
                     {
                         var lk = kv.Name.ToLowerInvariant();
                         if (lk is "connection" or "transfer-encoding" or "keep-alive" or "upgrade"
                             or "content-length" or "host" or "proxy-connection") continue;
+                        if (lk == "x-forwarded-host")
+                            forwardedHost ??= kv.Value.EnumerateArray().Select(v => v.GetString()).FirstOrDefault(s => !string.IsNullOrEmpty(s));
                         foreach (var v in kv.Value.EnumerateArray())
                             hr.Headers.TryAddWithoutValidation(kv.Name, v.GetString());
                     }
+                // Restore the original public host (X-Forwarded-Host from the server):
+                // HttpClient honours Headers.Host, so the local service sees its public
+                // name and absolute URLs / Origin same-origin checks work through
+                // the tunnel (Go SDK parity, sdk/stream.go). X-Forwarded-Host is kept.
+                if (!string.IsNullOrEmpty(forwardedHost)) hr.Headers.Host = forwardedHost;
                 if (method != "GET" && method != "HEAD" && body.Length > 0)
                     hr.Content = new ByteArrayContent(body);
 
@@ -641,6 +801,17 @@ the tunnel stays connected and keeps retrying for you.</div>
 //   var creds = await EtunnelLogin.LoginAsync("https://t.etun.uk");
 // Binds a random 127.0.0.1 port, waits for the one-time code (10-minute
 // budget), exchanges it. Persist it; pass ApiToken as the token option.
+/// <summary>What the last edge liveness probe (PROTOCOL.md 3a) established about the public hostname.</summary>
+public enum EdgeState
+{
+    /// <summary>No probe has completed yet (fresh tunnel, or probes disabled).</summary>
+    Unknown,
+    /// <summary>The edge answered for this tunnel's hostname.</summary>
+    Ok,
+    /// <summary>The probe did not reach an etunnel edge from this host (offline, DNS,
+    /// captive portal, proxy). Visitors may still be fine - the tunnel stays up.</summary>
+    Unreachable,
+}
 /// <summary>The server flagged this client as too old (error code client_outdated).
 /// Terminal: the message is the server's own, Upgrade URL included.</summary>
 public sealed class ClientOutdatedException(string message) : Exception(message);

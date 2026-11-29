@@ -57,6 +57,20 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+- **Edge liveness probe** (PROTOCOL.md 3a): every 60s the tunnel GETs its own
+  `url` + `/.well-known/etunnel-health` (first probe after 3s, 10s timeout;
+  plain LuaSocket/LuaSec, environment proxies are not honoured). A `200` from
+  the edge sets `t.edge_state = "ok"`; an edge that cannot be reached from this
+  host (offline, DNS, captive portal) is `"unreachable"` and logged - the tunnel
+  stays up; when the edge answers `404` twice in a row it no longer routes this
+  hostname, so the tunnel closes with `bye` reason `edge lost tunnel` and the
+  CLI reconnects. Options (7th `connect` argument, a table):
+  `edge_probe_url` (probe another base URL; `Host:` stays the tunnel hostname),
+  `edge_probe_interval` (seconds; 0 = 60s, negative = disabled), or the
+  `ETUNNEL_EDGE_PROBE_URL` / `ETUNNEL_EDGE_PROBE_INTERVAL` env vars; `on_log`
+  / `on_edge_state` callbacks observe the lines and state transitions. State
+  before the first probe: `"unknown"`.
+
 ## Embed
 
 `etunnel.lua` exports no module table: `connect` is file-local and the CLI
@@ -73,10 +87,15 @@ t.run()   -- blocking serve loop (one request at a time); returns when the tunne
 ```
 
 `connect(server, local_port, token, subdomain, resume, routes)` blocks until
-`welcome` and returns `{url, resumeToken, run(), close()}`; `run()` must be
+`welcome` and returns `{url, hostname, resumeToken, edge_state, close_reason,
+run(), close()}`; `run()` must be
 called to serve requests (sequential). `local_port` is a port or
 `"127.0.0.1:port"`; replay `t.resumeToken` via the `resume` argument to
-reclaim the same subdomain.
+reclaim the same subdomain. An optional 7th argument, a table, carries the
+edge probe options (`edge_probe_url`, `edge_probe_interval`, `on_log`,
+`on_edge_state`); `run()` returns the close reason when the SDK closed the
+tunnel itself ("edge lost tunnel"), and `t.edge_state` is
+`"unknown"`|`"ok"`|`"unreachable"`.
 
 ## Environment variables
 
@@ -87,6 +106,8 @@ reclaim the same subdomain.
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_URL` | override the edge probe base URL (default: the tunnel's public URL; `Host:` stays the tunnel hostname) | - |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | edge probe interval in seconds (fractions allowed); 0 = 60s, negative disables the probe | `60` |
 
 ## License
 

@@ -11,11 +11,12 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::Response;
@@ -41,9 +42,136 @@ const MAX_WS_MSG: usize = 128 * 1024;
 const PING_INTERVAL_SECS: u64 = 30;
 const PING_DEADLINE_SECS: u64 = 150;
 
+/// SDK version reported in hello.version / the edge probe User-Agent.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// Edge liveness probe (PROTOCOL.md "3a", Go sdk/edge.go parity): ping/pong
+// only proves the control socket is alive - the public hostname can stop
+// routing while the socket stays up. The tunnel therefore GETs its own URL
+// every so often and makes the answer observable ([`EdgeState`]), closing
+// only when the edge itself says it no longer knows the hostname.
+/// `EDGE_HEALTH_PATH` is answered by the edge itself (never forwarded to the
+/// tunnel).
+pub const EDGE_HEALTH_PATH: &str = "/.well-known/etunnel-health";
+/// `EDGE_HEADER` marks a genuine edge answer (200 or 404); anything without
+/// it - captive portal, transparent proxy error page - is "unreachable".
+pub const EDGE_HEADER: &str = "X-Etunnel-Edge";
+/// Default probe interval ([`Options::edge_probe_interval`] = 0).
+pub const DEFAULT_EDGE_PROBE_INTERVAL_SECS: f64 = 60.0;
+/// Bound on one probe request.
+pub const EDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first probe runs this long after `welcome` (or the interval, if shorter).
+const EDGE_PROBE_FIRST_DELAY: Duration = Duration::from_secs(3);
+/// How many consecutive "edge does not know this tunnel" answers close the
+/// tunnel - two tolerates one in-flight cluster hand-off.
+const EDGE_LOST_THRESHOLD: u32 = 2;
+/// A persistently unreachable edge is re-reported at most this often.
+const EDGE_PROBE_FAIL_LOG_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Close reason sent in the `bye` when the edge forgot the tunnel.
+pub const EDGE_LOST_CLOSE_REASON: &str = "edge lost tunnel";
+
+/// What the most recent edge probe established about the public hostname.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeState {
+    /// No probe has completed yet (fresh tunnel, or probes disabled).
+    Unknown,
+    /// The edge answered for this tunnel's hostname.
+    Ok,
+    /// The probe did not reach an etunnel edge from this host (offline, DNS,
+    /// captive portal, proxy). Visitors may still be fine - the tunnel stays up.
+    Unreachable,
+}
+
+impl EdgeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeState::Unknown => "unknown",
+            EdgeState::Ok => "ok",
+            EdgeState::Unreachable => "unreachable",
+        }
+    }
+
+    fn from_u8(v: u8) -> EdgeState {
+        match v {
+            1 => EdgeState::Ok,
+            2 => EdgeState::Unreachable,
+            _ => EdgeState::Unknown,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            EdgeState::Unknown => 0,
+            EdgeState::Ok => 1,
+            EdgeState::Unreachable => 2,
+        }
+    }
+}
+
+impl fmt::Display for EdgeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Options for [`connect_with`]. Leave a field at its default to fall through
+/// to the `ETUNNEL_*` environment variables / built-in defaults.
+#[derive(Default, Clone, Debug)]
 pub struct Options {
     pub token: Option<String>,
     pub subdomain: Option<String>,
+    /// Override the edge probe base URL (default: the tunnel's public URL).
+    /// Only needed for self-hosted edges reachable under another name; the
+    /// override is dialed, but `Host: <welcome.hostname>` is sent.
+    pub edge_probe_url: Option<String>,
+    /// Edge probe interval in seconds: 0 = 60s default, negative = disabled.
+    pub edge_probe_interval: Option<f64>,
+}
+
+/// Edge probe settings after resolving options > `ETUNNEL_EDGE_PROBE_*` env >
+/// defaults (`None` = probe disabled).
+#[derive(Clone, Debug)]
+struct EdgeProbeConfig {
+    base: Option<String>,
+    interval: Duration,
+}
+
+impl EdgeProbeConfig {
+    /// Resolve the settings from the options and the environment.
+    fn resolve(url_opt: Option<&str>, interval_opt: Option<f64>) -> Option<EdgeProbeConfig> {
+        let env_nonempty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let base = url_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .or_else(|| env_nonempty("ETUNNEL_EDGE_PROBE_URL").map(|v| v.trim_end_matches('/').to_string()));
+        let interval = match interval_opt {
+            Some(v) => v,
+            None => match env_nonempty("ETUNNEL_EDGE_PROBE_INTERVAL") {
+                Some(s) => match s.trim().parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("etunnel: ETUNNEL_EDGE_PROBE_INTERVAL {:?} is not a number; using the 60s default", s);
+                        0.0
+                    }
+                },
+                None => 0.0,
+            },
+        };
+        if interval < 0.0 {
+            return None;
+        }
+        let interval = if interval == 0.0 { DEFAULT_EDGE_PROBE_INTERVAL_SECS } else { interval };
+        Some(EdgeProbeConfig { base, interval: Duration::from_secs_f64(interval) })
+    }
+
+    /// Probe target: the override base or the public URL, plus the health path.
+    fn target(&self, url: &str) -> String {
+        match &self.base {
+            Some(b) => format!("{}{}", b, EDGE_HEALTH_PATH),
+            None => format!("{}{}", url.trim_end_matches('/'), EDGE_HEALTH_PATH),
+        }
+    }
 }
 
 /// #263: broadcasts tunnel termination (server bye, ping-timeout, reader
@@ -72,6 +200,8 @@ impl DoneBroadcaster {
 
 pub struct Tunnel {
     pub url: String,
+    /// Public hostname the server handed out (`welcome.hostname`).
+    pub hostname: String,
     /// Server-signed resume token: pass it back on reconnect to reclaim the
     /// same subdomain instead of getting a fresh random one.
     pub resume_token: String,
@@ -82,8 +212,13 @@ pub struct Tunnel {
     /// flushed by the reader loop, which owns the socket lock.
     out: Option<mpsc::Sender<Message>>,
     /// Termination broadcaster (#263): fired by the reader thread (bye,
-    /// transport error) and the keepalive thread (ping timeout).
+    /// transport error), the keepalive thread (ping timeout) and the edge
+    /// probe (edge lost tunnel).
     done: Arc<DoneBroadcaster>,
+    /// Latest edge probe result (EdgeState as u8).
+    edge_state: Arc<AtomicU8>,
+    /// Why the tunnel was closed locally ("client close", "edge lost tunnel").
+    close_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl Tunnel {
@@ -92,13 +227,34 @@ impl Tunnel {
     /// queue and exits when the server hangs up. Previously a no-op that
     /// leaked the connection until process exit (#243 M8).
     pub fn close(&self) {
+        self.close_with("client close");
+    }
+
+    /// close_with tells the server we are going away with `reason` as the
+    /// `bye` reason (Go `Close(reason)` parity); an empty reason means
+    /// "client close". The edge probe uses [`EDGE_LOST_CLOSE_REASON`].
+    pub fn close_with(&self, reason: &str) {
+        let reason = if reason.is_empty() { "client close" } else { reason };
+        *self.close_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.to_string());
         if let Some(tx) = &self.out {
             tx.send(Message::Text(
-                "{\"type\":\"bye\",\"reason\":\"client close\"}".into(),
+                format!("{{\"type\":\"bye\",\"reason\":\"{}\"}}", json_escape(reason)).into(),
             ))
             .ok();
         }
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// close_reason returns why the tunnel was closed locally (Go
+    /// `CloseReason()` parity): `"client close"` or `"edge lost tunnel"`;
+    /// `None` while running or when the server/transport ended the tunnel.
+    pub fn close_reason(&self) -> Option<String> {
+        self.close_reason.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// edge_state returns the result of the most recent edge probe.
+    pub fn edge_state(&self) -> EdgeState {
+        EdgeState::from_u8(self.edge_state.load(Ordering::SeqCst))
     }
 
     /// done() returns a receiver that fires when the tunnel ends - server
@@ -257,7 +413,26 @@ pub fn connect_full_resume(server: &str, local_addr: &str, token: Option<&str>, 
     connect_local(server, Local::One(local_addr.to_string()), token, subdomain, resume)
 }
 
+/// Options-object connect: token / subdomain plus the edge probe settings
+/// ([`Options::edge_probe_url`], [`Options::edge_probe_interval`]); fields
+/// left unset fall through to the `ETUNNEL_EDGE_PROBE_*` env handling and the
+/// defaults. Same tunnel semantics as [`connect_full`].
+pub fn connect_with(server: &str, local_addr: &str, opts: &Options) -> Result<Tunnel, String> {
+    connect_inner(
+        server,
+        Local::One(local_addr.to_string()),
+        opts.token.as_deref(),
+        opts.subdomain.as_deref(),
+        None,
+        EdgeProbeConfig::resolve(opts.edge_probe_url.as_deref(), opts.edge_probe_interval),
+    )
+}
+
 fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Option<&str>, resume: Option<&str>) -> Result<Tunnel, String> {
+    connect_inner(server, local, token, subdomain, resume, EdgeProbeConfig::resolve(None, None))
+}
+
+fn connect_inner(server: &str, local: Local, token: Option<&str>, subdomain: Option<&str>, resume: Option<&str>, edge_probe: Option<EdgeProbeConfig>) -> Result<Tunnel, String> {
     let mut request = server
         .into_client_request()
         .map_err(|e| format!("etunnel: bad url: {}", e))?;
@@ -329,6 +504,7 @@ fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Opt
     ws.lock().unwrap().send(Message::Text(hello.into())).ok();
 
     let mut url = String::new();
+    let mut hostname = String::new();
     let mut resume_token = String::new();
     loop {
         let msg = ws.lock().unwrap().read().map_err(|e| format!("read welcome: {}", e))?;
@@ -349,6 +525,9 @@ fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Opt
                         }
                     }
                     url = u;
+                    // welcome.hostname is what the edge routes (and vouches)
+                    // by; fall back to the URL's authority when absent.
+                    hostname = extract_str(t, "hostname").unwrap_or_default();
                     resume_token = extract_str(t, "resumeToken").unwrap_or_default();
                     break;
                 }
@@ -367,6 +546,8 @@ fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Opt
 
     let closed = Arc::new(AtomicBool::new(false));
     let done = Arc::new(DoneBroadcaster::new());
+    let edge_state = Arc::new(AtomicU8::new(EdgeState::Unknown.to_u8()));
+    let close_reason = Arc::new(Mutex::new(None));
     // #354/#357: one agent per tunnel, shared (Arc) across every serve
     // thread - connection reuse like Go's Transport (MaxIdleConns=100).
     let agent = build_production_agent();
@@ -532,7 +713,203 @@ fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Opt
         });
     }
 
-    Ok(Tunnel { url, resume_token, closed, done, out: Some(out_tx) })
+    // Edge liveness probe (PROTOCOL.md 3a): runs on its own thread until the
+    // tunnel closes; it never touches the socket itself - a lost tunnel is
+    // announced through the outbound relay (bye, then Close) exactly like the
+    // ping-timeout path above.
+    if let Some(cfg) = edge_probe {
+        spawn_edge_probe(EdgeProbe {
+            config: cfg,
+            target_url: url.clone(),
+            hostname: hostname.clone(),
+            closed: Arc::clone(&closed),
+            done: Arc::clone(&done),
+            out: out_tx.clone(),
+            state: Arc::clone(&edge_state),
+            close_reason: Arc::clone(&close_reason),
+        });
+    }
+
+    let public_host = hostname_host(&hostname, &url);
+    Ok(Tunnel {
+        url,
+        hostname: public_host,
+        resume_token,
+        closed,
+        done,
+        out: Some(out_tx),
+        edge_state,
+        close_reason,
+    })
+}
+
+/// Everything the edge probe thread needs; it owns its own ureq agent (a
+/// separate connection pool from the local-service agent).
+struct EdgeProbe {
+    config: EdgeProbeConfig,
+    target_url: String,
+    hostname: String,
+    closed: Arc<AtomicBool>,
+    done: Arc<DoneBroadcaster>,
+    out: mpsc::Sender<Message>,
+    state: Arc<AtomicU8>,
+    close_reason: Arc<Mutex<Option<String>>>,
+}
+
+/// `welcome.hostname` as the probe should report it; when the server omitted
+/// the field, derive it from the public URL's authority.
+fn hostname_host(hostname: &str, url: &str) -> String {
+    if !hostname.is_empty() {
+        return hostname.to_string();
+    }
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or(rest).to_string()
+}
+
+/// One probe agent per tunnel: default proxy handling (`Proxy::try_from_env`,
+/// i.e. the environment's `HTTP(S)_PROXY`/`NO_PROXY`), 10s total budget,
+/// 4xx/5xx as values - the probe classifies statuses itself.
+fn build_edge_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(EDGE_PROBE_TIMEOUT))
+        .max_redirects(10)
+        .build()
+        .into()
+}
+
+/// Performs one probe and classifies the answer. `tunnel_lost` is true only
+/// for a marked 404 from the edge; every other failure is unreachable.
+fn probe_edge(agent: &ureq::Agent, target: &str, host_override: Option<&str>, hostname: &str) -> (EdgeState, bool, String) {
+    let mut rb = ureq::http::Request::builder()
+        .method("GET")
+        .uri(target)
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-store")
+        .header("User-Agent", format!("etunnel-edge-probe/{}", VERSION));
+    if let Some(h) = host_override {
+        // Dial the override, but ask for the tunnel's own hostname: the edge
+        // routes (and vouches) by Host, not by IP.
+        rb = rb.header("Host", h);
+    }
+    let req = match rb.body(()) {
+        Ok(r) => r,
+        Err(e) => return (EdgeState::Unreachable, false, format!("etunnel: edge probe: {}", e)),
+    };
+    let mut resp = match agent.run(req) {
+        Ok(r) => r,
+        Err(e) => return (EdgeState::Unreachable, false, format!("etunnel: edge probe: {}", e)),
+    };
+    // Drain a little so the connection can be reused; the body is irrelevant.
+    let (parts, mut rbody) = resp.into_parts();
+    let mut sink = Vec::new();
+    let mut rd = rbody.into_reader();
+    let _ = Read::take(&mut rd, 4 << 10).read_to_end(&mut sink);
+    let status = parts.status.as_u16();
+    let marked = parts.headers.get(EDGE_HEADER).is_some_and(|v| !v.as_bytes().is_empty());
+    if !marked {
+        return (
+            EdgeState::Unreachable,
+            false,
+            format!(
+                "etunnel: edge probe: {} answered {} without {} (not an etunnel edge)",
+                hostname, status, EDGE_HEADER
+            ),
+        );
+    }
+    match status {
+        200 => (EdgeState::Ok, false, String::new()),
+        404 => (
+            EdgeState::Unknown,
+            true,
+            format!("etunnel: edge probe: {}: edge reports no tunnel for this hostname", hostname),
+        ),
+        _ => (
+            EdgeState::Unreachable,
+            false,
+            format!("etunnel: edge probe: {}: unexpected status {}", hostname, status),
+        ),
+    }
+}
+
+/// Edge probe loop: first probe after min(interval, 3s), then every interval,
+/// until the tunnel closes. Mirrors Go's edgeProbeLoop: a marked 200 is `ok`,
+/// a marked 404 counts towards the lost threshold, anything else is
+/// `unreachable` (logged on transition, then at most every 5 minutes) and the
+/// tunnel is kept. State transitions never touch the state on a marked 404.
+fn spawn_edge_probe(p: EdgeProbe) {
+    thread::spawn(move || {
+        let agent = build_edge_agent();
+        let target = p.config.target(&p.target_url);
+        let host_override = p.config.base.as_deref().map(|_| p.hostname.as_str()).filter(|h| !h.is_empty());
+        let interval = p.config.interval;
+        let mut delay = interval.min(EDGE_PROBE_FIRST_DELAY);
+        let mut lost: u32 = 0;
+        let mut last_fail_log: Option<Instant> = None;
+        loop {
+            // Sliced sleep so a closing tunnel ends this thread promptly.
+            let deadline = Instant::now() + delay;
+            while Instant::now() < deadline {
+                if p.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let rest = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rest.min(Duration::from_millis(200)));
+            }
+            if p.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            delay = interval;
+
+            let (state, tunnel_lost, err) = probe_edge(&agent, &target, host_override, &p.hostname);
+            if tunnel_lost {
+                lost += 1;
+            } else {
+                lost = 0;
+            }
+            let prev = EdgeState::from_u8(p.state.load(Ordering::SeqCst));
+            if !tunnel_lost {
+                if state != prev {
+                    p.state.store(state.to_u8(), Ordering::SeqCst);
+                    match state {
+                        EdgeState::Ok => eprintln!("etunnel: edge reachable: {} routes to this tunnel", p.hostname),
+                        EdgeState::Unreachable => {
+                            eprintln!(
+                                "etunnel: edge unreachable: {} (the public URL may not work from this host; tunnel kept)",
+                                err
+                            );
+                            last_fail_log = Some(Instant::now());
+                        }
+                        EdgeState::Unknown => {}
+                    }
+                } else if state == EdgeState::Unreachable
+                    && last_fail_log.map_or(true, |t| t.elapsed() >= EDGE_PROBE_FAIL_LOG_EVERY)
+                {
+                    eprintln!("etunnel: edge still unreachable: {}", err);
+                    last_fail_log = Some(Instant::now());
+                }
+            }
+            if lost >= EDGE_LOST_THRESHOLD {
+                eprintln!(
+                    "etunnel: edge does not know this tunnel ({} consecutive probes): closing so a reconnect re-lands it",
+                    lost
+                );
+                p.out
+                    .send(Message::Text(
+                        format!("{{\"type\":\"bye\",\"reason\":\"{}\"}}", EDGE_LOST_CLOSE_REASON).into(),
+                    ))
+                    .ok();
+                // Same teardown as the ping timeout: the reader flushes the
+                // bye, then the Close frame ends the socket.
+                p.out.send(Message::Close(None)).ok();
+                *p.close_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(EDGE_LOST_CLOSE_REASON.to_string());
+                p.closed.store(true, Ordering::SeqCst);
+                p.done.signal(); // #263: tunnel death is observable
+                return;
+            }
+        }
+    });
 }
 
 /// Reader-side flush of the outbound relay: sends every queued message on the
@@ -737,6 +1114,18 @@ fn serve(tx: mpsc::Sender<Message>, agent: ureq::Agent, local: Local, sid: u32, 
         for v in vs {
             rb = rb.header(k, v);
         }
+    }
+    // Restore the original public host (X-Forwarded-Host from the server),
+    // Go sdk/stream.go parity: the Host header the local service sees is its
+    // public name, so absolute URLs and Origin/Host same-origin checks work
+    // through the tunnel. X-Forwarded-Host itself is still forwarded above.
+    if let Some(fh) = st
+        .headers
+        .get("X-Forwarded-Host")
+        .and_then(|v| v.first())
+        .filter(|v| !v.is_empty())
+    {
+        rb = rb.header("Host", fh);
     }
     let body = st.body.clone();
     let resp = match rb.body(body) {
@@ -1254,6 +1643,109 @@ mod ureq3_serve_tests {
             _ => panic!("expected 502 res frame"),
         }
         handle.join().expect("serve thread must not panic on transport error");
+    }
+
+    #[test]
+    fn serve_sets_local_host_to_x_forwarded_host() {
+        // Host header parity with sdk/stream.go: the local app must see its
+        // public host (X-Forwarded-Host from the server) as Host, and keep
+        // receiving X-Forwarded-Host itself. ureq 3 honours a user-set Host.
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen2 = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let (mut c, _) = ln.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = b"ok";
+            let _ = c.write_all(
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(),
+            );
+            let _ = c.write_all(body);
+        });
+        let mut st = StreamBuf {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            size: 0,
+        };
+        st.headers.insert("X-Forwarded-Host".into(), vec!["dev.t.example".into()]);
+        st.headers.insert("Host".into(), vec!["dev.t.example".into()]);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            serve(tx, build_production_agent(), Local::One(format!("127.0.0.1:{}", port)), 1, st)
+        });
+        wire_msgs(rx);
+        handle.join().unwrap();
+        let raw = seen.lock().unwrap().to_lowercase();
+        assert!(raw.contains("host: dev.t.example\r\n"), "local Host not the public host: {}", raw);
+        assert!(raw.contains("x-forwarded-host: dev.t.example\r\n"), "X-Forwarded-Host dropped: {}", raw);
+        assert!(!raw.contains("host: 127.0.0.1"), "Host still the local address: {}", raw);
+    }
+}
+
+#[cfg(test)]
+mod edge_probe_tests {
+    use super::*;
+
+    fn with_env<T>(k: &str, v: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let prev = std::env::var(k).ok();
+        match v {
+            Some(s) => std::env::set_var(k, s),
+            None => std::env::remove_var(k),
+        }
+        let out = f();
+        match prev {
+            Some(s) => std::env::set_var(k, s),
+            None => std::env::remove_var(k),
+        }
+        out
+    }
+
+    #[test]
+    fn edge_state_strings() {
+        assert_eq!(EdgeState::Unknown.as_str(), "unknown");
+        assert_eq!(EdgeState::Ok.to_string(), "ok");
+        assert_eq!(EdgeState::Unreachable.as_str(), "unreachable");
+        for s in [EdgeState::Unknown, EdgeState::Ok, EdgeState::Unreachable] {
+            assert_eq!(EdgeState::from_u8(s.to_u8()), s);
+        }
+    }
+
+    #[test]
+    fn edge_probe_config_resolution() {
+        // defaults: 60s, no override; negative disables; option beats env
+        let c = EdgeProbeConfig::resolve(None, None).expect("enabled by default");
+        assert_eq!(c.interval, Duration::from_secs(60));
+        assert!(c.base.is_none());
+        assert!(EdgeProbeConfig::resolve(None, Some(-1.0)).is_none());
+        let c = EdgeProbeConfig::resolve(Some("http://127.0.0.1:9/"), Some(0.5)).unwrap();
+        assert_eq!(c.base.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(c.interval, Duration::from_millis(500));
+        assert_eq!(c.target("http://x"), "http://127.0.0.1:9".to_string() + EDGE_HEALTH_PATH);
+        assert_eq!(EdgeProbeConfig::resolve(None, None).unwrap().target("http://x/"), "http://x".to_string() + EDGE_HEALTH_PATH);
+        with_env("ETUNNEL_EDGE_PROBE_URL", Some("http://env-edge"), || {
+            with_env("ETUNNEL_EDGE_PROBE_INTERVAL", Some("2"), || {
+                let c = EdgeProbeConfig::resolve(None, None).unwrap();
+                assert_eq!(c.base.as_deref(), Some("http://env-edge"));
+                assert_eq!(c.interval, Duration::from_secs(2));
+                let c = EdgeProbeConfig::resolve(Some("http://opt"), Some(1.0)).unwrap();
+                assert_eq!(c.base.as_deref(), Some("http://opt"));
+                assert_eq!(c.interval, Duration::from_secs(1));
+            })
+        });
+        with_env("ETUNNEL_EDGE_PROBE_INTERVAL", Some("-5"), || {
+            assert!(EdgeProbeConfig::resolve(None, None).is_none());
+        });
+    }
+
+    #[test]
+    fn hostname_falls_back_to_url_authority() {
+        assert_eq!(hostname_host("dev.t.example", "https://x"), "dev.t.example");
+        assert_eq!(hostname_host("", "https://dev.t.example/a?b"), "dev.t.example");
     }
 }
 

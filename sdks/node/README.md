@@ -83,6 +83,19 @@ process.on('SIGINT', () => { tunnel.close(); process.exit(0); });
 The open WebSocket keeps the event loop alive, so the process does not exit
 while the tunnel is up.
 
+Requests reach your app with the public hostname in `X-Forwarded-Host`: read
+that header (absolute URLs, origin checks) - `Host` stays the local address
+(`127.0.0.1:<port>`), because Node's `fetch` cannot override it.
+
+**Edge liveness probe.** Besides the websocket keepalive, the SDK verifies its
+own public URL every 60 s (`GET <url>/.well-known/etunnel-health`,
+[PROTOCOL.md §3a](../../PROTOCOL.md)): `tunnel.edgeState` is `unknown` until
+the first probe, then `ok` or `unreachable` (logged, tunnel kept). When the
+edge twice in a row answers that it no longer knows the hostname, the tunnel
+closes with reason `edge lost tunnel` so a reconnect re-lands it. Tune it with
+`opts.edgeProbeInterval` (ms; `0` = 60 s, negative = off) and
+`opts.edgeProbeUrl` (probe another base URL); lines go to `opts.onLog` or stderr.
+
 ## API
 
 | Symbol | Returns / effect |
@@ -91,6 +104,7 @@ while the tunnel is up.
 | `Tunnel.url` / `.hostname` / `.subdomain` | public HTTPS URL and its parts, from the `welcome` frame |
 | `Tunnel.resumeToken` | server-signed token; pass it back as `opts.resume` to reclaim the subdomain |
 | `Tunnel.plan` | plan name from `welcome` (e.g. `Free`) |
+| `Tunnel.edgeState` | `unknown` \| `ok` \| `unreachable` - result of the most recent edge liveness probe ([PROTOCOL.md §3a](../../PROTOCOL.md)); `unknown` until the first probe or when disabled |
 | `Tunnel.close(reason?)` | sends `bye`, closes the socket, frees the subdomain |
 | `normalizeRoutes(routes)` / `routeFor(routes, path)` | exported helpers: validate and compile a route table / resolve a request path against it |
 | `login(server, opts?)` | `Promise<{ api_token, subdomains, plan, expires_at }>` — browser login (loopback callback); not exercised in this audit |
@@ -105,7 +119,10 @@ while the tunnel is up.
 | `resume` | `string` | `resumeToken` of an earlier tunnel: reclaim the same subdomain |
 | `routes` | `Route[]` | multi-target routing, see below; pass `null` as `local` |
 | `policy` | `object` | edge protection sent as `hello.policy`: `basicAuth`, `allowIPs`, `webhooks` ([PROTOCOL.md §1](../../PROTOCOL.md)) |
-| `onClose` | `(reason: string) => void` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout or a dropped socket |
+| `onClose` | `(reason: string) => void` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout, an `edge lost tunnel` probe or a dropped socket |
+| `edgeProbeInterval` | `number` | edge probe cadence in ms: `0`/omitted = 60000, negative = disabled (first probe after min(interval, 3 s)) |
+| `edgeProbeUrl` | `string` | probe this base URL instead of the public `url`; the probe still asks for the tunnel's hostname, but `fetch` cannot send that `Host` |
+| `onLog` | `(message: string) => void` | receives the SDK's log lines (edge reachable/unreachable, ...); default `console.error('etunnel: ...')` |
 | `wsFactory` | `(url: string) => WebSocket` | WebSocket constructor to use instead of the global `WebSocket` (the CLI injects one that captures its socket); the global is never patched |
 
 ## Environment variables
@@ -117,6 +134,7 @@ while the tunnel is up.
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL_MS` | edge probe cadence in ms (CLI): `0` = 60 s, negative = off | `60000` |
 
 ## License
 

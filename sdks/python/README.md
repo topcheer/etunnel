@@ -57,6 +57,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Edge liveness probe.** Every 60 s the SDK fetches its own public URL's
+`/.well-known/etunnel-health` (first probe 3 s after `welcome`) and exposes the
+result as `tunnel["edge_state"]`: `ok`, `unreachable` (DNS, offline, proxy -
+logged once, tunnel kept) or `unknown` (no probe yet). Two consecutive "edge
+does not know this tunnel" answers close the tunnel with reason
+`edge lost tunnel`, so the reconnect re-lands it. Options: `edge_probe_interval`
+(seconds; 0 = 60, negative = off), `edge_probe_url` (probe another base URL,
+`Host` stays the tunnel's hostname); CLI: `ETUNNEL_EDGE_PROBE_INTERVAL`,
+`ETUNNEL_EDGE_PROBE_URL`.
+
 ## Embed
 
 ```python
@@ -80,6 +90,7 @@ keep the process alive; `connect()` never blocks.
 |---|---|
 | `connect(server, local, opts=None)` | `dict` with `url`, `hostname`, `subdomain`, `resumeToken`, `plan`, `close` — all taken from the `welcome` frame |
 | `tunnel["close"](reason="client closed")` | sends `bye`, closes the socket, frees the subdomain |
+| `tunnel["edge_state"]` / `tunnel.edge_state` | last edge probe result: `unknown` \| `ok` \| `unreachable` (always the current value) |
 | `login(server, opts=None)` | `dict` `{api_token, subdomains, plan, expires_at}` — browser login; not exercised in this audit |
 
 `local` is a required positional argument: a port number or `"host:port"`. Pass
@@ -94,7 +105,10 @@ keep the process alive; `connect()` never blocks.
 | `client` | `str` | client identifier sent in `hello` (default `etunnel-python/<package version>`, e.g. `etunnel-python/1.7.36`) |
 | `resume` | `str` | `resumeToken` of an earlier tunnel: reclaim the same subdomain |
 | `routes` | `list[dict]` | multi-target routing, see below; each dict has `prefix`, `addr` and optional `strip`. Pass `None` as `local` |
-| `on_close` | `callable(reason)` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout or a dropped socket |
+| `on_close` | `callable(reason)` | called once when the tunnel ends: your `close()`, a server `bye`, a ping timeout, a dropped socket or `edge lost tunnel` |
+| `on_log` | `callable(msg)` | edge probe transitions (otherwise `stderr`): `edge reachable: ...`, `edge unreachable: ...`, `edge still unreachable: ...` |
+| `edge_probe_interval` | `float` | seconds between edge probes; 0 = 60, negative disables the probe |
+| `edge_probe_url` | `str` | probe this base URL instead of `welcome.url` (`Host` is still the tunnel's hostname) |
 
 ## Environment variables
 
@@ -105,6 +119,8 @@ keep the process alive; `connect()` never blocks.
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | seconds between edge liveness probes (0 = 60, negative = off) | `60` |
+| `ETUNNEL_EDGE_PROBE_URL` | probe this base URL instead of the public URL | - |
 
 ## License
 

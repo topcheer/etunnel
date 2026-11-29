@@ -14,7 +14,9 @@ Zero registration: every SDK client speaks the same tiny wire protocol
 > certificate works together with `ETUNNEL_CA_FILE`).
 
 `etunnel.cpp` is a **single-file command-line client**, not a linkable library:
-it has its own `main()` and every other function is `static`. Embed it by
+it has its own `main()` and every other function is `static` (the only
+exceptions: the `et_login` helper and the `et_edge_state()` /
+`et_edge_state_str()` getters). Embed it by
 building the binary once and spawning it next to your service (see
 [Embed](#embed)).
 
@@ -94,6 +96,20 @@ hostname pin; a self-signed or mis-issued certificate fails the handshake
 (`TLS handshake failed`). `ETUNNEL_CA_FILE` adds a trust root for a private
 CA; `ETUNNEL_INSECURE_TLS=1` disables both checks with a loud warning.
 
+- **Edge liveness probe** (PROTOCOL.md 3a): every 60s the client GETs its own
+  URL + `/.well-known/etunnel-health` (first probe after 3s, 10s timeout) over
+  the host's default network path (libcurl defaults, environment proxies
+  honoured). A `200` from the edge is state `ok`; an edge that cannot be reached
+  from this host (offline, DNS, proxy, captive portal) is `unreachable` and
+  logged - the tunnel stays up; when the edge answers `404` twice in a row it
+  no longer routes this hostname, so the tunnel closes with `bye` reason `edge
+  lost tunnel` and the supervisor re-lands it. Options:
+  `ETUNNEL_EDGE_PROBE_URL` (probe another base URL; `Host:` stays the tunnel's
+  hostname), `ETUNNEL_EDGE_PROBE_INTERVAL` (seconds; 0 = 60s, negative =
+  disabled). The state is `et_edge_state()` -> `EdgeState::Unknown` | `Ok` |
+  `Unreachable` (`et_edge_state_str()` gives `unknown`|`ok`|`unreachable`);
+  every transition is logged on stderr.
+
 ## Embed
 
 There is no non-`static` library entry point in `etunnel.cpp`. The supported
@@ -140,6 +156,8 @@ connection ends (the reconnect loop then applies, as before).
 | `ETUNNEL_ROUTES` | multi-target route table, see below | - |
 | `ETUNNEL_CA_FILE` | extra PEM trust root for a private CA | - |
 | `ETUNNEL_INSECURE_TLS` | `1` disables chain **and** hostname verification (MITM exposure; prints a warning) | - |
+| `ETUNNEL_EDGE_PROBE_URL` | override the edge probe base URL (default: the tunnel's public URL; `Host:` stays the tunnel hostname) | - |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | edge probe interval in seconds (fractions allowed); 0 = 60s, negative disables the probe | `60` |
 
 ## License
 

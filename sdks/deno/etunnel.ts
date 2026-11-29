@@ -27,6 +27,34 @@ const MAX_WS_MSG = 128 * 1024;
 const PING_INTERVAL = 30 * 1000;
 const PING_DEADLINE = 150 * 1000;
 
+// Edge liveness (PROTOCOL.md §3a, sdk/edge.go parity): ping/pong only proves
+// the control socket is alive. The public hostname can stop routing while the
+// socket stays up - the edge peer lost the session, a load balancer landed
+// elsewhere, or a middlebox rewrote Host on the way in. The SDK therefore
+// probes its own URL periodically and makes the result observable
+// (tunnel.edgeState, onLog), closing the tunnel only when the edge itself says
+// it no longer knows the hostname (a reconnect re-lands it).
+// EDGE_HEALTH_PATH is answered by the edge itself and never forwarded to the
+// tunnel (a local app cannot forge it, the probe costs the tunnel no stream).
+export const EDGE_HEALTH_PATH = '/.well-known/etunnel-health';
+// EDGE_HEADER marks a genuine edge answer (200 or 404). Anything without it -
+// a captive portal, a transparent proxy's error page - is "unreachable", not
+// "tunnel unknown".
+export const EDGE_HEADER = 'X-Etunnel-Edge';
+const EDGE_PROBE_INTERVAL = 60 * 1000; // opts.edgeProbeInterval, 0 = this
+const EDGE_PROBE_TIMEOUT = 10 * 1000; // bounds one probe request
+const EDGE_PROBE_FIRST_DELAY = 3 * 1000; // caps the wait before the very first probe: min(interval, this)
+const EDGE_PROBE_FAIL_LOG_EVERY = 5 * 60 * 1000; // "edge still unreachable" cadence after the transition line
+const EDGE_LOST_THRESHOLD = 2; // consecutive marked 404s that close the tunnel (tolerates one cluster hand-off)
+
+/**
+ * Result of the most recent edge probe (PROTOCOL.md §3a): `unknown` until the
+ * first probe completes (or when probes are disabled), `ok` when the edge
+ * answered for this tunnel's hostname, `unreachable` when the probe did not
+ * reach an etunnel edge from this host.
+ */
+export type EdgeState = 'unknown' | 'ok' | 'unreachable';
+
 function frame(kind: number, id: number, payload: Uint8Array): Uint8Array {
   const p = payload || new Uint8Array(0);
   const b = new Uint8Array(9 + p.length);
@@ -82,6 +110,12 @@ export interface Options {
   onClose?: (reason: string) => void;
   /** Injected WebSocket constructor (the CLI supervisor captures the session socket this way) instead of patching the global, which is unsafe when several connects race on shared event loops. */
   wsFactory?: (url: string) => WebSocket;
+  /** Edge probe override: dial this base URL (e.g. `http://127.0.0.1:8080`) instead of the public `welcome.url`; the probe still asks for the tunnel's own hostname. Default: none. */
+  edgeProbeUrl?: string;
+  /** Edge probe cadence in ms: 0/omitted = 60000, negative = probes disabled. First probe after min(interval, 3 s). */
+  edgeProbeInterval?: number;
+  /** Receives the SDK's log lines (edge reachable/unreachable, ...); default: `console.error('etunnel: ...')`. */
+  onLog?: (message: string) => void;
 }
 
 /**
@@ -99,6 +133,8 @@ export interface Tunnel {
   resumeToken?: string;
   /** Plan name, e.g. "Free". */
   plan: string;
+  /** Result of the most recent edge probe: `unknown` until the first probe (or when disabled). */
+  readonly edgeState: EdgeState;
   /** Tears the tunnel down (and stops auto-reconnect, if any). */
   close(reason?: string): void;
 }
@@ -180,6 +216,15 @@ export async function connect(server: string, local: string | number, opts: Opti
   // #243 M3: single teardown path shared by explicit close() and the ping
   // timeout below, so the pinger never outlives the socket.
   let pinger: ReturnType<typeof setInterval> | null = null;
+  // Edge probe loop state (same TDZ rule as above: declared before any socket
+  // callback can run). edgeState is exposed as tunnel.edgeState.
+  let edgeTimer: ReturnType<typeof setTimeout> | null = null; // pending probe-loop sleep, cleared on close
+  let edgeWake: (() => void) | null = null; // resolves that sleep early so the loop exits with the tunnel
+  let edgeAbort: AbortController | null = null; // in-flight probe, aborted on close
+  let edgeState: EdgeState = 'unknown';
+  const edgeIntervalNum = Number(opts.edgeProbeInterval);
+  const edgeInterval = Number.isFinite(edgeIntervalNum) ? edgeIntervalNum : EDGE_PROBE_INTERVAL;
+  const edgeProbeBase = opts.edgeProbeUrl ? String(opts.edgeProbeUrl).replace(/\/+$/, '') : '';
   // #243 L3: a transport drop (no bye, no ping timeout) must still reach
   // the embedder - closeTunnel is a no-op when already closed.
   ws.onclose = () => { if (!closed) closeTunnel('connection lost'); };
@@ -226,10 +271,28 @@ export async function connect(server: string, local: string | number, opts: Opti
 
   function trySend(buf: Uint8Array): void { try { ws.send(buf); } catch { /* gone */ } }
 
+  // Edge probe log lines go to opts.onLog when given, else stderr like the
+  // reconnect supervisor ("etunnel: ...").
+  function log(msg: string): void {
+    if (opts.onLog) { try { opts.onLog(msg); } catch { /* a broken sink must not kill the loop */ } }
+    else console.error('etunnel: ' + msg);
+  }
+
+  // Stops the keepalive pinger and the edge probe loop (timer + in-flight
+  // request); shared by closeTunnel and the server-bye path so neither loop
+  // outlives the socket.
+  function stopLoops(): void {
+    if (pinger !== null) clearInterval(pinger);
+    if (edgeTimer !== null) clearTimeout(edgeTimer);
+    edgeTimer = null;
+    if (edgeWake !== null) { const wake = edgeWake; edgeWake = null; wake(); }
+    if (edgeAbort !== null) { try { edgeAbort.abort(); } catch { /* already settled */ } edgeAbort = null; }
+  }
+
   function closeTunnel(reason: string): void {
     if (closed) return;
     closed = true;
-    if (pinger !== null) clearInterval(pinger);
+    stopLoops();
     try { ws.send(JSON.stringify({ type: 'bye', reason })); } catch { /* gone */ }
     try { ws.close(); } catch { /* gone */ }
     opts.onClose?.(reason);
@@ -258,7 +321,7 @@ export async function connect(server: string, local: string | number, opts: Opti
       else if (m.type === 'pong') lastPong = Date.now(); // #243 M3
       else if (m.type === 'bye') {
         closed = true;
-        if (pinger !== null) clearInterval(pinger);
+        stopLoops();
         opts.onClose?.(m.reason);
         try { ws.close(); } catch { /* gone */ }
       }
@@ -290,6 +353,85 @@ export async function connect(server: string, local: string | number, opts: Opti
     try { ws.send(JSON.stringify({ type: 'ping', ts: Math.floor(Date.now() / 1000) })); } catch { return; }
     if (Date.now() - lastPong > PING_DEADLINE && Date.now() - lastActivity > PING_DEADLINE) closeTunnel('ping timeout');
   }, PING_INTERVAL);
+
+  // Edge probe loop (PROTOCOL.md §3a). Sleeps between probes with a timer the
+  // teardown path clears and resolves, so the loop exits with the tunnel and
+  // leaks nothing; probes are chained (next sleep starts after the answer), so
+  // a slow probe never overlaps the next one.
+  function edgeSleep(ms: number): Promise<void> {
+    return new Promise<void>((res) => {
+      edgeWake = res;
+      edgeTimer = setTimeout(() => { edgeTimer = null; edgeWake = null; res(); }, ms);
+    });
+  }
+
+  // probeEdge performs one probe and classifies the answer (EDGE_PROBE.md
+  // table). `lost` is true only for a marked 404 from the edge; every other
+  // failure is unreachable. Uses the runtime's default fetch (environment
+  // proxies honoured), never the local-service transport.
+  async function probeEdge(): Promise<{ state: EdgeState; lost: boolean; err: string }> {
+    const base = edgeProbeBase;
+    const url = (base || info.url) + EDGE_HEALTH_PATH;
+    const headers: Record<string, string> = { Accept: 'application/json', 'Cache-Control': 'no-store', 'User-Agent': `etunnel-edge-probe/${VERSION}` };
+    if (base) {
+      // Dial the override, but ask for the tunnel's own hostname: the edge
+      // routes (and vouches) by Host, not by IP. LIMITATION: `Host` is a
+      // forbidden request header in fetch - Deno's fetch (like undici in
+      // Node) silently drops it from init.headers, so the override is probed
+      // for whatever the dialed address itself maps to. It is still passed so
+      // a runtime or fetch polyfill that allows it honours it.
+      headers.Host = info.hostname;
+    }
+    const ac = new AbortController();
+    edgeAbort = ac;
+    const timer = setTimeout(() => ac.abort(), EDGE_PROBE_TIMEOUT);
+    try {
+      const resp = await fetch(url, { headers, signal: ac.signal });
+      try { await resp.body?.cancel(); } catch { /* release the connection; the body is not needed */ }
+      if (!resp.headers.get(EDGE_HEADER)) return { state: 'unreachable', lost: false, err: `etunnel: edge probe: ${info.hostname} answered ${resp.status} without ${EDGE_HEADER} (not an etunnel edge)` };
+      if (resp.status === 200) return { state: 'ok', lost: false, err: '' };
+      if (resp.status === 404) return { state: 'unknown', lost: true, err: `etunnel: edge probe: ${info.hostname}: edge reports no tunnel for this hostname` };
+      return { state: 'unreachable', lost: false, err: `etunnel: edge probe: ${info.hostname}: unexpected status ${resp.status}` };
+    } catch (e) {
+      const err = ac.signal.aborted ? `request timed out after ${EDGE_PROBE_TIMEOUT / 1000}s` : ((e as Error)?.message || String(e));
+      return { state: 'unreachable', lost: false, err: `etunnel: edge probe: ${err}` };
+    } finally {
+      clearTimeout(timer);
+      if (edgeAbort === ac) edgeAbort = null;
+    }
+  }
+
+  async function edgeProbeLoop(interval: number): Promise<void> {
+    let delay = Math.min(interval, EDGE_PROBE_FIRST_DELAY);
+    let lost = 0;
+    let lastFailLog = 0;
+    while (!closed) {
+      await edgeSleep(delay);
+      if (closed) return;
+      delay = interval;
+      const r = await probeEdge();
+      if (closed) return; // torn down while the probe was in flight
+      lost = r.lost ? lost + 1 : 0;
+      if (r.state !== edgeState) {
+        edgeState = r.state;
+        if (r.state === 'ok') log(`edge reachable: ${info.hostname} routes to this tunnel`);
+        else if (r.state === 'unreachable') {
+          log(`edge unreachable: ${r.err} (the public URL may not work from this host; tunnel kept)`);
+          lastFailLog = Date.now();
+        }
+      } else if (r.state === 'unreachable' && Date.now() - lastFailLog >= EDGE_PROBE_FAIL_LOG_EVERY) {
+        log(`edge still unreachable: ${r.err}`);
+        lastFailLog = Date.now();
+      }
+      if (lost >= EDGE_LOST_THRESHOLD) {
+        log(`edge does not know this tunnel (${lost} consecutive probes): closing so a reconnect re-lands it`);
+        closeTunnel('edge lost tunnel');
+        return;
+      }
+    }
+  }
+  // edgeProbeInterval: 0/omitted = 60 s, negative = disabled.
+  if (edgeInterval >= 0 && typeof fetch === 'function') edgeProbeLoop(edgeInterval || EDGE_PROBE_INTERVAL).catch(() => { /* probe errors are classified, never thrown */ });
 
   async function handle(st: { req: any; body: Uint8Array[] }, id: number) {
     const body = concat(st.body);
@@ -364,6 +506,7 @@ export async function connect(server: string, local: string | number, opts: Opti
     subdomain: info.subdomain,
     resumeToken: info.resumeToken || '',
     plan: info.plan || '',
+    get edgeState(): EdgeState { return edgeState; },
     close(reason = 'client closed') { closeTunnel(reason); },
   };
 }
@@ -449,6 +592,9 @@ if (import.meta.main) {
     token: Deno.env.get('ETUNNEL_TOKEN'),
     subdomain: Deno.env.get('ETUNNEL_SUBDOMAIN'),
   };
+  // ETUNNEL_EDGE_PROBE_INTERVAL_MS (tests shorten the edge probe cadence): 0 = 60 s, negative = off.
+  const probeEvery = Deno.env.get('ETUNNEL_EDGE_PROBE_INTERVAL_MS');
+  if (probeEvery !== undefined) opts.edgeProbeInterval = Number(probeEvery);
   try {
     if (Deno.env.get('ETUNNEL_RECONNECT') === '0') {
       // legacy: connect once, disconnect ends the process

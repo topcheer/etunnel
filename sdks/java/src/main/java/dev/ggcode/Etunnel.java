@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -47,10 +49,68 @@ public class Etunnel {
         .connectTimeout(Duration.ofSeconds(15))
         .build();
 
+    // --- Edge liveness probe (PROTOCOL.md 3a, mirrors sdk/edge.go) ---
+    // ping/pong only proves the control socket is alive; the public hostname
+    // can stop routing while the socket stays up. The SDK therefore probes its
+    // own URL periodically and makes the result observable (edgeState()),
+    // closing the tunnel only when the edge itself says it no longer knows the
+    // hostname (a reconnect re-lands it).
+
+    /** Probe path answered by the edge itself (literal mirror of server.EdgeHealthPath). */
+    public static final String EDGE_HEALTH_PATH = "/.well-known/etunnel-health";
+    /** Marks a genuine edge answer (200 or 404); anything without it is "unreachable". */
+    public static final String EDGE_HEADER = "X-Etunnel-Edge";
+    /** Options.edgeProbeInterval == 0/null means this cadence. */
+    public static final Duration DEFAULT_EDGE_PROBE_INTERVAL = Duration.ofSeconds(60);
+    /** Bounds one probe request. */
+    public static final Duration EDGE_PROBE_TIMEOUT = Duration.ofSeconds(10);
+    // Caps the wait before the very first probe so a short interval in tests
+    // is not stretched by the production delay.
+    static final long EDGE_PROBE_FIRST_DELAY_MS = 3_000L;
+    // Consecutive "tunnel unknown" answers from the edge that close the tunnel.
+    static final int EDGE_LOST_THRESHOLD = 2;
+    // Bounds how often a persistently unreachable edge is reported after the
+    // first transition line.
+    static final long EDGE_PROBE_FAIL_LOG_EVERY_MS = 5 * 60_000L;
+
+    /** What the last edge probe established about the public hostname. */
+    public enum EdgeState {
+        /** No probe has completed yet (fresh tunnel, or probes disabled). */
+        UNKNOWN("unknown"),
+        /** The edge answered for this tunnel's hostname. */
+        OK("ok"),
+        /** The probe did not reach an etunnel edge from this host (offline, DNS,
+         *  captive portal, proxy). Visitors may still be fine - the tunnel stays up. */
+        UNREACHABLE("unreachable");
+        private final String label;
+        EdgeState(String label) { this.label = label; }
+        @Override public String toString() { return label; }
+    }
+
+    // The probe deliberately uses the host's default network path (default
+    // proxy selector, environment proxies honoured): it must see what a local
+    // browser would see, not LOCAL_HTTP, which bypasses proxies for the local
+    // service. connectTimeout is a floor; the per-request timeout bounds the rest.
+    static final HttpClient EDGE_HTTP = HttpClient.newBuilder()
+        .connectTimeout(EDGE_PROBE_TIMEOUT)
+        .build();
+
     public static class Options {
         public String token, subdomain, resume;
         /** Multi-target routes (PROTOCOL.md §2); when set, localPort may be 0. */
         public Route[] routes;
+        /** How often the tunnel verifies that its public hostname still routes
+         *  to it (PROTOCOL.md 3a). null or 0 = 60s default, negative disables.
+         *  Two consecutive "edge does not know this tunnel" answers close the
+         *  tunnel (reason "edge lost tunnel") so a reconnecting client re-lands
+         *  it; an unreachable edge only flips Tunnel.edgeState(). */
+        public Duration edgeProbeInterval;
+        /** Overrides the probe base URL (default: the tunnel's public URL).
+         *  Only needed for self-hosted edges reachable under another name.
+         *  java.net.http forbids setting Host on the request builder (restricted
+         *  header), so an override is probed under its own host name - unlike the
+         *  Go SDK, which sends Host: <welcome.hostname>. */
+        public String edgeProbeUrl;
     }
 
     /** Local route: path prefix -> local addr ("host:port"). */
@@ -109,18 +169,161 @@ public class Etunnel {
     public static class Tunnel {
         public final String url, hostname, subdomain, plan, resumeToken;
         private final WebSocket ws;
-        Tunnel(WebSocket ws, Map<String, Object> info) {
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private volatile String closeReason = "";
+        private volatile EdgeState edgeState = EdgeState.UNKNOWN;
+        private final EdgeProbe probe;
+        Tunnel(WebSocket ws, Map<String, Object> info, Options opts) {
             this.ws = ws;
             this.url = str(info.get("url"));
             this.hostname = str(info.get("hostname"));
             this.subdomain = str(info.get("subdomain"));
             this.plan = str(info.get("plan"));
             this.resumeToken = str(info.get("resumeToken"));
+            Duration interval = EdgeProbe.resolveInterval(opts == null ? null : opts.edgeProbeInterval);
+            String base = opts == null ? "" : str(opts.edgeProbeUrl).replaceAll("/+$", "");
+            // null interval = disabled: the state stays UNKNOWN, nothing runs.
+            this.probe = interval == null ? null : new EdgeProbe(this, interval, base);
         }
-        public void close() {
-            try { ws.sendText("{\"type\":\"bye\",\"reason\":\"client closed\"}", true); } catch (Exception ignored) {}
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye");
+
+        /** Result of the most recent edge probe (UNKNOWN until the first one completes). */
+        public EdgeState edgeState() { return edgeState; }
+
+        /** Reason carried by the bye that closed this tunnel ("" while open). */
+        public String closeReason() { return closeReason; }
+
+        /** True once close() ran or the socket is gone. */
+        public boolean isClosed() {
+            return closed.get() || ws.isInputClosed() || ws.isOutputClosed();
         }
+
+        public void close() { close("client closed"); }
+
+        /** Sends bye with `reason` and closes the socket; idempotent. Stops the edge probe. */
+        public void close(String reason) {
+            if (!closed.compareAndSet(false, true)) return;
+            closeReason = reason == null || reason.isEmpty() ? "client closed" : reason;
+            if (probe != null) probe.stop();
+            try { ws.sendText("{\"type\":\"bye\",\"reason\":\"" + jsonEsc(closeReason) + "\"}", true); } catch (Exception ignored) {}
+            try { ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye"); } catch (Exception ignored) {}
+        }
+    }
+
+    /** One tunnel's edge probe loop (PROTOCOL.md 3a). Runs on a daemon timer
+     *  until the tunnel closes; never touches the local-service transport. */
+    static final class EdgeProbe implements Runnable {
+        final Tunnel t;
+        /** Probe base URL override, "" = the tunnel's public URL. */
+        final String base;
+        final ScheduledExecutorService exec;
+        int lost = 0;
+        long lastFailLog = 0;
+
+        EdgeProbe(Tunnel t, Duration interval, String base) {
+            this.t = t;
+            this.base = base;
+            this.exec = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread th = new Thread(r, "etunnel-edge-probe");
+                th.setDaemon(true);
+                return th;
+            });
+            long every = interval.toMillis();
+            // First probe after min(interval, 3s) - a short interval is not
+            // stretched by the production delay.
+            exec.scheduleWithFixedDelay(this, Math.min(every, EDGE_PROBE_FIRST_DELAY_MS), every, TimeUnit.MILLISECONDS);
+        }
+
+        /** 0/null -> 60s default; negative -> null (disabled). */
+        static Duration resolveInterval(Duration d) {
+            if (d == null || d.isZero()) return DEFAULT_EDGE_PROBE_INTERVAL;
+            if (d.isNegative()) return null;
+            return d;
+        }
+
+        void stop() { exec.shutdownNow(); }
+
+        @Override public void run() {
+            try {
+                // Stop with the tunnel (no leaked timer): a dead socket needs no probe.
+                if (t.closed.get() || t.ws.isInputClosed() || t.ws.isOutputClosed()) { stop(); return; }
+                step();
+            } catch (Throwable e) {
+                // scheduleWithFixedDelay silently cancels a task that throws; keep looping.
+                System.err.println("etunnel: edge probe: " + e);
+            }
+        }
+
+        void step() {
+            Probe r = probe();
+            lost = r.lost ? lost + 1 : 0;
+            EdgeState prev = t.edgeState;
+            if (r.state != prev) {
+                t.edgeState = r.state;
+                if (r.state == EdgeState.OK) {
+                    System.err.println("etunnel: edge reachable: " + t.hostname + " routes to this tunnel");
+                } else if (r.state == EdgeState.UNREACHABLE) {
+                    System.err.println("etunnel: edge unreachable: " + r.err + " (the public URL may not work from this host; tunnel kept)");
+                    lastFailLog = System.currentTimeMillis();
+                }
+            } else if (r.state == EdgeState.UNREACHABLE
+                    && System.currentTimeMillis() - lastFailLog >= EDGE_PROBE_FAIL_LOG_EVERY_MS) {
+                System.err.println("etunnel: edge still unreachable: " + r.err);
+                lastFailLog = System.currentTimeMillis();
+            }
+            if (lost >= EDGE_LOST_THRESHOLD) {
+                System.err.println("etunnel: edge does not know this tunnel (" + lost + " consecutive probes): closing so a reconnect re-lands it");
+                t.close("edge lost tunnel");
+                stop();
+                return;
+            }
+        }
+
+        static final class Probe {
+            final EdgeState state; final boolean lost; final String err;
+            Probe(EdgeState state, boolean lost, String err) { this.state = state; this.lost = lost; this.err = err; }
+        }
+
+        static Probe unreachable(String err) { return new Probe(EdgeState.UNREACHABLE, false, err); }
+
+        /** One GET classified per PROTOCOL.md 3a. lost is true only for a marked
+         *  404; every other failure is unreachable. */
+        Probe probe() {
+            String target = (base.isEmpty() ? t.url : base) + EDGE_HEALTH_PATH;
+            HttpResponse<Void> resp;
+            try {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(target))
+                    .timeout(EDGE_PROBE_TIMEOUT)
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-store")
+                    .header("User-Agent", "etunnel-edge-probe/" + VERSION)
+                    .GET()
+                    .build();
+                // When `base` overrides the URL the Go SDK still sends
+                // Host: <welcome.hostname> (the edge routes and vouches by
+                // Host). java.net.http refuses a restricted Host header on the
+                // builder, so the override is probed under its own host.
+                resp = EDGE_HTTP.send(req, HttpResponse.BodyHandlers.discarding());
+            } catch (Exception e) {
+                return unreachable("etunnel: edge probe: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            }
+            int code = resp.statusCode();
+            if (!resp.headers().firstValue(EDGE_HEADER).isPresent())
+                return unreachable("etunnel: edge probe: " + t.hostname + " answered " + code + " without "
+                    + EDGE_HEADER + " (not an etunnel edge)");
+            switch (code) {
+                case 200: return new Probe(EdgeState.OK, false, null);
+                case 404: return new Probe(EdgeState.UNKNOWN, true,
+                    "etunnel: edge probe: " + t.hostname + ": edge reports no tunnel for this hostname");
+                default: return unreachable("etunnel: edge probe: " + t.hostname + ": unexpected status " + code);
+            }
+        }
+    }
+
+    /** ETUNNEL_EDGE_PROBE_INTERVAL_MS (CLI): absent/0 = 60s default, negative disables. */
+    static Duration envEdgeProbeInterval() {
+        String v = System.getenv("ETUNNEL_EDGE_PROBE_INTERVAL_MS");
+        if (v == null || v.trim().isEmpty()) return null;
+        try { return Duration.ofMillis(Long.parseLong(v.trim())); } catch (NumberFormatException e) { return null; }
     }
 
     @SuppressWarnings("unchecked")
@@ -156,7 +359,7 @@ public class Etunnel {
         ws.sendText(hello.toString(), true).join();
 
         Map<String, Object> info = h.welcome.await(15, TimeUnit.SECONDS, ws);
-        return new Tunnel(ws, info);
+        return new Tunnel(ws, info, opts);
     }
 
     static String str(Object o) { return o == null ? "" : o.toString(); }
@@ -543,6 +746,7 @@ public class Etunnel {
         Options o = new Options();
         o.token = System.getenv("ETUNNEL_TOKEN");
         o.subdomain = System.getenv("ETUNNEL_SUBDOMAIN");
+        o.edgeProbeInterval = envEdgeProbeInterval();
 
         if ("0".equals(System.getenv("ETUNNEL_RECONNECT"))) {
             // original single-shot behavior

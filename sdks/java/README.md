@@ -57,7 +57,7 @@ public class Main {
         Thread.currentThread().join();   // keep the tunnel open
     }
 }
-- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive; call tunnel.close() on shutdown to release the subdomain. This SDK is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Etunnel.Options has public fields (token, subdomain, resume, routes; no fluent setters); pass null for an anonymous tunnel.
+- Rules: print the public URL as `TUNNEL_URL: <url>` and keep the process alive; call tunnel.close() on shutdown to release the subdomain. This SDK is buffer-based (no WebSocket upgrades, no streaming) - fine for webhooks/APIs/dashboards. Etunnel.Options has public fields (token, subdomain, resume, routes, edgeProbeInterval, edgeProbeUrl; no fluent setters); pass null for an anonymous tunnel. The local app sees the public host in the X-Forwarded-Host header (Host stays the local address).
 - Do not invent other options. Full API/options: https://github.com/topcheer/etunnel/blob/main/sdks/java/README.md#api and #multi-target-routing. Wire protocol: https://github.com/topcheer/etunnel/blob/main/PROTOCOL.md
 ```
 
@@ -77,6 +77,16 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 `resumeToken` in `hello.resume`, so links already shared keep working (the
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
+
+**Checks its own public URL.** Every 60 s the tunnel probes
+`https://<hostname>/.well-known/etunnel-health` (answered by the edge
+itself; PROTOCOL.md 3a). Two consecutive "edge does not know this tunnel"
+answers close the tunnel with reason `edge lost tunnel` so the reconnect loop
+re-lands it; an edge that cannot be reached from this host only flips
+`tunnel.edgeState()` to `unreachable` (tunnel kept). Options:
+`edgeProbeInterval` (`Duration`; 0/`null` = 60 s, negative disables),
+`edgeProbeUrl` (override probe base URL); state via `edgeState()` →
+`unknown` | `ok` | `unreachable`. CLI knob: `ETUNNEL_EDGE_PROBE_INTERVAL_MS`.
 
 ## Embed
 
@@ -98,18 +108,25 @@ public class Main {
 returns. Same code works for Maven/Gradle projects and for the single-file
 copy.
 
+**Host header:** `java.net.http` forbids overriding `Host`, so the local app
+sees `Host` as the local address (`127.0.0.1:<port>`); it must read the
+public host from the `X-Forwarded-Host` request header (forwarded unchanged),
+e.g. for absolute URLs or Origin checks.
+
 ## API
 
 | Symbol | Returns / effect |
 |---|---|
 | `Etunnel.connect(server, localPort, Options)` | `Tunnel` (blocking until `welcome`; `localPort` may be `0` when `Options.routes` is set) |
 | `Tunnel.url` / `.hostname` / `.subdomain` / `.plan` / `.resumeToken` | public final fields from the `welcome` frame |
-| `Tunnel.close()` | sends `bye` + a WebSocket close, releasing the subdomain |
+| `Tunnel.edgeState()` | `Etunnel.EdgeState` from the last edge probe: `UNKNOWN` / `OK` / `UNREACHABLE` (`toString()` gives `unknown` / `ok` / `unreachable`) |
+| `Tunnel.close()` / `Tunnel.close(reason)` | sends `bye` (with the reason) + a WebSocket close, releasing the subdomain; idempotent, stops the edge probe |
+| `Tunnel.closeReason()` / `Tunnel.isClosed()` | the bye reason of the close (`"edge lost tunnel"` when the edge probe closed it) / whether the tunnel is gone |
 | `Etunnel.normalizeRoutes(Route[])` / `Etunnel.routeFor(Route[], pathAndQuery)` | the route-table helpers the tunnel itself uses |
 
 Options: `Etunnel.Options` has **public fields** `token`, `subdomain`,
-`resume`, `routes` (there are no fluent setters) - or pass `null` for an
-anonymous tunnel:
+`resume`, `routes`, `edgeProbeInterval`, `edgeProbeUrl` (there are no fluent
+setters) - or pass `null` for an anonymous tunnel:
 
 ```java
 Etunnel.Options o = new Etunnel.Options();
@@ -127,6 +144,7 @@ Etunnel.Tunnel t = Etunnel.connect("wss://t.etun.uk/tunnel", 3000, o);
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_INTERVAL_MS` | edge probe cadence in ms (0/absent = 60 s, negative disables) | `60000` |
 
 ## License
 

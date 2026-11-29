@@ -75,9 +75,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Library API (1.7.36+): `connect(server, port: u16, token, subdomain)`,
 `connect_full(server, "host:port", token, subdomain)`, `connect_full_resume(..., resume)`
 and `connect_routes(server, Vec<Route>, token, subdomain, resume)` return
-`Result<Tunnel, String>`; `Tunnel { url, resume_token, closed }` with
-`close()` and `done()` (channel that fires when the tunnel ends). Reconnection is
+`Result<Tunnel, String>`; `Tunnel { url, hostname, resume_token, closed }` with
+`close()` / `close_with(reason)`, `close_reason()`, `done()` (channel that fires
+when the tunnel ends) and `edge_state()`. Reconnection is
 the caller's job: replay `t.resume_token` via `connect_full_resume`.
+
+- **Edge liveness probe** (PROTOCOL.md 3a): every 60 s the tunnel GETs its own
+  `url` + `/.well-known/etunnel-health` (first probe after 3 s, 10 s timeout).
+  A `200` from the edge sets `t.edge_state()` to `EdgeState::Ok`; an edge that
+  cannot be reached from this host (offline, DNS, proxy, captive portal) is
+  `EdgeState::Unreachable` and logged - the tunnel stays up; when the edge
+  answers `404` twice in a row it no longer routes this hostname, so the
+  tunnel closes with reason `edge lost tunnel` and a reconnect re-lands it.
+  Options: `Options.edge_probe_url` (probe another base URL; `Host:` stays the
+  tunnel's hostname), `Options.edge_probe_interval` (seconds; 0 = 60 s,
+  negative = disabled) via `connect_with(...)`, or the
+  `ETUNNEL_EDGE_PROBE_URL` / `ETUNNEL_EDGE_PROBE_INTERVAL` env vars. State
+  before the first probe: `EdgeState::Unknown`.
 
 Alternative without a Cargo dependency (also what the CLI is): spawn the
 installed binary and relay its `TUNNEL_URL:` lines.
@@ -115,6 +129,8 @@ CLI flags: `etunnel [local-port-or-addr]`,
 | `ETUNNEL_TOKEN` | paid-plan API key (optional) | - |
 | `ETUNNEL_RECONNECT` | `0` disables auto-reconnect (one-shot CLI) | enabled |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
+| `ETUNNEL_EDGE_PROBE_URL` | override the edge probe base URL (default: the tunnel's public URL; `Host:` stays the tunnel hostname) | - |
+| `ETUNNEL_EDGE_PROBE_INTERVAL` | edge probe interval in seconds; 0 = 60 s, negative disables the probe | `60` |
 
 ## License
 

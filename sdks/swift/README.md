@@ -79,6 +79,15 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Checks its own public URL.** Every 60s the SDK fetches
+`https://<subdomain>.t.etun.uk/.well-known/etunnel-health` (first probe ~3s
+after connect) and publishes the result as `et.edgeState` (`unknown` / `ok` /
+`unreachable`), logging each transition. If the edge twice in a row answers
+"no tunnel for this hostname" the tunnel is closed with reason `edge lost
+tunnel` so the supervisor re-lands it; an unreachable edge only flips the state
+- the tunnel stays up. Tune with `edgeProbeInterval:` (0 = 60s, negative =
+disabled) and `edgeProbeUrl:` (probe a self-hosted edge under another name).
+
 ## Embed
 
 ```swift
@@ -94,9 +103,12 @@ try await Task.sleep(for: .seconds(3600))
 et.close()                                       // sends `bye`, frees the subdomain
 ```
 
-`Etunnel(server:local:routes:)` is a failable init (no I/O);
-`connect(token:subdomain:resume:) async throws -> String` returns the public URL;
-`et.resumeToken` (replay via `resume:`), `et.isClosed`, `close()`.
+`Etunnel(server:local:routes:edgeProbeUrl:edgeProbeInterval:)` is a failable init
+(no I/O); `connect(token:subdomain:resume:) async throws -> String` returns the
+public URL; `et.resumeToken` (replay via `resume:`), `et.isClosed`,
+`et.edgeState` / `et.closeReason`, `close(reason:)`. Through the local request the
+SDK restores the public host: `Host` is set to the `X-Forwarded-Host` value (kept),
+so the local app sees its public name (`./tests/host_header.sh`).
 
 Supervised tunnel (source-checked; the CLI is built on it) - dials once (failing
 fast on bad credentials), then keeps itself alive. Publish the state straight
@@ -145,6 +157,9 @@ safe.
 
 E2E: `./Tests/test_reconnect.sh` hard-kills a real server mid-connection,
 restarts it, and asserts the **same** public URL comes back.
+
+Edge probe E2E: `./tests/edge_probe.sh` drives the probe through the shared
+fixture (`ok` / closed with `edge lost tunnel` / `unreachable` then recovery).
 
 ## Environment variables
 

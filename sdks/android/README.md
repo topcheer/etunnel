@@ -116,6 +116,24 @@ supervise-retry pattern the bundled CLI `main()` uses: reconnect with
 exponential backoff (500ms → 30s, ±20% jitter, reset on success) and pass
 the previous `resumeToken` on every retry.
 
+### Edge liveness probe
+
+`ping`/`pong` only proves the control socket is alive; the public hostname can
+stop routing while the socket stays up (PROTOCOL.md 3a). Every tunnel therefore
+GETs `<url>/.well-known/etunnel-health` every 60 s (first probe after 3 s,
+10 s timeout, through a default-proxy `OkHttpClient` - not the local replay
+client) and exposes the result as `tunnel.edgeState` (`EdgeState.UNKNOWN` /
+`OK` / `UNREACHABLE`), logging transitions through `Etunnel.onLog`:
+`edge reachable: <host> routes to this tunnel`, `edge unreachable: ... (the
+public URL may not work from this host; tunnel kept)` (then at most every 5 min
+`edge still unreachable: ...`). Only when the edge itself answers `404` twice in
+a row does the SDK send `bye` with reason `edge lost tunnel` and drop the socket
+(`closeReason`), so a reconnect supervisor re-lands the subdomain. Options on
+the 8-argument `Etunnel.connect(...)`: `edgeProbeUrl = "https://edge.internal:8443"`
+(dial that base URL instead, still sending `Host: <welcome.hostname>` - the
+edge routes by Host) and `edgeProbeInterval = Duration.ofSeconds(30)`
+(`Duration.ZERO`/unset = 60 s, negative = probe disabled).
+
 ### Environment variables
 
 The cross-SDK contract (AGENTS.md) honours the standard variables. On
@@ -238,12 +256,17 @@ starve a long-lived tunnel. Practical guidance:
 - Local upstream requests are always direct to `127.0.0.1:<port>` (OkHttp
   `Proxy.NO_PROXY`) — a device-wide HTTP proxy will never intercept the
   tunnel's own replays.
+- Replayed requests carry the visitor's public host in `Host` (restored from
+  `X-Forwarded-Host`, which is kept too - Go SDK parity), so absolute URLs and
+  Origin/Host same-origin checks work behind the tunnel.
 
 ## Verify
 
 ```sh
 cd sdks/android
 ./gradlew build     # AAR (assembleRelease) + pure-JVM unit tests
+sh tests/edge_probe.sh   # edge liveness probe (PROTOCOL.md 3a): kotlinc compile gate +
+                         # EtunnelEdgeProbeTest cases 1-4 against the Go fake-edge fixture
 ```
 
 The tests run on the JVM (no emulator): ETUNNEL_* env mapping, JSON control

@@ -406,6 +406,43 @@ class EtunnelSdkTest {
         }
     }
 
+    // ---- Host parity with the Go SDK (sdk/stream.go): the local app sees its public host ----
+
+    @Test
+    fun hostHeaderRestoredFromForwardedHost() {
+        // PROTOCOL.md: the server forwards the visitor's Host as X-Forwarded-Host
+        // and the SDK puts it back into Host of the local replay so absolute
+        // URLs and Origin/Host same-origin checks work through the tunnel.
+        val seen = java.util.Collections.synchronizedList(ArrayList<String>())
+        val ss = tinyHttpServer { s ->
+            try {
+                val reader = s.getInputStream().bufferedReader()
+                var line = reader.readLine()
+                while (line != null && line.isNotEmpty()) {
+                    if (line.startsWith("Host:", ignoreCase = true) || line.startsWith("X-Forwarded-Host:", ignoreCase = true)) seen.add(line)
+                    line = reader.readLine()
+                }
+                s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toByteArray())
+                s.close()
+            } catch (_: Exception) { /* test teardown races are fine */ }
+        }
+        try {
+            val h = Etunnel.Companion.Handler(ss.localPort.toString())
+            val ws = RecordingWebSocket()
+            h.ws = ws
+            h.open = true
+            h.handleText("""{"type":"req","streamId":8,"method":"GET","path":"/abs","headers":{"Host":["127.0.0.1:${ss.localPort}"],"X-Forwarded-Host":["pub.example.com"]}}""")
+            h.handleBinary(ctlFrame(0x02, 8))
+            assertTrue(awaitUntil(5000) {
+                synchronized(ws.texts) { ws.texts.any { it.contains("\"status\":200") } }
+            })
+            assertEquals("Host must be the public host (Go SDK parity)", "Host: pub.example.com", seen.first { it.startsWith("Host:") })
+            assertEquals("X-Forwarded-Host must still be forwarded", "X-Forwarded-Host: pub.example.com", seen.first { it.startsWith("X-Forwarded-Host:") })
+        } finally {
+            ss.close()
+        }
+    }
+
     // ---- #282-2: multi-value request headers preserved ----
 
     @Test
@@ -616,7 +653,6 @@ class EtunnelSdkTest {
         val hello = Json.read(Etunnel.buildHello(null, null, null))
         assertEquals("hello", hello["type"])
         assertEquals(1L, (hello["proto"] as Number).toLong())
-        assertEquals("1.7.39", hello["version"])
         assertEquals(Etunnel.VERSION, hello["version"])
         assertEquals("etunnel-android/${Etunnel.VERSION}", hello["client"])
     }

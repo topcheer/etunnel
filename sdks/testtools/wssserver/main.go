@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -128,6 +129,11 @@ func handle(c *websocket.Conn, mode string) {
 	}
 	_ = mt
 	welcome := `{"type":"welcome","url":"http://fake.t.test","hostname":"fake.t.test","subdomain":"fake","resumeToken":"tok"}`
+	// -edge: the public URL the SDK will probe is the fixture's own fake
+	// edge, so tests drive the probe without DNS or TLS.
+	if edgeBase != "" {
+		welcome = strings.Replace(welcome, "http://fake.t.test", edgeBase, 1)
+	}
 	// #338 batch 2: env-injectable welcome.proto for the SDK proto-gate tests
 	// (missing/unset = no proto field = v1 tolerance path).
 	if p := os.Getenv("ETUNNEL_FIXTURE_PROTO"); p != "" {
@@ -224,22 +230,97 @@ func handle(c *websocket.Conn, mode string) {
 		}
 		fmt.Printf("BURST_OK %d\n", n)
 		_ = c.Close(websocket.StatusNormalClosure, "done")
-	default: // welcome
-		select {}
+	default: // welcome: hold the socket open until the client goes away
+		// Keep reading: coder/websocket completes the Close handshake only
+		// while a Read is pending, so a client's close() (and the reconnect
+		// it triggers) would otherwise hang forever against this fixture.
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
 	}
+}
+
+var edgeBase string
+
+// edgeFixture is the fake edge for the SDK liveness-probe tests (PROTOCOL.md
+// 3a). It answers /.well-known/etunnel-health from a control file so a test
+// can flip the answer while the tunnel is up:
+//
+//	status=200|404   (default 200)
+//	mark=1|0         X-Etunnel-Edge marker present? (default 1)
+//	down=1           close the listener (connection refused) until removed
+//
+// Every hit appends a line to $ETUNNEL_FIXTURE_EDGE_HITS (if set).
+func edgeFixture() string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctrl := os.Getenv("ETUNNEL_FIXTURE_EDGE_CTRL")
+	readCtrl := func(key, def string) string {
+		b, err := os.ReadFile(ctrl)
+		if err != nil {
+			return def
+		}
+		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(l), key+"="); ok {
+				return v
+			}
+		}
+		return def
+	}
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := os.Getenv("ETUNNEL_FIXTURE_EDGE_HITS"); p != "" {
+			if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+				fmt.Fprintf(f, "%s %s\n", r.Method, r.URL.Path)
+				f.Close()
+			}
+		}
+		if readCtrl("mark", "1") == "1" {
+			w.Header().Set("X-Etunnel-Edge", "1")
+		}
+		status := http.StatusOK
+		if s := readCtrl("status", "200"); s == "404" {
+			status = http.StatusNotFound
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("{\"ok\":true}\n"))
+	})
+	go func() {
+		for {
+			time.Sleep(100 * time.Millisecond)
+			if readCtrl("down", "0") == "1" {
+				_ = ln.Close()
+				return
+			}
+		}
+	}()
+	go func() { _ = http.Serve(ln, h) }()
+	return "http://" + ln.Addr().String()
 }
 
 func main() {
 	mode := flag.String("mode", "welcome", "welcome|drama|sink|hellocheck|burst")
 	addr := flag.String("listen", "127.0.0.1:0", "listen address")
 	plain := flag.Bool("plain", false, "serve plain ws:// (no TLS)")
+	edge := flag.Bool("edge", false, "also start the fake edge and point the welcome URL at it (stdout line 2: EDGE <url>)")
 	flag.Parse()
+
+	if *edge {
+		edgeBase = edgeFixture()
+	}
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println(ln.Addr().String()) // stdout protocol: tests read this line
+	if edgeBase != "" {
+		fmt.Println("EDGE " + edgeBase) // stdout line 2 with -edge
+	}
 
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"etunnel-v1"}})

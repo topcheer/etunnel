@@ -73,6 +73,15 @@ jitter, reset on success) and prints `TUNNEL_URL:` again. The subdomain is
 server needs a stable `SESSION_SECRET`; see PROTOCOL.md §1). Set
 `ETUNNEL_RECONNECT=0` to restore the old one-shot behaviour.
 
+**Checks its own public URL.** Every 60s the SDK fetches
+`https://<subdomain>.t.etun.uk/.well-known/etunnel-health` (first probe ~3s
+after connect) and publishes the result as `tunnel.EdgeState` (`Unknown` / `Ok` /
+`Unreachable`), logging each transition. If the edge twice in a row answers "no
+tunnel for this hostname" the tunnel is closed with reason `edge lost tunnel` so
+the supervisor re-lands it; an unreachable edge only flips the state - the tunnel
+stays up. Tune with `edgeProbeInterval:` (`TimeSpan`, 0 = 60s, negative =
+disabled) and `edgeProbeUrl:` (probe a self-hosted edge under another name).
+
 ## Embed
 
 ```csharp
@@ -97,13 +106,18 @@ and the tunnel served traffic.
 
 | Symbol | Returns / effect |
 |---|---|
-| `await Etunnel.Connect(server, local, token: null, subdomain: null, resume: null, routes: null)` | `Task<Etunnel.Tunnel>` (completes after `welcome`; `local` is a port or `"host:port"` string, may be `null` when `routes` is given) |
-| `Tunnel.Url` / `.ResumeToken` | properties from the `welcome` frame (pass `ResumeToken` back as `resume` to reclaim the subdomain) |
-| `await Tunnel.Close()` | sends `bye` + a WebSocket close, releasing the subdomain |
+| `await Etunnel.Connect(server, local, token: null, subdomain: null, resume: null, routes: null, edgeProbeUrl: null, edgeProbeInterval: default)` | `Task<Etunnel.Tunnel>` (completes after `welcome`; `local` is a port or `"host:port"` string, may be `null` when `routes` is given; `edgeProbeInterval` is a `TimeSpan`, 0 = 60s, negative = disabled) |
+| `Tunnel.Url` / `.Hostname` / `.ResumeToken` | properties from the `welcome` frame (pass `ResumeToken` back as `resume` to reclaim the subdomain) |
+| `Tunnel.EdgeState` / `Tunnel.CloseReason` | result of the latest edge probe (`EdgeState.Unknown` / `Ok` / `Unreachable`); why the tunnel closed (e.g. `edge lost tunnel`) |
+| `await Tunnel.Close(reason: "client closed")` | sends `bye` with that reason + a WebSocket close, releasing the subdomain |
 | `Etunnel.Route { Prefix, Addr, Strip }` | one route row for `routes` |
 | `Etunnel.NormalizeRoutes(Route[])` / `Etunnel.RouteFor(Route[], pathAndQuery)` | the route-table helpers the tunnel itself uses |
 
 Options: named arguments - `Etunnel.Connect(server, "3000", token: "et_...", subdomain: "myapp")`.
+
+Host header parity: through the local request the SDK sets `Host` to the
+`X-Forwarded-Host` value (kept), so the local app sees its public name
+(`./tests/host_header.sh`).
 
 ## Environment variables
 

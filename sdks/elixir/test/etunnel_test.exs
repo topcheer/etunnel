@@ -79,4 +79,48 @@ defmodule EtunnelTest do
     welcome = Jason.encode!(%{"type" => "welcome", "url" => "https://abc.t.test"})
     assert {:ok, _} = Etunnel.handle_frame({:text, welcome}, state)
   end
+  test "the local replay carries the public host in Host (X-Forwarded-Host parity)" do
+    # PROTOCOL.md / sdk/stream.go: the server forwards the visitor's Host as
+    # X-Forwarded-Host; the SDK puts it back into Host of the local request so
+    # absolute URLs and Origin/Host same-origin checks work. :httpc honours a
+    # 'host' header over the URL's, and X-Forwarded-Host itself is kept.
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listen)
+    me = self()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      head = recv_head(sock, "")
+      body = "ok"
+      :gen_tcp.send(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n#{body}")
+      :gen_tcp.close(sock)
+      send(me, {:head, head})
+    end)
+
+    fin = <<2, 1::big-32, 0::big-32>>
+    state =
+      Map.merge(fresh_state(me), %{
+        local: "127.0.0.1:#{port}",
+        routes: nil,
+        streams: %{1 => %{req: %{"method" => "GET", "path" => "/abs", "headers" => %{"Host" => ["127.0.0.1:#{port}"], "X-Forwarded-Host" => ["pub.example.com"]}}, body: [], size: 0}}
+      })
+    assert {:ok, _} = Etunnel.handle_frame({:binary, fin}, state)
+
+    assert_receive {:head, head}, 5_000
+    lines = String.split(head, "\r\n") |> Enum.map(&String.downcase/1)
+    assert "host: pub.example.com" in lines, "Host must be the public host, got:\n#{head}"
+    assert "x-forwarded-host: pub.example.com" in lines, "X-Forwarded-Host must still be forwarded, got:\n#{head}"
+    :gen_tcp.close(listen)
+  end
+
+  defp recv_head(sock, acc) do
+    case :gen_tcp.recv(sock, 0, 5_000) do
+      {:ok, data} ->
+        acc = acc <> data
+        if String.contains?(acc, "\r\n\r\n"), do: acc, else: recv_head(sock, acc)
+
+      _ ->
+        acc
+    end
+  end
 end

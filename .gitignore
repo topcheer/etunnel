@@ -98,3 +98,4 @@ sdks/elixir/erl_crash.dump
 
 # bundler vendor (gem build must not need it; gemspec lists lib/ bin/ explicitly)
 sdks/ruby/vendor/
+sdks/elixir/deps
