@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.54 — 2026-11-29
+
+- **fix (java)**: the Maven Central publish of v1.7.53 failed on a javadoc error (`malformed HTML` - an unescaped `<welcome.hostname>` in a doc comment added in #449); every other registry published v1.7.53 normally. No code change. `make verify` now runs `javadoc -Xdoclint:all` so a doc comment can never fail the Maven Central publish again (PR #450)
+
 ## v1.7.53 — 2026-11-29
 
 - **feat (server, all 22 SDKs)**: edge liveness probe. `ping`/`pong` only proved the control socket was alive; the public hostname could stop routing while it stayed up (peer lost the session, LB landed elsewhere, a middlebox rewrote `Host`) and apps kept publishing a dead URL. The edge now answers `GET <sub>.<domain>/.well-known/etunnel-health` itself (never forwarded to the local service; 200 = it knows the tunnel, 404 = it does not; both marked `X-Etunnel-Edge: 1`). Every SDK probes it every 60s: marked 200 → `edgeState` ok; marked 404 twice → close with reason `edge lost tunnel` so a reconnecting client re-lands the same subdomain; anything else → `edgeState` unreachable, logged, tunnel kept (visitors elsewhere may still be fine). Options `edgeProbeUrl` / `edgeProbeInterval` (env `ETUNNEL_EDGE_PROBE_URL` / `ETUNNEL_EDGE_PROBE_INTERVAL`), `edgeState` accessor per SDK; PROTOCOL.md 3a is normative. Also: Host header parity with the Go SDK in the 13 SDKs whose HTTP client allows it (Python, Ruby, PHP, Perl, Rust, C, C++, Lua, Swift, Dart, C#, Android, Elixir); fetch / java.net.http SDKs document `X-Forwarded-Host` instead. Fixes: TypeScript supervisor now replays `resumeToken` on reconnect; Python `close()` no longer deadlocks against the reader; stale CHANGELOG placeholders removed (PR #449)

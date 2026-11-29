@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "etunnel"
-version = "1.7.53"
+version = "1.7.54"
 dependencies = [
  "tungstenite",
  "ureq",
