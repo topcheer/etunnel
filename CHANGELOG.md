@@ -4,97 +4,49 @@
 
 - **fix (server, telegram)**: the admin bot's token can no longer reach the journal (net/http quotes the full `/bot<token>/...` URL in `*url.Error`; every Telegram error is now redacted), and a failing `getUpdates` poll loop is visible: first failure logged, then at most one line per 5 minutes, one `recovered` line when it clears, shutdown cancellation not logged. Root cause of the 14 h silent outage (2026-11-26): warp-svc leaked ~28k UDP sockets and exhausted the box's ephemeral ports, so every DNS lookup failed (PR #448)
 
-## v1.7.52 — 2026-11-27
-
-- (fill in)
-
 ## v1.7.51 — 2026-11-26
 
 - **fix (server, SDKs)**: the `client_outdated` handshake error now points at `https://etun.uk` (product site) instead of the GitHub repo page - the text is produced by the server and relayed verbatim by every SDK, so already-published old clients get the new URL too; every rejection is logged server-side (client string, announced version, floor); all 22 SDKs' error-page footer links to etun.uk; hello_version tests compare against the registry manifest instead of a frozen `1.7.39` literal (PR #447)
-
-## v1.7.51 — 2026-11-27
-
-- (fill in)
 
 ## v1.7.50 — 2026-11-26
 
 - **feat (site, SEO/GEO)**: base-domain soft-404 fixed - unknown paths answer 404 (noindex) instead of a copy of the landing page; real `/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/favicon.ico`; crawlable language landings (`/zh/`, `/ja/`, ...) with hreflang alternates while `/` keeps cookie/Accept-Language negotiation; JSON-LD (SoftwareApplication, Organization, WebSite, FAQPage) and a server-rendered FAQ in all 11 languages; language switcher links to the language URLs (PR #446)
 
-## v1.7.50 — 2026-11-26
-
-- (fill in)
-
 ## v1.7.49 — 2026-11-26
 
 - **feat (site)**: Open Graph / Twitter card for the landing page - `og:image` is a new 1200x630 preview (`assets/og-image.png`) served at `https://<domain>/assets/og-image.png`, plus `og:title/description/url/type` and `twitter:card=summary_large_image`, canonical link; every landing string now says 22 SDKs (was 20) in all 11 languages (PR #445). **Server deploy must copy `assets/og-image.png` next to the binary's assets dir** (RUNBOOK)
 
-## v1.7.49 — 2026-11-26
-
-- (fill in)
-
 ## v1.7.48 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
-
-## v1.7.48 — 2026-11-26
-
-- (fill in)
 
 ## v1.7.47 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
 
-## v1.7.47 — 2026-11-26
-
-- (fill in)
-
 ## v1.7.46 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
-
-## v1.7.46 — 2026-11-26
-
-- (fill in)
 
 ## v1.7.45 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
 
-## v1.7.45 — 2026-11-26
-
-- (fill in)
-
 ## v1.7.44 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
-
-## v1.7.44 — 2026-11-26
-
-- (fill in)
 
 ## v1.7.43 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
 
-## v1.7.43 — 2026-11-26
-
-- (fill in)
-
 ## v1.7.42 — 2026-11-26
-
-- release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
-
-## v1.7.42 — 2026-11-26
-
-- (fill in)
-
-## v1.7.41 — 2026-11-26
 
 - release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
 
 ## v1.7.41 — 2026-11-26
 
-- (fill in)
+- release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)
 
 ## v1.7.40 — 2026-11-25
 
