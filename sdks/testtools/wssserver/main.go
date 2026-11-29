@@ -230,8 +230,15 @@ func handle(c *websocket.Conn, mode string) {
 		}
 		fmt.Printf("BURST_OK %d\n", n)
 		_ = c.Close(websocket.StatusNormalClosure, "done")
-	default: // welcome
-		select {}
+	default: // welcome: hold the socket open until the client goes away
+		// Keep reading: coder/websocket completes the Close handshake only
+		// while a Read is pending, so a client's close() (and the reconnect
+		// it triggers) would otherwise hang forever against this fixture.
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
 	}
 }
 
