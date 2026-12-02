@@ -2,12 +2,15 @@ package server
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/topcheer/etunnel/assets"
 )
 
 // seoTestServer builds a server whose base domain is t.test.
@@ -26,6 +29,48 @@ func getBody(t *testing.T, s *Server, path string, hdr map[string]string) (*http
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
 	return rec, rec.Body.String()
+}
+
+// The brand assets ship inside the binary, so the website is one deployable
+// artifact: no hand-copied assets/ directory that drifts from the HTML.
+// This guards both halves - every file the served pages reference is
+// embedded, and the /assets/ handler serves it with no assets/ dir on disk
+// (tests run from server/, where neither ./assets nor /opt/etunnel/assets
+// exists, so the embed path is what gets exercised).
+func TestBrandAssetsEmbeddedAndServed(t *testing.T) {
+	// Mirrors the references in proxy.go (hero loop), seo.go (favicon ->
+	// icon.svg, JSON-LD/OG image) and social_meta.go (ogImageFile).
+	want := []string{"icon.svg", "logo.svg", ogImageFile, "hero-loop.mp4", "hero-loop.webm"}
+	for _, name := range want {
+		if _, err := fs.Stat(assets.Files, name); err != nil {
+			t.Errorf("%s not embedded (renamed without updating the page?): %v", name, err)
+		}
+	}
+	entries, _ := fs.ReadDir(assets.Files, ".")
+	if len(entries) != len(want) {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("embedded set %v differs from the referenced set %v - update both together", names, want)
+	}
+
+	s := seoTestServer(t)
+	rec, body := getBody(t, s, "/assets/icon.svg", nil)
+	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(body, "<svg") {
+		t.Fatalf("icon.svg: %d %s %q", rec.Code, rec.Header().Get("Content-Type"), body[:min(40, len(body))])
+	}
+	if rec, _ := getBody(t, s, "/assets/"+ogImageFile, nil); rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "image/png") {
+		t.Fatalf("%s: %d %s", ogImageFile, rec.Code, rec.Header().Get("Content-Type"))
+	}
+	// #38 stays true for the embedded FS: no directory index.
+	if rec, _ := getBody(t, s, "/assets/", nil); rec.Code != 404 {
+		t.Fatalf("directory index must 404, got %d", rec.Code)
+	}
+	// The favicon redirect target must resolve.
+	if rec, _ := getBody(t, s, "/favicon.ico", nil); rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/assets/icon.svg" {
+		t.Fatalf("favicon: %d %q", rec.Code, rec.Header().Get("Location"))
+	}
 }
 
 func TestCrawlFilesAreRealFiles(t *testing.T) {

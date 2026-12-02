@@ -27,6 +27,8 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
 shasum -a 256 etunneld   # 记录完整 sha256，写入下方部署记录表
 ```
 
+网站（落地页 / pricing / llms.txt / 品牌静态资源）全部由 `etunneld` 二进制提供：HTML 与多语言文案在 Go 源码里，`assets/` 顶层的五个品牌文件（icon.svg、logo.svg、og-image.png、hero-loop.mp4/webm）`go:embed` 进二进制——**换装二进制即发布网站，不再需要 scp assets/**。`./assets` 或 `/opt/etunnel/assets/` 目录若存在仍优先（本地覆盖/热替换用），不再是必需项；新增品牌文件必须同时加进 `assets/assets.go` 的 embed 列表（`TestBrandAssetsEmbeddedAndServed` 会守住）。
+
 ## 1b. 离线 IP 库（可选，一次性；telegram 推送带地区）
 
 ```bash
