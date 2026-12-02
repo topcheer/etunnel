@@ -180,7 +180,7 @@ func TestResumeOverQuotaRejected(t *testing.T) {
 func TestResumeDoesNotExtendTTL(t *testing.T) {
 	srv, srvURL := startTestServer(t, nil)
 
-	acct, err := srv.Accounts().Create("ttl@example.com", "free") // TTL 4h
+	acct, err := srv.Accounts().Create("ttl@example.com", "free") // TTL 3h
 	if err != nil {
 		t.Fatal(err)
 	}

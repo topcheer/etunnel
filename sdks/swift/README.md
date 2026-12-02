@@ -43,7 +43,7 @@ manifest declared only a broken executable target).
 Integrate etunnel (Swift SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `etunnel` SwiftPM package, git tag (`.package(url: "https://github.com/topcheer/etunnel.git", from: "1.7.36")`, product `etunnel`) · Install: add the package + product, then `import etunnel`; Swift 5.9+, macOS 13+/iOS 16+
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```swift
 import Foundation

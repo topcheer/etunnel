@@ -28,7 +28,7 @@ distribution - the PAUSE upload is pending); install from source as above.
 Integrate etunnel (Perl SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: none on CPAN (`cpanm etunnel` fails - PAUSE pending) · Install: `curl -O https://raw.githubusercontent.com/topcheer/etunnel/main/sdks/perl/etunnel.pl` (core modules only, Perl >= 5.20)
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```perl
 use strict;

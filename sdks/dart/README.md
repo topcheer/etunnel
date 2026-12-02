@@ -26,7 +26,7 @@ and `import 'etunnel.dart';`.
 Integrate etunnel (Dart SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `etunnel` on pub.dev (Dart >= 3; use 1.7.36+ - 1.7.35 had no lib/) · Install: `dart pub add etunnel`, then `import 'package:etunnel/etunnel.dart';`
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```dart
 import 'dart:io';

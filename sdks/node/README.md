@@ -22,7 +22,7 @@ Requires Node >= 22 (verified with `@easytunnel/et-sdk` 1.7.36 from npm).
 Integrate etunnel (Node.js SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `@easytunnel/et-sdk` on npm · Install: `npm install @easytunnel/et-sdk`
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 import { connect } from '@easytunnel/et-sdk';   // ESM: .mjs, or "type": "module"
 

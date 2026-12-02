@@ -28,7 +28,7 @@ connect (`KeyError :last_activity`), fixed in 1.7.36.
 Integrate etunnel (Elixir SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `etunnel` on hex.pm (Elixir >= 1.12; deps websockex + jason) · Install: `{:etunnel, "~> 1.7.36"}` in mix.exs deps, then `mix deps.get`
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```elixir
 {:ok, t} = Etunnel.start_link(server: "wss://t.etun.uk/tunnel", local: 3000)

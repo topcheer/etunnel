@@ -22,7 +22,7 @@ Requires Ruby >= 2.7 (pulls in faye-websocket).
 Integrate etunnel (Ruby SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `etunnel` on RubyGems (needs Ruby >= 2.7) · Install: `gem install etunnel` (pulls faye-websocket + eventmachine)
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```ruby
 require 'etunnel'

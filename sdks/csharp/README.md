@@ -36,7 +36,7 @@ SDK-style project (it still needs a .NET runtime with `System.Net.WebSockets`).
 Integrate etunnel (C# SDK) into this project to expose the local service on port 3000 at a public HTTPS URL.
 
 - Package: etunnel on NuGet (net10.0 only) · Install: dotnet add package etunnel (resolved 1.7.36; for net8.0/net9.0 vendor sdks/csharp/Etunnel.cs instead). Standalone CLI: dotnet run --file Etunnel.cs 3000 (.NET 10 SDK)
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (token: "..." or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (token: "..." or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source and run against a live server):
 var server = Environment.GetEnvironmentVariable("ETUNNEL_SERVER") ?? "wss://t.etun.uk/tunnel";
 var tunnel = await Etunnel.Connect(server, "3000");

@@ -46,7 +46,7 @@ JDK 17). Requires JDK 11+ (`java.net.http.WebSocket`).
 Integrate etunnel (Scala SDK) into this project to expose the local service on port 3000 at a public HTTPS URL.
 
 - Package: dev.ggcode:etunnel_2.13 / dev.ggcode:etunnel_3 on Maven Central (Scala 2.13 and 3 cross-build, package dev.ggcode.etunnel; JDK 11+) · Install sbt: libraryDependencies += "dev.ggcode" %% "etunnel" % "1.7.37" · Install Maven: <dependency><groupId>dev.ggcode</groupId><artifactId>etunnel_3</artifactId><version>1.7.37</version></dependency> (etunnel_2.13 for Scala 2.13) · Or vendor sdks/scala/Etunnel.scala (it declares package dev.ggcode.etunnel). Standalone CLI: scala Etunnel.scala -- 3000 (Scala 3 runner; the `--` separates program arguments)
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (token = "..." or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (token = "..." or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source and run against a live server):
 import dev.ggcode.etunnel.Etunnel
 

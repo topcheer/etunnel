@@ -28,7 +28,7 @@ failed with `Failed copying etunnel.lua` (its rockspec pointed at an old tag).
 Integrate etunnel (Lua SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `ggcode.etunnel` on LuaRocks (1.7.36-1) · Install: `luarocks install ggcode.etunnel`; the installed file is <tree>/share/lua/<ver>/ggcode/etunnel.lua - copy it next to your code to embed
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source; append to a copy of etunnel.lua named myapp.lua, run `lua myapp.lua`):
 ```lua
 local t = connect('wss://t.etun.uk/tunnel', 3000, nil, nil, nil, nil)

@@ -29,7 +29,7 @@ or compile with `tsc`. Verified with `etunnel.ts` and `@easytunnel/et-sdk` 1.7.3
 Integrate etunnel (TypeScript SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `@easytunnel/et-sdk` on npm (plain JS, no bundled types) - there is no `etunnel-ts` package on npm; or vendor the typed `etunnel.ts` · Install: `npm install @easytunnel/et-sdk`
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 // ESM only: a .mts file, or "type": "module" in package.json
 import { connect } from '@easytunnel/et-sdk';

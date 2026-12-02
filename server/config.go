@@ -194,14 +194,14 @@ type TLSConfig struct {
 
 // DefaultTiers returns the built-in tier set.
 //
-//	free    : anonymous, random subdomain, 4h TTL, 1 Mbps
+//	free    : anonymous, random subdomain, 3h TTL, 1 Mbps
 //	starter : 72h TTL, 1 custom subdomain, 10 Mbps
 //	pro     : 30d TTL, 5 custom subdomains, 10 Mbps
 func DefaultTiers() map[string]*Tier {
 	return map[string]*Tier{
 		"free": {
 			Name: "Free",
-			TTL:  4 * time.Hour,
+			TTL:  3 * time.Hour,
 			// One static subdomain on the free tier (feature-gap #2, the
 			// ngrok-2023 acquisition play): a registered key can keep the
 			// same public URL across restarts; anonymous tunnels stay random.

@@ -37,7 +37,7 @@ same flag to `deno run`), or wait a day.
 Integrate etunnel (Deno SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `@ggcode/etunnel` on JSR · Install: `deno add jsr:@ggcode/etunnel` (or import `jsr:@ggcode/etunnel` directly) · Run with `deno run --allow-net <file>`
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 import { connect } from 'jsr:@ggcode/etunnel';
 

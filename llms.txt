@@ -1,6 +1,6 @@
 # etunnel
 
-> etunnel exposes a service running on your machine (localhost:3000, a CI runner, a container behind NAT) at a public HTTPS URL. The SDK client opens one outbound WebSocket to an etunnel server, receives a random subdomain with automatic TLS, and the server relays visitor requests to the local service. No signup for the anonymous tier (random subdomain, 4h lifetime, 1 Mbps); an API key adds a static subdomain, longer lifetime and 10 Mbps. 22 SDKs share one wire protocol; the server is a single self-hostable Go binary with ACME built in. Live deployment: wss://t.etun.uk/tunnel.
+> etunnel exposes a service running on your machine (localhost:3000, a CI runner, a container behind NAT) at a public HTTPS URL. The SDK client opens one outbound WebSocket to an etunnel server, receives a random subdomain with automatic TLS, and the server relays visitor requests to the local service. No signup for the anonymous tier (random subdomain, 3h lifetime, 1 Mbps); an API key adds a static subdomain, longer lifetime and 10 Mbps. 22 SDKs share one wire protocol; the server is a single self-hostable Go binary with ACME built in. Live deployment: wss://t.etun.uk/tunnel.
 
 Quick start (Node >= 22): `npx @easytunnel/et-sdk 3000` prints `TUNNEL_URL: https://<sub>.t.etun.uk`. Go: `go get github.com/topcheer/etunnel/sdk` then `etunnel.Connect(ctx, etunnel.Options{Server: "wss://t.etun.uk/tunnel", LocalAddr: "127.0.0.1:3000"})`. Every SDK honours `ETUNNEL_SERVER`, `ETUNNEL_LOCAL`, `ETUNNEL_TOKEN`, `ETUNNEL_SUBDOMAIN`, `ETUNNEL_RECONNECT=0`.
 

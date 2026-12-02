@@ -49,7 +49,7 @@ it has no Android framework imports, only Kotlin + OkHttp.
 Integrate etunnel (Android SDK, Kotlin + OkHttp3) into this project to expose the local service on port 8080 at a public HTTPS URL.
 
 - Package: dev.ggcode:etunnel-android on Maven Central (AAR, verified 1.7.36, package dev.ggcode.etunnel, minSdk 24, pulls OkHttp 4.12.0) · Install: implementation("dev.ggcode:etunnel-android:1.7.36") in the app module's build.gradle.kts. Kotlin: import dev.ggcode.etunnel.Etunnel / Route. Java callers: Etunnel.Companion.connect(server, 8080, null, null, null, null) then getUrl() / close().
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (token = "..." or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (token = "..." or ETUNNEL_TOKEN).
 - Minimal embed (compiled with kotlinc against the published 1.7.36 AAR's classes.jar and run on a JVM against a live server; not yet run on a device):
 val tunnel = Etunnel.connect(
     server = "wss://t.etun.uk/tunnel",  // or your own etunneld

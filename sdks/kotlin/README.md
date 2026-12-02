@@ -54,7 +54,7 @@ Requires JDK 11+ (uses `java.net.http.WebSocket`; no `kotlinx` libraries).
 Integrate etunnel (Kotlin SDK) into this project to expose the local service on port 3000 at a public HTTPS URL.
 
 - Package: dev.ggcode:etunnel-kotlin on Maven Central (Kotlin, package dev.ggcode.etunnel; pulls kotlin-stdlib 2.1.0; JDK 11+) · Install Gradle: implementation("dev.ggcode:etunnel-kotlin:1.7.37") · Install Maven: <dependency><groupId>dev.ggcode</groupId><artifactId>etunnel-kotlin</artifactId><version>1.7.37</version></dependency> · Or vendor sdks/kotlin/Etunnel.kt (it declares package dev.ggcode.etunnel). Standalone CLI: kotlinc Etunnel.kt -include-runtime -d etunnel.jar && java -jar etunnel.jar 3000
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (token = ... or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (token = ... or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source and run against a live server):
 import dev.ggcode.etunnel.Etunnel
 

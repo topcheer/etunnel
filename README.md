@@ -25,7 +25,7 @@ no router configuration, no firewall rule, no signup.
 - **Instant TLS** - the server holds a wildcard certificate, so every tunnel is
   `https://` from the first request. Webhooks, OAuth callbacks and payment IPNs
   work on the first try.
-- **Anonymous by default** - a random subdomain, 4-hour lifetime, 1 Mbps, no
+- **Anonymous by default** - a random subdomain, 3-hour lifetime, 1 Mbps, no
   account. A paid API key adds custom subdomains, longer lifetimes and 10 Mbps.
 - **22 SDKs, one protocol** - embed the tunnel in your own process (Go, Node,
   TypeScript, Deno, Python, Java, Kotlin, Scala, C#, Rust, Swift, Dart, Ruby,
@@ -210,7 +210,7 @@ section (`## AI agent quick-start`).
 Integrate etunnel into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Step 1 - pick the SDK for this project's language from the "Pick a language" table in sdks/README.md (https://github.com/topcheer/etunnel/blob/main/sdks/README.md), open that SDK's README.md and use its Install and Embed sections verbatim. Do not guess package names or API signatures.
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER or the first connect() argument). Anonymous tier = random subdomain, 4h TTL, 1 Mbps; a custom subdomain or longer TTL needs an API key (the token option / ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER or the first connect() argument). Anonymous tier = random subdomain, 3h TTL, 1 Mbps; a custom subdomain or longer TTL needs an API key (the token option / ETUNNEL_TOKEN).
 - Step 2 - install with the exact command from the table row. If the row says "single file" or "copy", copy that file from the repo instead of inventing a package name.
 - Step 3 - use the minimal embed snippet from that SDK's README. Print the public URL as `TUNNEL_URL: <url>`, keep the process alive, and call the SDK's close method on shutdown to release the subdomain.
 - Rules: every SDK except Go is buffer-based (request and response bodies are collected before forwarding: no WebSocket upgrades, no SSE/streaming, no large uploads) - fine for webhooks/APIs/dashboards. Use the Go SDK (github.com/topcheer/etunnel/sdk) when the app needs streaming bodies or WebSocket pass-through.
@@ -223,14 +223,14 @@ Integrate etunnel into this project to expose the local service on port <PORT> a
 |---|---|---|---|
 | Registration | none | API key | API key |
 | Subdomain | random `word-word-k3f9qz` | 1 custom | 5 custom |
-| Tunnel lifetime | 4 hours | 72 hours | 30 days |
+| Tunnel lifetime | 3 hours | 72 hours | 30 days |
 | Bandwidth | 1 Mbps | 10 Mbps | 10 Mbps |
 | Concurrent tunnels | 2 per account (5 per IP when anonymous) | 5 | 20 |
 
 Tiers are configuration, not code: `etunneld -tiers tiers.json` maps a tier id to
 `{name, ttl, customDomains, bandwidth, maxTunnels}` (`maxTunnels: 0`
-means unlimited). `ttl` is a Go duration in nanoseconds (4h =
-`14400000000000`) and `bandwidth` is bits per second; a typo'd key aborts
+means unlimited). `ttl` is a Go duration in nanoseconds (3h =
+`10800000000000`) and `bandwidth` is bits per second; a typo'd key aborts
 startup instead of silently lifting limits.
 
 ## Paid plans

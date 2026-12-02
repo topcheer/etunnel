@@ -49,7 +49,7 @@ verified this document.
 Integrate etunnel (C SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: none to install - single-file CLI sdks/c/etunnel.c (libwebsockets, libcurl, json-c, OpenSSL via pkg-config) · Install: cd sdks/c && make && sudo make install
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (ETUNNEL_TOKEN; a free key holds one static subdomain).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (ETUNNEL_TOKEN; a free key holds one static subdomain).
 - Minimal embed (verified against the SDK source) - the C SDK is a CLI, not a library, so spawn it and read the URL line:
   etunnel <PORT> > /tmp/etunnel.log 2>&1 &            # or: ./etunnel <PORT> after make
   until grep -q '^TUNNEL_URL:' /tmp/etunnel.log; do sleep 0.2; done
