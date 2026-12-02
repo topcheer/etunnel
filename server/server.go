@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/topcheer/etunnel/assets"
 	"github.com/topcheer/etunnel/protocol"
 )
 
@@ -172,30 +173,34 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("/webhooks/paypal", s.handlePayPalWebhook)
 	mux.HandleFunc("/webhooks/nowpayments", s.handleNowPaymentsIPN)
 	mux.HandleFunc("/billing/crypto/success", s.handleCryptoSuccess)
-	// Serve bundled brand assets (hero video etc.): local ./assets first,
-	// then the server install dir. Host-scoped to the base domain only:
-	// a tunnel subdomain's own /assets/* must reach the tunneled service,
-	// not this file server (ServeMux prefers /assets/ over the "/" catch-
-	// all, which 404'd every tunneled WebUI asset with Go's default page).
+	// Serve the brand assets (hero video, icon, logo, OG card) on the base
+	// domain only: a tunnel subdomain's own /assets/* must reach the tunneled
+	// service, not this file server (ServeMux prefers /assets/ over the "/"
+	// catch-all, which 404'd every tunneled WebUI asset with Go's default
+	// page). The files ship inside the binary (assets.Files); a local
+	// ./assets or /opt/etunnel/assets directory, when present, still wins so
+	// an operator can swap a file without a redeploy. Before the embed the
+	// directory was copied by hand and drifted (favicon -> missing icon.svg).
+	brand := http.StripPrefix("/assets/", http.FileServer(http.FS(assets.Files)))
 	for _, dir := range []string{"assets", "/opt/etunnel/assets"} {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			brand := http.StripPrefix("/assets/", http.FileServer(http.Dir(dir)))
-			mux.Handle("/assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if _, isBase, _ := s.hostLabel(r.Host); isBase {
-					// #38: concrete files only - never a directory index. The
-					// listing disclosed the bundle's file names.
-					if strings.HasSuffix(r.URL.Path, "/") {
-						http.NotFound(w, r)
-						return
-					}
-					brand.ServeHTTP(w, r)
-					return
-				}
-				s.handleProxy(w, r)
-			}))
+			brand = http.StripPrefix("/assets/", http.FileServer(http.Dir(dir)))
 			break
 		}
 	}
+	mux.Handle("/assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, isBase, _ := s.hostLabel(r.Host); isBase {
+			// #38: concrete files only - never a directory index. The
+			// listing disclosed the bundle's file names.
+			if strings.HasSuffix(r.URL.Path, "/") {
+				http.NotFound(w, r)
+				return
+			}
+			brand.ServeHTTP(w, r)
+			return
+		}
+		s.handleProxy(w, r)
+	}))
 	mux.HandleFunc("/", s.handleProxy)
 	// accessLog outermost: it logs only base-domain requests and bypasses
 	// upgrade requests untouched; routeByHost inside dispatches base hosts to
