@@ -215,7 +215,7 @@ the tunnel stays connected and keeps retrying for you.</div>
           routes)))
 
 ;; SDK version reported in hello.version; stamped by scripts/bump-release.py.
-(def version "1.7.55")
+(def version "1.7.56")
 
 (defn- edge-probe-once!
   "One GET classified per PROTOCOL.md 3a. Returns {:state :ok|:unreachable|:unknown

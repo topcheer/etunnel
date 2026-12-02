@@ -266,7 +266,7 @@ class Etunnel private constructor(val url: String, val resumeToken: String, val 
         /** SDK version reported in hello.version (PROTOCOL.md). Stamped by
          * scripts/bump-release.py in lockstep with the VERSION file - the only
          * place the version lives in this source. */
-        const val VERSION = "1.7.55"
+        const val VERSION = "1.7.56"
 
         // Process-level shared clients (issue #51): connect() used to build two
         // fresh HttpClients per call; error paths leaked them (JDK < 21 selector

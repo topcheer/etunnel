@@ -33,7 +33,7 @@ HOP = %w[connection transfer-encoding keep-alive upgrade proxy-connection te tra
 
 module Etunnel
   # SDK version reported in hello.version (stamped by scripts/bump-release.py).
-  VERSION = '1.7.55'.freeze
+  VERSION = '1.7.56'.freeze
 
   # Edge liveness probe (PROTOCOL.md §3a, Go sdk/edge.go parity): ping/pong only
   # proves the control socket is alive; the public hostname can stop routing while

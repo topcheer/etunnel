@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.56 — 2026-12-02
+
+- **feat (server)**: free (anonymous) tunnels now last **3 hours** instead of 4 (`DefaultTiers()["free"].TTL`; paid tiers unchanged at 72h / 30d). Every user-facing statement moved with it - README plan table, PROTOCOL.md, llms.txt, all SDK READMEs and the landing/pricing copy in all 11 locales. Existing free tunnels keep their original expiry; only new handshakes get 3h (PR #452)
+
 ## v1.7.55 — 2026-11-29
 
 - **feat (server)**: the client version gate now allows an SDK to lag **10** patches behind the server instead of 5 (`-client-version-lag` default, env `ETUNNEL_CLIENT_VERSION_LAG`; `-1` still disables). With several releases a day, 5 already rejected the previous release's SDKs (1.7.54 → floor 1.7.49); 10 keeps the last ten patches working (1.7.55 → floor 1.7.45). Docs updated; tests pin the default (PR #451)
