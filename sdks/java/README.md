@@ -44,7 +44,7 @@ Requires JDK 11+ (`java.net.http.WebSocket`); verified on JDK 17.
 Integrate etunnel (Java SDK) into this project to expose the local service on port 3000 at a public HTTPS URL.
 
 - Package: dev.ggcode:etunnel on Maven Central · Install: Maven <dependency><groupId>dev.ggcode</groupId><artifactId>etunnel</artifactId><version>1.7.36</version></dependency> or Gradle implementation "dev.ggcode:etunnel:1.7.36" (JDK 11+, zero transitive dependencies).
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (Options.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (Options.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the published 1.7.36 artifact and run against a live server):
 import dev.ggcode.Etunnel;
 

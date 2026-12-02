@@ -31,7 +31,7 @@ package name `etunnel`.
 Integrate etunnel (Go SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: github.com/topcheer/etunnel/sdk (package name `etunnel`, module github.com/topcheer/etunnel) · Install: go get github.com/topcheer/etunnel/sdk@latest
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; a static subdomain needs an API token (Options.Token; a free key holds one static subdomain, paid plans hold more and run longer).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; a static subdomain needs an API token (Options.Token; a free key holds one static subdomain, paid plans hold more and run longer).
 - Minimal embed (verified against the SDK source):
 	tunnel, err := etunnel.Connect(context.Background(), etunnel.Options{
 		Server:    os.Getenv("ETUNNEL_SERVER"), // "" = DefaultServer (wss://t.etun.uk/tunnel)

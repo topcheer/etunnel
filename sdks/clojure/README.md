@@ -33,7 +33,7 @@ Requires JDK 11+.
 Integrate etunnel (Clojure SDK) into this project to expose the local service on port 3000 at a public HTTPS URL.
 
 - Package: dev.ggcode/etunnel-clj on Clojars (cheshire is pulled in by its pom) · Install: add {:deps {dev.ggcode/etunnel-clj {:mvn/version "1.7.36"}}} to deps.edn (JDK 11+). Standalone CLI from the repo: clojure -M -m etunnel 3000
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (:token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (:token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source and run against a live server):
 (require '[etunnel :as et])
 

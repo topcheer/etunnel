@@ -30,7 +30,7 @@ Zero registration: every SDK client speaks the same tiny wire protocol
 Integrate etunnel (HarmonyOS ArkTS SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `etunnel` on ohpm is NOT published - copy the single source file sdks/harmonyos/Etunnel.ets into your module (e.g. entry/src/main/ets/Etunnel.ets) and import it relatively; no third-party dependency.
-- Server: wss://t.etun.uk/tunnel. Anonymous tier = random subdomain, 4h TTL; a static subdomain / longer TTL need an API token (opts.token; a free key holds one static subdomain).
+- Server: wss://t.etun.uk/tunnel. Anonymous tier = random subdomain, 3h TTL; a static subdomain / longer TTL need an API token (opts.token; a free key holds one static subdomain).
 - Minimal embed (verified against the SDK source):
   import { connect } from './Etunnel';
   const t = await connect('wss://t.etun.uk/tunnel', '<PORT>');

@@ -63,7 +63,7 @@ cmake -B build -DASIO_INCLUDE_DIR=/tmp/asio-asio-1-13-0/asio/include && cmake --
 Integrate etunnel (C++ SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: none to install - single-file CLI sdks/cpp/etunnel.cpp (websocketpp + asio or Boost.Asio < 1.87, libcurl, OpenSSL; built with CMake) · Install: cd sdks/cpp && cmake -B build && cmake --build build
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER; wss:// only - ws:// is rejected). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (ETUNNEL_TOKEN; a free key holds one static subdomain).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER; wss:// only - ws:// is rejected). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (ETUNNEL_TOKEN; a free key holds one static subdomain).
 - Minimal embed (verified against the SDK source) - the C++ SDK is a CLI, not a library, so spawn it and read the URL line:
   ./build/etunnel <PORT> > /tmp/etunnel.log 2>&1 &
   until LC_ALL=C grep -a -q '^TUNNEL_URL:' /tmp/etunnel.log; do sleep 0.2; done

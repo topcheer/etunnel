@@ -25,7 +25,7 @@ Single file, no Composer: `curl -O https://raw.githubusercontent.com/topcheer/et
 Integrate etunnel (PHP SDK) into this project to expose the local service on port <PORT> at a public HTTPS URL.
 
 - Package: `ggcode/etunnel` on Packagist · Install: `composer require ggcode/etunnel` (PHP >= 8.0, ext-openssl)
-- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 4h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
+- Server: wss://t.etun.uk/tunnel (override with ETUNNEL_SERVER). Anonymous tier = random subdomain, 3h TTL; custom subdomain / longer TTL need a paid token (opts.token or ETUNNEL_TOKEN).
 - Minimal embed (verified against the SDK source):
 ```php
 <?php

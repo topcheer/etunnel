@@ -1081,7 +1081,7 @@ Other languages: Go, Python, Rust, Java, Swift, Dart, PHP, Elixir and more - sam
 
 ## Rules
 1. The URL is live only while the exposing process runs. Keep it alive while needed; stop it after.
-2. Free tunnels: random subdomain, 4-hour lifetime, 1 Mbps, HTTPS + WebSocket pass-through. Do not promise a stable URL.
+2. Free tunnels: random subdomain, 3-hour lifetime, 1 Mbps, HTTPS + WebSocket pass-through. Do not promise a stable URL.
 3. Never tunnel secrets, credentials, admin panels or anything private on a public URL without the user's explicit request.
 4. If the user wants a permanent/custom subdomain, they need an API key (t.etun.uk -> sign in -> /me); pass it as the token argument. Do not fabricate keys.
 5. The local service sees normal HTTP requests; the visitor's real IP arrives in X-Real-IP / X-Forwarded-For set by the tunnel server.

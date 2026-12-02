@@ -359,7 +359,7 @@ Reasons a server ends a tunnel proactively:
 
 | Reason | Trigger |
 |---|---|
-| `ttl_expired` | plan lifetime elapsed (4h free / 72h starter / 30d pro) |
+| `ttl_expired` | plan lifetime elapsed (3h free / 72h starter / 30d pro) |
 | `ping_timeout` | no pong/activity within the liveness window |
 | `server_shutdown` | server draining (`Close` on every session during shutdown) |
 | `kicked by admin` | Telegram `/kick <subdomain>`, account deletion / entitlement rollback |
