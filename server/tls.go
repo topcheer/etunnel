@@ -8,8 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -168,34 +166,6 @@ func (s *Server) setupDNSTLS(ctx context.Context) (*tlsConfigBundle, error) {
 	bundle, err := setupWildcardCert(ctx, s.cfg.TLS, s.cfg.Domain)
 	if err != nil {
 		return nil, err
-	}
-	// Legacy alias domain: serve its existing (static, non-renewed) wildcard
-	// certificate when the SNI name falls under the alias. Missing files are
-	// a soft warning - the alias simply stops being TLS-served.
-	if s.cfg.AliasDomain != "" {
-		certFile := filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".crt")
-		keyFile := filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".key")
-		roots, _ := systemRoots() // nil only disables completion
-		ac, from, err := loadCertChain(certFile, keyFile, roots)
-		if err != nil {
-			s.logf("tls: alias %s has no static cert, alias TLS disabled", s.cfg.AliasDomain)
-		} else {
-			alias := &ac
-			aliasName := s.cfg.AliasDomain
-			suffix := "." + aliasName
-			inner := bundle.tlsConfig.GetCertificate
-			bundle.tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				sn := hello.ServerName
-				if sn == aliasName || strings.HasSuffix(sn, suffix) {
-					return alias, nil
-				}
-				return inner(hello)
-			}
-			s.logf("tls: alias %s served from static wildcard", s.cfg.AliasDomain)
-			if from != "" {
-				s.logf("tls: alias %s: leaf-only certificate, chain completed from %s", s.cfg.AliasDomain, from)
-			}
-		}
 	}
 	return bundle, nil
 }

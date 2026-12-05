@@ -186,7 +186,7 @@ func (s *Server) checkStateCookie(w http.ResponseWriter, r *http.Request, state 
 }
 
 // canonicalAuthHost reports whether the request is already on the service
-// host; when it is not (apex marketing site, alias domains), it redirects to
+// host; when it is not (apex marketing site, another hostname), it redirects to
 // the same auth URL there and returns false so the caller stops.
 func (s *Server) canonicalAuthHost(w http.ResponseWriter, r *http.Request) bool {
 	if r.Host == s.cfg.Domain {
