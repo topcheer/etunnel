@@ -15,12 +15,11 @@ Environment=ETUNNEL_CLUSTER=mesh
 Environment=ETUNNEL_NODE_ID=etunneld-%i
 Environment=ETUNNEL_ADVERTISE=127.0.0.1:2044%i
 Environment=ETUNNEL_JOIN=127.0.0.1:20541
-# Site-specific values (ETUNNEL_DOMAIN, ETUNNEL_ALIAS_DOMAIN,
-# ETUNNEL_DNS_PROVIDER, ETUNNEL_ACME_EMAIL, ETUNNEL_ACME_CA) come from
-# cluster.env above so this template stays generic and reusable (#173).
+# Site-specific values (ETUNNEL_DOMAIN, ETUNNEL_DNS_PROVIDER,
+# ETUNNEL_ACME_EMAIL, ETUNNEL_ACME_CA) come from cluster.env above so this
+# template stays generic and reusable (#173).
 ExecStart=/opt/etunnel/etunneld \
   --domain ${ETUNNEL_DOMAIN} \
-  --alias-domain ${ETUNNEL_ALIAS_DOMAIN} \
   --addr 127.0.0.1:2044%i \
   --http-addr 127.0.0.1:2045%i \
   --admin-addr 127.0.0.1:2046%i \

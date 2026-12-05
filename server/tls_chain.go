@@ -18,8 +18,8 @@ import (
 //
 // Clients with strict CA stores (Go, node/undici, openssl, JVM, Python) reject
 // a leaf-only server with "certificate signed by unknown authority"; macOS
-// curl and browsers mask it by fetching the issuer over AIA. The alias
-// wildcard on prod shipped leaf-only for weeks that way.
+// curl and browsers mask it by fetching the issuer over AIA. A leaf-only
+// static wildcard on prod shipped that way for weeks.
 func loadCertChain(certFile, keyFile string, roots *x509.CertPool) (tls.Certificate, string, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {

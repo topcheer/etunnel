@@ -275,9 +275,6 @@ etunneld -domain t.example.com -addr :443 -http-addr :80 \
 etunneld -domain t.example.com -tls-mode static -tls-cert fullchain.pem -tls-key privkey.pem
 ```
 
-`-alias-domain t.old.com` serves a legacy domain alongside `-domain` during a
-migration (static wildcard cert from the ACME directory, not renewed).
-
 ### Tunnel policy (edge protection)
 
 An optional `policy` object in the handshake is enforced by the server on
