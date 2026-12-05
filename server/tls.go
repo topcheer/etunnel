@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"crypto/x509"
+
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
@@ -49,7 +51,7 @@ func (s *Server) setupTLS(ctx context.Context) (*tlsConfigBundle, error) {
 // --- static -----------------------------------------------------------------
 
 func (s *Server) setupStaticTLS() (*tlsConfigBundle, error) {
-	loader := &fileCertLoader{certFile: s.cfg.TLS.CertFile, keyFile: s.cfg.TLS.KeyFile}
+	loader := &fileCertLoader{certFile: s.cfg.TLS.CertFile, keyFile: s.cfg.TLS.KeyFile, logf: s.logf}
 	if err := loader.load(); err != nil {
 		return nil, err
 	}
@@ -66,12 +68,25 @@ func (s *Server) setupStaticTLS() (*tlsConfigBundle, error) {
 type fileCertLoader struct {
 	certFile, keyFile string
 	cert              atomic.Pointer[tls.Certificate]
+	// logf reports chain completion at load/reload time; optional.
+	logf func(string, ...any)
+	// roots verifies a completed chain; nil means the platform CA roots.
+	roots *x509.CertPool
 }
 
 func (l *fileCertLoader) load() error {
-	cert, err := tls.LoadX509KeyPair(l.certFile, l.keyFile)
+	// A missing system pool only disables completion (soft): the pair is
+	// then served exactly as written, as before.
+	roots := l.roots
+	if roots == nil {
+		roots, _ = systemRoots()
+	}
+	cert, from, err := loadCertChain(l.certFile, l.keyFile, roots)
 	if err != nil {
 		return err
+	}
+	if from != "" && l.logf != nil {
+		l.logf("tls: %s: leaf-only certificate, chain completed from %s", l.certFile, from)
 	}
 	l.cert.Store(&cert)
 	return nil
@@ -158,9 +173,10 @@ func (s *Server) setupDNSTLS(ctx context.Context) (*tlsConfigBundle, error) {
 	// certificate when the SNI name falls under the alias. Missing files are
 	// a soft warning - the alias simply stops being TLS-served.
 	if s.cfg.AliasDomain != "" {
-		ac, err := tls.LoadX509KeyPair(
-			filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".crt"),
-			filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".key"))
+		certFile := filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".crt")
+		keyFile := filepath.Join(s.cfg.TLS.CacheDir, "wildcard-"+s.cfg.AliasDomain+".key")
+		roots, _ := systemRoots() // nil only disables completion
+		ac, from, err := loadCertChain(certFile, keyFile, roots)
 		if err != nil {
 			s.logf("tls: alias %s has no static cert, alias TLS disabled", s.cfg.AliasDomain)
 		} else {
@@ -176,6 +192,9 @@ func (s *Server) setupDNSTLS(ctx context.Context) (*tlsConfigBundle, error) {
 				return inner(hello)
 			}
 			s.logf("tls: alias %s served from static wildcard", s.cfg.AliasDomain)
+			if from != "" {
+				s.logf("tls: alias %s: leaf-only certificate, chain completed from %s", s.cfg.AliasDomain, from)
+			}
 		}
 	}
 	return bundle, nil
