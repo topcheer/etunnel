@@ -1,0 +1,56 @@
+# xcodegen spec for the etunnel companion iOS app (apps/ios).
+# Generate with `xcodegen generate` (ignored: etunnel.xcodeproj). Release via
+# scripts/release-testflight.sh <build-number>.
+name: etunnel
+options:
+  bundleIdPrefix: dev.ggcode
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: EGZFS7M525
+    CODE_SIGN_STYLE: Manual
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  etunnel:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: etunnel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ggcode.etunnel
+        PRODUCT_NAME: etunnel
+        CODE_SIGN_IDENTITY: "Apple Distribution: Junjun Zhang (EGZFS7M525)"
+        PROVISIONING_PROFILE_SPECIFIER: "etunnel AppStore 2026-12"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_STRICT_CONCURRENCY: minimal
+    info:
+      path: etunnel/Info.plist
+      properties:
+        CFBundleDisplayName: etunnel
+        CFBundleDevelopmentRegion: en
+        # Tie the plist to the build settings so release-testflight.sh's
+        # CURRENT_PROJECT_VERSION=<build> override reaches the binary
+        # (xcodegen otherwise writes the literal 1 / 1.0, and every upload
+        # lands as build 1 - a duplicate is then dropped by App Store
+        # Connect without ever appearing in the builds list).
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleLocalizations: [en, zh-Hans]
+        UILaunchScreen: {}
+        UIBackgroundModes: [remote-notification]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiresFullScreen: true
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+    entitlements:
+      path: etunnel/etunnel.entitlements
+      properties:
+        aps-environment: production
