@@ -159,18 +159,31 @@ CREATE TABLE IF NOT EXISTS accounts (
   expires_at TIMESTAMPTZ,
   lapsed_at  TIMESTAMPTZ,
   last_seen  TIMESTAMPTZ,
-  passkeys   JSONB NOT NULL DEFAULT '[]'
+  passkeys   JSONB NOT NULL DEFAULT '[]',
+  appstore     JSONB,
+  devices      JSONB NOT NULL DEFAULT '[]',
+  notifications JSONB NOT NULL DEFAULT '[]'
 )`)
 	if err != nil {
 		return err
 	}
-	// Existing deployments predate the passkeys column.
-	_, err = s.pool.Exec(ctx, `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS passkeys JSONB NOT NULL DEFAULT '[]'`)
-	return err
+	// Existing deployments predate the passkeys column and the companion
+	// app columns (appstore/devices/notifications).
+	for _, col := range []string{
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS passkeys JSONB NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS appstore JSONB`,
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS devices JSONB NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notifications JSONB NOT NULL DEFAULT '[]'`,
+	} {
+		if _, err := s.pool.Exec(ctx, col); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *pgAccountStore) loadAll(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]') FROM accounts ORDER BY created`)
+	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]') FROM accounts ORDER BY created`)
 	if err != nil {
 		return err
 	}
@@ -180,8 +193,8 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 	for rows.Next() {
 		a := &Account{Domains: []string{}}
 		var exp, lap *time.Time
-		var pkJSON []byte
-		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON); err != nil {
+		var pkJSON, asJSON, devJSON, notifJSON []byte
+		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON); err != nil {
 			return err
 		}
 		if exp != nil {
@@ -197,6 +210,22 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 			// row key loudly.
 			if err := json.Unmarshal(pkJSON, &a.Passkeys); err != nil {
 				log.Printf("accounts: pg row %s: corrupt passkeys JSON dropped (%v)", a.Email, err)
+			}
+		}
+		// Companion app columns (same loud-drop rule as passkeys).
+		for _, col := range []struct {
+			name string
+			raw  []byte
+			dst  any
+		}{
+			{"appstore", asJSON, &a.AppStore},
+			{"devices", devJSON, &a.Devices},
+			{"notifications", notifJSON, &a.Notifications},
+		} {
+			if len(col.raw) > 0 && string(col.raw) != "null" {
+				if err := json.Unmarshal(col.raw, col.dst); err != nil {
+					log.Printf("accounts: pg row %s: corrupt %s JSON dropped (%v)", a.Email, col.name, err)
+				}
 			}
 		}
 		byKey[a.APIKey] = a
@@ -240,16 +269,36 @@ func (s *pgAccountStore) upsert(ctx context.Context, a *Account) error {
 	if err != nil || a.Passkeys == nil {
 		pk = []byte("[]")
 	}
+	dev := jsonOrEmpty(a.Devices, "[]")
+	notifs := jsonOrEmpty(a.Notifications, "[]")
+	// appstore stays NULL until the account links an App Store purchase.
+	var appstore any
+	if a.AppStore != nil {
+		if b, err := json.Marshal(a.AppStore); err == nil {
+			appstore = []byte(b)
+		}
+	}
 	_, err = s.pool.Exec(ctx, `
-INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (api_key) DO UPDATE SET
   email=EXCLUDED.email, tier=EXCLUDED.tier, provider=EXCLUDED.provider,
   subject=EXCLUDED.subject, name=EXCLUDED.name, domains=EXCLUDED.domains,
   expires_at=EXCLUDED.expires_at, lapsed_at=EXCLUDED.lapsed_at,
-  passkeys=EXCLUDED.passkeys`,
-		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk)
+  passkeys=EXCLUDED.passkeys, appstore=EXCLUDED.appstore,
+  devices=EXCLUDED.devices, notifications=EXCLUDED.notifications`,
+		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs)
 	return err
+}
+
+// jsonOrEmpty marshals v for a NOT NULL JSONB list column, falling back
+// to the column's empty value.
+func jsonOrEmpty(v any, empty string) []byte {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return []byte(empty)
+	}
+	return b
 }
 
 // Create implements the AccountStore surface used by the server.

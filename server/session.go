@@ -94,6 +94,15 @@ type Session struct {
 
 	lastPong     atomic.Int64 // unix nanos
 	lastActivity atomic.Int64
+	// Usage counters for the companion app (usage.go): requests served,
+	// body bytes both ways, distinct visitor IPs and their countries. All
+	// atomics or guarded by visMu; the hot path only does atomic adds.
+	bytesIn   atomic.Int64
+	bytesOut  atomic.Int64
+	reqs      atomic.Int64
+	visMu     sync.Mutex
+	visitors  map[string]struct{}
+	countries map[string]int64
 }
 
 // Stream is one multiplexed HTTP exchange inside a session. The server sends
@@ -624,6 +633,12 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 	// reconnects walk this same path - the per-subdomain cooldown inside
 	// notifyTunnelOpen keeps a flapping tunnel from spamming.
 	s.notifyTunnelOpen(sess, tier.Name)
+	// Companion app: in-app + APNs push to the account owner (accounts
+	// without registered devices are skipped inside, so web-only users
+	// cost nothing; the per-subdomain cooldown lives in notify.go).
+	if email := sess.accountEmail(); email != "" {
+		s.notifyUserAsync(email, "tunnel_open", "Tunnel started", sess.url+" is live", map[string]string{"subdomain": sess.sub, "url": sess.url})
+	}
 
 	// Serve until the connection dies.
 	sess.readLoop()
@@ -972,6 +987,15 @@ func (s *Session) Close(reason string) {
 		// #407: off the close path - the subdomain slot below is released
 		// without waiting on PG; failures are counted + sampled inside.
 		s.srv.ledger.recordCloseAsync(s, reason, len(streams))
+		// Companion app (usage.go): keep the final counters for the
+		// account's stats and notify its devices. Anonymous tunnels have
+		// no owner and skip this entirely.
+		if s.srv != nil {
+			if email := s.accountEmail(); email != "" {
+				s.srv.usage.record(email, s.usageSnapshot(time.Now(), reason))
+				s.srv.notifyUserAsync(email, "tunnel_closed", "Tunnel closed", s.sub+" stopped ("+reason+")", map[string]string{"subdomain": s.sub, "url": s.url})
+			}
+		}
 		for _, st := range streams {
 			st.abort()
 		}

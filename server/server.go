@@ -68,6 +68,14 @@ type Server struct {
 	draining      atomic.Bool
 	// cliUsed rejects replayed CLI authorization codes (auth_cli.go).
 	cliUsed cliUsedCodes
+	// Companion app (apps/ios): usage stats cache, user notifications +
+	// APNs relay (nil = off), App Store billing (disabled when unset).
+	usage      *usageLedger
+	apns       *apnsSender
+	appleIAP   appleIAPConfig
+	appleAccts *appleAccountIndex
+	pushMu     sync.Mutex
+	pushLast   map[string]time.Time
 }
 
 // logf emits a server log line (stdout + journald under systemd).
@@ -100,6 +108,27 @@ func New(cfg Config) (*Server, error) {
 	}
 	// #93: persistence failures must reach the operator log, not vanish.
 	accounts.onSaveErr = func(err error) { s.logf("accounts: persist failed: %v", err) }
+	// Companion app surfaces (apps/ios): usage stats cache, App Store
+	// billing and the APNs relay. All optional; a misconfigured APNs key
+	// fails startup loudly instead of silently dropping every push.
+	s.usage = newUsageLedger(200)
+	s.appleAccts = newAppleAccountIndex()
+	s.appleAccts.rebuild(accounts.List())
+	s.appleIAP = appleIAPFromEnv()
+	for _, p := range s.appleIAP.Problems {
+		s.logf("appstore: %s", p)
+	}
+	if s.appleIAP.enabled() {
+		s.logf("appstore: billing enabled (bundle %s, %d products)", s.appleIAP.BundleID, len(s.appleIAP.Products))
+	}
+	apns, err := newAPNS(apnsFromEnv())
+	if err != nil {
+		return nil, err
+	}
+	s.apns = apns
+	if s.apns != nil {
+		s.logf("apns: push relay enabled (topic %s)", s.apns.cfg.Topic)
+	}
 	s.clientVersion = newClientVersionPolicy(cfg.ClientVersionLag, cfg.ClientDownloadURL)
 	// Offline geolocation for Telegram pushes. A configured but unusable xdb
 	// fails startup loudly rather than silently dropping the feature.
@@ -172,6 +201,11 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("/webhooks/stripe", s.handleStripeWebhook)
 	mux.HandleFunc("/webhooks/paypal", s.handlePayPalWebhook)
 	mux.HandleFunc("/webhooks/nowpayments", s.handleNowPaymentsIPN)
+	// Companion app (apps/ios): API-key JSON surface + App Store channel.
+	mux.HandleFunc("/api/me", s.handleAPIMe)
+	mux.HandleFunc("/api/me/", s.handleAPIMe)
+	mux.HandleFunc("/api/billing/apple/verify", s.handleAppleVerify)
+	mux.HandleFunc("/webhooks/appstore", s.handleAppStoreWebhook)
 	mux.HandleFunc("/billing/crypto/success", s.handleCryptoSuccess)
 	// Serve the brand assets (hero video, icon, logo, OG card) on the base
 	// domain only: a tunnel subdomain's own /assets/* must reach the tunneled

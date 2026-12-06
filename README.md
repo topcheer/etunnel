@@ -441,6 +441,67 @@ renewals and upgrades keep the same key and change the tier. Stripe signatures
 are verified with HMAC-SHA256 (5 minute tolerance), PayPal through the
 `verify-webhook-signature` API.
 
+### App Store (in-app purchases) and push notifications
+
+The iOS companion app (`apps/ios`) sells the same plans through Apple
+IAP. Purchases are bound to the account through the StoreKit 2
+`appAccountToken` (`GET /api/me/appstore-token`), verified against Apple's
+signed JWS (ES256, chain to the embedded Apple Root CA - G3) and applied
+through the same activation path as the web channels:
+
+```sh
+APPLE_IAP_BUNDLE_ID=dev.ggcode.etunnel        # enables the channel
+APPLE_IAP_PRODUCTS=<product>:pro;<product>:starter;<product>:short-domain-2
+APPLE_IAP_SANDBOX_EMAILS=you@example.com      # accounts allowed to redeem sandbox purchases
+APPLE_IAP_KEY_ID=<key id>                     # optional App Store Server API cross-check
+APPLE_IAP_ISSUER_ID=<issuer id>
+APPLE_IAP_PRIVATE_KEY=/path/AuthKey_<id>.p8   # In-App Purchase key (PEM or file)
+```
+
+- `POST /webhooks/appstore` receives App Store Server Notifications V2
+  (subscriptions grant the tier until Apple's `expiresDate`; refunds and
+  expiries downgrade and kick tunnels; consumables map to the short
+  subdomain entitlement and are applied once per transaction).
+- `POST /api/billing/apple/verify` is the client-side check the app calls
+  after a purchase or restore. With the server key configured the
+  transaction is also fetched from the App Store Server API, so a client
+  cannot claim something Apple did not issue.
+- The IAP key names are deliberately distinct from `APPLE_KEY_ID` /
+  `APPLE_PRIVATE_KEY`, which belong to Sign in with Apple.
+
+Push notifications (optional) relay tunnel and billing events to the
+devices registered through `POST /api/me/devices`:
+
+```sh
+APNS_TEAM_ID=<team id>
+APNS_KEY_ID=<apns key id>
+APNS_PRIVATE_KEY=/path/AuthKey_<id>.p8      # APNs auth key (.p8)
+APNS_TOPIC=dev.ggcode.etunnel               # defaults to APPLE_IAP_BUNDLE_ID
+APNS_ENVIRONMENT=production                 # or sandbox
+```
+
+### Companion app API
+
+`/api/me*` is the JSON surface the mobile app uses instead of the HTML
+portal. It authenticates with the account's API key
+(`Authorization: Bearer <key>`) and never opens a tunnel:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/me` | account, plan, limits, domains, subscription |
+| `GET /api/me/tunnels` | running tunnels with live request/byte/visitor counters |
+| `GET /api/me/tunnels/{sub}/stats` | one tunnel: live view + recent history |
+| `GET /api/me/stats?days=30` | totals over the window, per-subdomain summary |
+| `GET /api/me/notifications` | in-app notification history |
+| `POST /api/me/devices` / `DELETE /api/me/devices/{token}` | APNs device registration |
+| `POST /api/me/domain` / `DELETE /api/me/domain/{name}` | custom subdomains |
+| `POST /api/me/key/reset` | rotate the API key (kicks tunnels on the old key) |
+| `POST /api/me/close` | close the account's running tunnels |
+
+Usage counters are per session (requests, bytes both ways, distinct
+visitors by country); the recent history is an in-memory cache of the last
+200 closed tunnels per account, emptied on restart.
+
 ## Telegram admin bot (optional)
 
 ```sh

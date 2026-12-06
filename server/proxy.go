@@ -232,6 +232,9 @@ func (s *Server) serveTunnelRequest(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 	s.metrics.requestsTotal.Add(1)
+	if ip := clientIP(r); ip != nil {
+		sess.noteVisitor(ip.String())
+	}
 
 	upstreamUpgrade := hasUpgrade(r.Header)
 	if err := sess.sendJSON(&protocol.Req{
@@ -371,6 +374,7 @@ func (s *Server) streamTunnelBody(w http.ResponseWriter, r *http.Request, sess *
 	for {
 		n, rerr := st.bodyPr.Read(buf)
 		if n > 0 {
+			sess.addBytes(0, n)
 			if !sniffed {
 				sniffed = true
 				if sniffFraming && looksChunkedFramed(buf[:n]) {
@@ -509,6 +513,7 @@ func (s *Server) pumpRequestBody(sess *Session, st *Stream, r *http.Request) {
 		}
 		n, err := r.Body.Read(buf)
 		if n > 0 {
+			sess.addBytes(n, 0)
 			if sess.limiter != nil {
 				if lerr := sess.limiter.WaitN(st.ctx, n); lerr != nil {
 					_ = sess.sendRst(st.id)
@@ -586,6 +591,7 @@ func (s *Server) serveUpgrade(w http.ResponseWriter, r *http.Request, sess *Sess
 		for {
 			n, rerr := st.bodyPr.Read(buf)
 			if n > 0 {
+				sess.addBytes(0, n)
 				// #294 F1: the downlink direction meters and bills exactly
 				// like the uplink below and streamTunnelBody - tier.Bandwidth
 				// applies to upgraded streams too. WaitN cancelled (session
@@ -635,6 +641,7 @@ func (s *Server) serveUpgrade(w http.ResponseWriter, r *http.Request, sess *Sess
 			_ = conn.SetReadDeadline(time.Now().Add(s.cfg.StreamIdleTimeout))
 			n, rerr := brw.Read(buf)
 			if n > 0 {
+				sess.addBytes(n, 0)
 				if sess.limiter != nil {
 					if lerr := sess.limiter.WaitN(sess.ctx, n); lerr != nil {
 						_ = conn.Close()

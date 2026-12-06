@@ -85,6 +85,49 @@ type Account struct {
 	// Passkeys are the account's WebAuthn credentials (server/webauthn.go);
 	// empty means none registered.
 	Passkeys []Passkey `json:"passkeys,omitempty"`
+	// AppStore links the account to App Store purchases by the StoreKit 2
+	// appAccountToken the companion app sends with every purchase (nil =
+	// never linked); OriginalTransactionID is the subscription's stable id,
+	// the fallback link when a notification arrives without the token
+	// (apple_store.go).
+	AppStore *AppStoreLink `json:"appStore,omitempty"`
+	// Devices are APNs device tokens registered by the companion app for
+	// push notifications (notify.go).
+	Devices []Device `json:"devices,omitempty"`
+	// Notifications is the in-app notification history, newest first,
+	// capped at maxAccountNotifications.
+	Notifications []UserNotification `json:"notifications,omitempty"`
+}
+
+// AppStoreLink ties an account to its App Store purchases (IAP).
+type AppStoreLink struct {
+	AppAccountToken       string    `json:"appAccountToken,omitempty"`
+	OriginalTransactionID string    `json:"originalTransactionId,omitempty"`
+	ProductID             string    `json:"productId,omitempty"`
+	AutoRenew             bool      `json:"autoRenew"`
+	Environment           string    `json:"environment,omitempty"` // Sandbox | Production
+	ExpiresAt             time.Time `json:"expiresAt,omitempty"`
+	// Consumed lists consumable transaction ids already applied (one-shot).
+	Consumed []string `json:"consumed,omitempty"`
+}
+
+// Device is one registered APNs device (push notifications).
+type Device struct {
+	Token       string    `json:"token"`
+	Environment string    `json:"environment"` // sandbox | production
+	Locale      string    `json:"locale,omitempty"`
+	Name        string    `json:"name,omitempty"`
+	Registered  time.Time `json:"registered"`
+}
+
+// UserNotification is an in-app notification entry (newest first).
+type UserNotification struct {
+	ID      string            `json:"id"`
+	Kind    string            `json:"kind"`
+	Title   string            `json:"title"`
+	Body    string            `json:"body"`
+	Data    map[string]string `json:"data,omitempty"`
+	Created time.Time         `json:"created"`
 }
 
 // AccountStore persists accounts in a JSON file.
