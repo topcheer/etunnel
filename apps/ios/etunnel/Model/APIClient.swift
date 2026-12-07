@@ -36,6 +36,9 @@ struct Me: Codable {
     struct PaidShort: Codable {
         let len: Int
         let expiresAt: Date?
+
+        /// "1 character" / "3 characters": the name length this purchase unlocks.
+        var lengthText: String { "\(len) character\(len == 1 ? "" : "s")" }
     }
     struct Subscription: Codable {
         let source: String
@@ -61,6 +64,18 @@ struct Me: Codable {
         guard let e = GoDate.meaningful(expiresAt), e > Date() else { return nil }
         return e
     }
+
+    /// The purchased short-subdomain entitlement while it still runs; nil
+    /// when none was bought or it has lapsed (the server releases the names
+    /// at expiry, so the UI must not offer it either).
+    var activePaidShort: PaidShort? {
+        guard let paid = paidShort, let until = GoDate.meaningful(paid.expiresAt), until > Date() else { return nil }
+        return paid
+    }
+
+    /// Short enough to need the paid entitlement (1-3 characters).
+    static func needsShortDomainEntitlement(_ name: String) -> Bool { (1...3).contains(name.count) }
+
 }
 
 struct Tunnel: Codable, Identifiable {
@@ -230,6 +245,16 @@ final class APIClient: ObservableObject {
 
     var isSignedIn: Bool { apiKey != nil }
     var tierName: String { me?.tierName ?? "Free" }
+
+    /// The base a custom name is registered under: `t.etun.uk` in
+    /// `name.t.etun.uk`. The API host is the tunnel domain itself; nil for
+    /// an IP literal (the mock API).
+    var subdomainBase: String? {
+        guard let host = baseURL.host?.lowercased(), host.contains(".") else { return nil }
+        let labels = host.split(separator: ".").map(String.init)
+        if labels.allSatisfy({ Int($0) != nil }) { return nil }
+        return host
+    }
 
     // MARK: Account
 

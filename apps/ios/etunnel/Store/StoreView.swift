@@ -57,20 +57,12 @@ struct StoreView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(store.shortDomainProducts, id: \.id) { product in
-                        ProductRow(
-                            product: product,
-                            caption: "One purchase · 30 days",
-                            isCurrent: false,
-                            purchasingID: store.purchasingID,
-                            highlighted: store.focusProductID == product.id
-                        ) {
-                            await store.purchase(product)
-                        }
+                        shortDomainRow(product)
                     }
                 } header: {
                     Text("Short subdomains")
                 } footer: {
-                    Text("A purchase lets this account register a subdomain of that length for 30 days. Register it under Tunnels → Custom subdomains.")
+                    shortDomainFooter
                 }
                 Section {
                     Button("Restore Purchases") {
@@ -92,6 +84,40 @@ struct StoreView: View {
         return sub.productId == product.id && api.me?.activeExpiry != nil
     }
 
+    /// One short-subdomain product. The number in the product is the NAME
+    /// LENGTH it unlocks (1-3 characters), not a quantity - the row says so
+    /// with an example, because "1 costs more than 3" reads as reversed
+    /// otherwise.
+    private func shortDomainRow(_ product: Product) -> some View {
+        let n = StoreManager.nameLength(product.id) ?? 0
+        return ProductRow(
+            product: product,
+            title: n > 0 ? "\(n)-character name" : product.displayName,
+            subtitle: n > 0 ? "Register one \(n)-character subdomain, e.g. \(example(n)).\(base)" : product.description,
+            caption: "One purchase · 30 days",
+            isCurrent: false,
+            purchasingID: store.purchasingID,
+            highlighted: store.focusProductID == product.id
+        ) {
+            await store.purchase(product)
+        }
+    }
+
+    private var shortDomainFooter: Text {
+        let prices = store.shortDomainProducts.compactMap { product in
+            StoreManager.nameLength(product.id).map { "\($0) char\($0 == 1 ? "" : "s") \(product.displayPrice)" }
+        }.joined(separator: " · ")
+        return Text("The number is the name's length, not a quantity: shorter names are rarer, so they cost more."
+                    + (prices.isEmpty ? "" : " Prices: " + prices + ".")
+                    + " A purchase lets this account register one name of that length for 30 days, under Tunnels → Custom subdomains.")
+    }
+
+    private func example(_ n: Int) -> String {
+        ["a", "ai", "dev"][max(1, min(3, n)) - 1]
+    }
+
+    private var base: String { api.subdomainBase ?? "t.etun.uk" }
+
     private func periodCaption(_ product: Product) -> String {
         if let subscription = product.subscription {
             switch subscription.subscriptionPeriod.unit {
@@ -106,6 +132,10 @@ struct StoreView: View {
 
 struct ProductRow: View {
     let product: Product
+    /// Overrides for the StoreKit display name/description (the consumable
+    /// rows spell out what the product's number means).
+    var title: String?
+    var subtitle: String?
     let caption: String
     let isCurrent: Bool
     let purchasingID: String?
@@ -115,9 +145,9 @@ struct ProductRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(product.displayName)
+                Text(title ?? product.displayName)
                     .font(.headline)
-                Text(product.description)
+                Text(subtitle ?? product.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(caption)

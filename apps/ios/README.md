@@ -108,6 +108,33 @@ What each environment proves against the production server:
   Review: the reviewers buy in the sandbox with their own Apple Accounts.
 - The full matrix: `deploy/RUNBOOK.md` section 7.
 
+### Short subdomains (consumables)
+
+The number in `etunnel.shortdomain.N` / `short-domain-N` is the **name
+length** the purchase unlocks, not a quantity: one purchase lets the account
+register one N-character name (`a.t.etun.uk`, `ai.t.etun.uk`, `dev.t.etun.uk`)
+for 30 days, **in addition to** the plan's custom-subdomain quota. Shorter
+names are rarer and cost more (1 char $2.99 > 2 chars $1.99 > 3 chars
+$0.99 in the USA store; other storefronts show Apple's equalized price).
+The Store rows spell this out with an example name, because "1 costs more
+than 3" reads as reversed otherwise.
+
+Server side the entitlement is `Account.PaidShort` (`paidShort` in
+`/api/me`: `{len, expiresAt}`), released at expiry or on refund. It is
+persisted in Postgres as the `paid_short` column - a grant that is not
+written is dropped by the store's 5s poll, which is exactly what happened to
+the first sandbox purchase (consumed marker written, entitlement gone).
+`applyAppleConsumable` applies check + grant + marker in one critical
+section: the webhook and the app's `/verify` carry the same transaction
+within milliseconds.
+
+In the app: Home and Account show the entitlement while it runs
+(`Me.activePaidShort`, nil once lapsed); Tunnels → Custom subdomains has the
+add field. A 1-3 character name without a matching entitlement answers 402
+and the row offers the matching product; buying it re-runs the add, so the
+user does not type the name twice. A full plan quota answers 403 and the row
+offers the Store instead.
+
 ## Store screenshots
 
 The store copy and the submission checklist are in `store-listing.md`.

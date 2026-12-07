@@ -8,29 +8,11 @@ import SwiftUI
 /// (`APIClient.signInWithApple`); there is no key or email to type.
 struct SignInView: View {
     @EnvironmentObject private var api: APIClient
-    @EnvironmentObject private var store: StoreManager
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var busy = false
-    @State private var session = AppleSignInSession()
 
     var body: some View {
         Form {
             Section {
-                SignInWithAppleButton(.signIn) { request in
-                    // Apple embeds the request nonce's SHA-256 in the
-                    // identity token, so the server can tell this request
-                    // from a replayed token. Overlapping requests share one
-                    // raw nonce (AppleSignInSession): the completion is not
-                    // told which request it answers.
-                    request.nonce = AppleSignInNonce.sha256(session.start())
-                    request.requestedScopes = [.fullName, .email]
-                } onCompletion: { result in
-                    Task { await handle(result) }
-                }
-                .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
-                .frame(height: 44)
-                .accessibilityIdentifier("account.signInWithApple")
-                if busy { ProgressView() }
+                AppleSignInButton()
             } header: {
                 Text("Sign in with Apple")
             } footer: {
@@ -40,6 +22,38 @@ struct SignInView: View {
                 Section { Text(error).foregroundStyle(.red).font(.callout) }
             }
         }
+    }
+}
+
+/// The Sign in with Apple button with its nonce bookkeeping and the
+/// post-sign-in hooks (entitlement sync, push). Shared by the Account tab
+/// and the logged-out home.
+struct AppleSignInButton: View {
+    @EnvironmentObject private var api: APIClient
+    @EnvironmentObject private var store: StoreManager
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var busy = false
+    @State private var session = AppleSignInSession()
+    var height: CGFloat = 44
+
+    var body: some View {
+        SignInWithAppleButton(.signIn) { request in
+            // Apple embeds the request nonce's SHA-256 in the
+            // identity token, so the server can tell this request
+            // from a replayed token. Overlapping requests share one
+            // raw nonce (AppleSignInSession): the completion is not
+            // told which request it answers.
+            request.nonce = AppleSignInNonce.sha256(session.start())
+            request.requestedScopes = [.fullName, .email]
+        } onCompletion: { result in
+            Task { await handle(result) }
+        }
+        .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
+        .frame(height: height)
+        .overlay {
+            if busy { ProgressView() }
+        }
+        .accessibilityIdentifier("account.signInWithApple")
     }
 
     private func handle(_ result: Result<ASAuthorization, Error>) async {

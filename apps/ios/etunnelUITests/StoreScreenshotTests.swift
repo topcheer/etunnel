@@ -12,6 +12,9 @@ import XCTest
 ///   Home and Account show the signed-in email, which must not be a personal
 ///   address on a public screenshot.
 /// - `SCREENSHOT_TABS`: optional comma separated subset of the tabs.
+/// - `SCREENSHOT_SIGNED_OUT=1`: shoot only the logged-out home. The mock
+///   must reject the stored key first (`POST /__mock/config {"rejectKey":
+///   true}`): the app signs out on a 401 and shows the welcome screen.
 ///
 /// Taps go through XCTest's automation, not the pointer: they work on a
 /// simulator without a window, which cannot take `idb` taps.
@@ -46,6 +49,10 @@ final class StoreScreenshotTests: XCTestCase {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         let apiURL = env["SCREENSHOT_API_URL"] ?? ""
+        let signedOut = env["SCREENSHOT_SIGNED_OUT"] == "1"
+        let shots: [(name: String, marker: String)] = signedOut
+            ? [("Home", "Your localhost, on the internet.")]
+            : tabs
 
         let app = XCUIApplication()
         if !apiURL.isEmpty {
@@ -56,7 +63,7 @@ final class StoreScreenshotTests: XCTestCase {
 
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let outDir = URL(fileURLWithPath: dir)
-        for (index, tab) in tabs.enumerated() where wanted.isEmpty || wanted.contains(tab.name) {
+        for (index, tab) in shots.enumerated() where wanted.isEmpty || wanted.contains(tab.name) {
             let button = app.tabBars.buttons[tab.name].firstMatch
             XCTAssertTrue(button.waitForExistence(timeout: 30), "the \(tab.name) tab is missing")
             button.tap()
@@ -65,7 +72,7 @@ final class StoreScreenshotTests: XCTestCase {
             XCTAssertTrue(marker.waitForExistence(timeout: 30), "'\(tab.marker)' never appeared on the \(tab.name) tab")
             Thread.sleep(forTimeInterval: 2)
 
-            let file = outDir.appendingPathComponent(String(format: "%02d-", index + 1) + tab.name.lowercased() + ".png")
+            let file = outDir.appendingPathComponent(String(format: "%02d-", index + 1) + tab.name.lowercased() + (signedOut ? "-signed-out" : "") + ".png")
             try XCUIScreen.main.screenshot().pngRepresentation.write(to: file)
         }
     }

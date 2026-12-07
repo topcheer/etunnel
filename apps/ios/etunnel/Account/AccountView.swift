@@ -34,8 +34,8 @@ struct SignedInView: View {
                     if let sub = me.subscription, sub.source == "apple", sub.environment == "Sandbox" {
                         LabeledContent("Environment", value: "Sandbox")
                     }
-                    if let short = me.paidShort, GoDate.meaningful(short.expiresAt) != nil {
-                        LabeledContent("Short subdomains", value: "up to \(short.len) character\(short.len == 1 ? "" : "s") until \(short.expiresAt?.formatted(date: .abbreviated, time: .omitted) ?? "")")
+                    if let short = me.activePaidShort {
+                        LabeledContent("Short subdomain", value: "1 name of \(short.lengthText) · until \(short.expiresAt?.formatted(date: .abbreviated, time: .omitted) ?? "")")
                     }
                 }
                 if let limits = me.limits {

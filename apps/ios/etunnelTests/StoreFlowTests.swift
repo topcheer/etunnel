@@ -124,6 +124,43 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertEqual(api.me?.tier, granted == "etunnel.pro.monthly" ? "pro" : "starter")
     }
 
+    /// The entitlement follows the server's PaidShort: a name it covers
+    /// bypasses the plan quota (the server's TryClaimDomain rule, mirrored by
+    /// the mock), other names hit the quota 403, and a lapsed entitlement is
+    /// not offered any more.
+    func testShortDomainEntitlementAndPlanQuota() async throws {
+        try await configure(#"{"reset": true}"#)
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        XCTAssertNil(api.me?.activePaidShort)
+
+        // Free plan: one slot, no entitlement - the second long name is 403.
+        try await api.addDomain("webhook")
+        do {
+            try await api.addDomain("api2")
+            XCTFail("expected the plan-quota 403")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 403)
+        }
+
+        // A bought 3-character name bypasses the quota.
+        let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(10 * 86400))
+        try await configure(#"{"paidShort": {"len": 3, "expiresAt": "\#(future)"}}"#)
+        try await api.refreshMe()
+        XCTAssertEqual(api.me?.activePaidShort?.len, 3)
+        XCTAssertEqual(api.me?.activePaidShort?.lengthText, "3 characters")
+        try await api.addDomain("dev")
+        XCTAssertTrue(api.me?.domains.contains { $0.name == "dev" } ?? false)
+
+        // Lapsed: the server released the name, the UI must not offer it.
+        try await configure(#"{"paidShort": {"len": 3, "expiresAt": "2020-01-01T00:00:00Z"}}"#)
+        try await api.refreshMe()
+        XCTAssertNotNil(api.me?.paidShort)
+        XCTAssertNil(api.me?.activePaidShort)
+        XCTAssertTrue(Me.needsShortDomainEntitlement("ab"))
+        XCTAssertFalse(Me.needsShortDomainEntitlement("abcd"))
+    }
+
     func testPurchaseSurvivesServerOutage() async throws {
         try await configure(#"{"reset": true}"#)
         let api = APIClient(baseURL: mock)

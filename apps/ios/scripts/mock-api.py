@@ -23,7 +23,7 @@ TOKEN = "11111111-2222-3333-4444-555555555555"
 LOG = "/tmp/etunnel-mock/access.log"
 lock = threading.RLock()  # log_message() runs inside handle_request()'s critical section
 state = {"tier": "free", "expiresAt": None, "domains": [], "paidShort": None, "sub": None, "closed": 0, "failVerify": False,
-         "identity": None, "devices": []}  # identity: {sub, email, name} of the signed-in Apple user
+         "identity": None, "devices": [], "rejectKey": False}  # identity: {sub, email, name} of the signed-in Apple user; rejectKey: answer 401 so the app signs out
 INITIAL = copy.deepcopy(state)  # reset target (state holds a list, so a shallow copy would share it)
 last = {}  # fields of the most recent verified transaction (test debugging)
 
@@ -114,11 +114,14 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("reset"):
                     state.clear()
                     state.update(copy.deepcopy(INITIAL))  # lists/dicts must not be shared with INITIAL
-                state.update({k: v for k, v in body.items() if k in state and not isinstance(state[k], (list, dict))})
+                # paidShort/sub are dicts a test may want to overwrite mid-run.
+                state.update({k: v for k, v in body.items() if k in state and (not isinstance(state[k], (list, dict)) or k in ("paidShort", "sub"))})
             return self.send(200, {"ok": True})
         if self.command == "POST" and self.path.split("?")[0] == "/api/auth/apple":
             return self.apple_sign_in()
         with lock:
+            if state["rejectKey"]:
+                return self.send(401, {"error": "unknown API key"})
             if self.headers.get("Authorization") != "Bearer " + API_KEY:
                 return self.send(401, {"error": "missing API key (Authorization: Bearer <key>)"})
             path = self.path.split("?")[0]
@@ -159,6 +162,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "invalid subdomain: use letters and digits", "got": name})
                 if len(name) <= 3 and not (state["paidShort"] and state["paidShort"]["len"] == len(name)):
                     return self.send(402, {"error": "premium subdomain: purchase required", "product": "short-domain-%d" % len(name), "price_cents": 100 * (4 - len(name))})
+                # Same gate as the server's TryClaimDomain: a name covered by a live
+                # short-domain entitlement bypasses the plan quota, everything else
+                # needs a free slot (tier limits as in me()).
+                covered = len(name) <= 3 and bool(state["paidShort"] and state["paidShort"]["len"] == len(name))
+                if name not in state["domains"] and not covered and len(state["domains"]) >= {"free": 1, "starter": 1, "pro": 5}[state["tier"]]:
+                    return self.send(403, {"error": "tier domain limit reached (upgrade for more)"})
                 if name not in state["domains"]:
                     state["domains"].append(name)
                 return self.send(200, {"message": "domain " + name + " added"})

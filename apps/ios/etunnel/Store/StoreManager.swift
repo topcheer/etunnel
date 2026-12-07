@@ -37,6 +37,11 @@ final class StoreManager: ObservableObject {
         return "short-domain-" + storeKitID.dropFirst("etunnel.shortdomain.".count)
     }
 
+    /// The name length (1...3) a short-domain StoreKit product unlocks.
+    static func nameLength(_ storeKitID: String) -> Int? {
+        serverProductID(storeKitID).flatMap { Int($0.dropFirst("short-domain-".count)) }
+    }
+
     /// StoreKit product for a server `short-domain-<n>` id (the 402 body).
     static func storeKitProductID(forServerProduct id: String) -> String? {
         guard id.hasPrefix("short-domain-") else { return nil }
