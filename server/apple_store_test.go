@@ -384,6 +384,25 @@ func TestAppleConsumableAppliedOnce(t *testing.T) {
 	}
 }
 
+// Apple bills a consumable as ONE_TIME_CHARGE, not SUBSCRIBED (the live
+// journal showed ONE_TIME_CHARGE falling into the unhandled branch): the
+// webhook alone must credit the purchase, for when the app's /verify never
+// arrives.
+func TestAppleConsumableWebhookIsONE_TIME_CHARGE(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp := appleTestAccount(t, s, "otc@t.test")
+	linkApple(t, s, cp.Email, appleTestAppToken)
+	tx := appleTransaction{TransactionID: "c-otc", OriginalTransactionID: "c-otc", BundleID: appleTestBundle,
+		ProductID: appleTestShort, ProductType: "Consumable", AppAccountToken: appleTestAppToken, Environment: "Production"}
+	if w := postApple(t, s, ca.notify(t, "ONE_TIME_CHARGE", "n-otc", tx)); w.Code != http.StatusOK {
+		t.Fatalf("ONE_TIME_CHARGE: %d %s", w.Code, w.Body.String())
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.PaidShort == nil || len(got.AppStore.Consumed) != 1 {
+		t.Fatalf("webhook-only consumable not credited: paidShort=%+v consumed=%v", got.PaidShort, got.AppStore.Consumed)
+	}
+}
+
 // The webhook and the app's verify call can deliver the same consumable
 // transaction concurrently; exactly one apply may go through (#460: the
 // check-then-apply split recorded one sandbox transaction twice).

@@ -137,7 +137,11 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 	ren := s.decodeAppleRenewal(n.Data.SignedRenewalInfo)
 	s.appleAccts.link(email, tx.AppAccountToken, tx.OriginalTransactionID)
 	switch n.NotificationType {
-	case "SUBSCRIBED", "DID_RENEW", "OFFER_REDEEMED", "RENEWAL_EXTENDED", "RENEWAL_EXTENDED_AT_CHEAPER_PRICE":
+	case "SUBSCRIBED", "DID_RENEW", "OFFER_REDEEMED", "RENEWAL_EXTENDED", "RENEWAL_EXTENDED_AT_CHEAPER_PRICE",
+		"ONE_TIME_CHARGE":
+		// ONE_TIME_CHARGE is what Apple sends for a consumable (the short-domain
+		// products); it was unhandled, so a purchase only ever landed through the
+		// app's /verify call and a webhook-only delivery was dropped on the floor.
 		if strings.HasPrefix(target, "short-domain-") {
 			return s.applyAppleConsumable(email, target, tx)
 		}
