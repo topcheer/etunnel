@@ -101,19 +101,29 @@ Everything runs against the live service at t.etun.uk.
 
 ## Screenshots
 
-Home, Store and Account at 1320 x 2868 (iPhone 6.9"), shot by
+Five at 1320 x 2868 (iPhone 6.9"), shot by
 `etunnelUITests/StoreScreenshotTests.swift` against `scripts/mock-api.py` so
-the signed-in email is the demo account and not a personal address. The
-Tunnels tab is not in the set: shot against the mock it prints the mock host
-(`127.0.0.1`) under the custom subdomains, and a real account has no tunnel
-to show until one is started.
+the signed-in email is the demo account and not a personal address:
+
+1. Welcome - the logged-out home (`SCREENSHOT_SIGNED_OUT=1`; the mock answers
+   401 so the app signs out).
+2. Home - Starter plan, renews date, limits incl. the purchased 3-character
+   short-subdomain entitlement.
+3. Tunnels - a custom subdomain, the add field, the entitlement card.
+4. Store - plans and the three short-subdomain rows with the length wording.
+5. Account - plan, entitlement, limits, API key.
+
+The mock sets the demo state through `POST /__mock/config` (tier starter,
+`paidShort` {len 3}, a subscription) plus `POST /api/me/domain api`.
 
 ## Submission checklist
 
 Set through the App Store Connect API on 2026-12-07: age rating 4+, name,
 subtitle, description, keywords, promotional text, support and marketing URL,
 privacy policy URL, categories, copyright, price (Free), availability (175
-territories), review notes, screenshots, build 5 selected.
+territories), review notes, five screenshots (re-shot 2026-12-07 after the
+home redesign), build 6 selected (home redesign + short-subdomain entitlement
+UI; supersedes build 5).
 
 Left for the account holder in App Store Connect (no public API for them):
 
