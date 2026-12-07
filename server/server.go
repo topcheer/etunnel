@@ -132,7 +132,6 @@ func New(cfg Config) (*Server, error) {
 	if s.apns != nil {
 		s.logf("apns: push relay enabled (topic %s)", s.apns.cfg.Topic)
 	}
-	s.logShortDomainStock()
 	s.clientVersion = newClientVersionPolicy(cfg.ClientVersionLag, cfg.ClientDownloadURL)
 	// Offline geolocation for Telegram pushes. A configured but unusable xdb
 	// fails startup loudly rather than silently dropping the feature.

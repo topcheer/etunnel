@@ -85,6 +85,13 @@ func TestPgAccountStoreLive(t *testing.T) {
 	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 2 {
 		t.Fatalf("stock-gated grant not reloaded from pg: %+v", got.PaidShort)
 	}
+	// The inventory must be read from the FINAL store: applyCluster swaps the
+	// JSON store for Postgres after NewServer already ran.
+	srv := obsTestServer(t, nil)
+	srv.applyCluster(ctx, &ClusterConfig{Store: s, Counter: newMemCounter()}, nil)
+	if got := srv.shortDomainStockViews()["2"]; got.Total != shortDomainSupply(2) || got.Remaining != shortDomainSupply(2)-1 {
+		t.Fatalf("inventory after applyCluster = %+v, want %d/%d", got, shortDomainSupply(2)-1, shortDomainSupply(2))
+	}
 	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = nil }) {
 		t.Fatal("mutate paid_short nil")
 	}

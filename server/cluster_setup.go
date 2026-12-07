@@ -98,6 +98,9 @@ func (s *Server) applyCluster(ctx context.Context, cc *ClusterConfig, closers []
 	}
 	s.counter = cc.Counter
 	s.router = cc.Router
+	// The inventory is only real once the account store is the final one:
+	// in Postgres mode NewServer still sees the (empty) JSON store here.
+	s.logShortDomainStock()
 	go func() {
 		<-ctx.Done()
 		for _, c := range closers {
