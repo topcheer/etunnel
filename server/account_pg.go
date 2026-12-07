@@ -527,6 +527,35 @@ func (s *pgAccountStore) TryClaimDomain(email, dom string, mayClaim func(*Accoun
 	return true
 }
 
+// ShortStock counts the short-domain units taken per length under the lock.
+func (s *pgAccountStore) ShortStock(now time.Time) map[int]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return shortStockTaken(s.byKey, now)
+}
+
+// MutateShortStock mirrors the JSON store: the stock count and fn run under
+// one lock; the write-through to Postgres follows, with its error reported.
+func (s *pgAccountStore) MutateShortStock(email string, n int, fn func(a *Account, remaining int) bool) (bool, error) {
+	s.mu.Lock()
+	a, ok := s.byMail[email]
+	if !ok {
+		s.mu.Unlock()
+		return false, nil
+	}
+	if !fn(a, shortDomainSupply(n)-shortStockTaken(s.byKey, time.Now())[n]) {
+		s.mu.Unlock()
+		return true, nil // found; fn refused (sold out or already applied)
+	}
+	s.mu.Unlock()
+	// #199: same as mutate - never swallow the persistence failure.
+	if err := s.upsert(context.Background(), a); err != nil {
+		log.Printf("accounts: pg upsert %s failed after short-domain grant (state may be lost on next poll): %v", a.Email, err)
+		return true, err
+	}
+	return true, nil
+}
+
 // List returns a value snapshot (#356 - see AccountStore.List).
 func (s *pgAccountStore) List() []Account {
 	s.mu.RLock()

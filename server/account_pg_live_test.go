@@ -57,14 +57,33 @@ func TestPgAccountStoreLive(t *testing.T) {
 	// the next 5s poll (customer paid, got nothing), and a revoke that is not
 	// written resurrects a refunded entitlement.
 	shortExp := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Microsecond)
-	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: shortExp} }) {
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: shortExp, Name: "dev"} }) {
 		t.Fatal("mutate paid_short")
 	}
 	if err := s.loadAll(ctx); err != nil {
 		t.Fatalf("loadAll: %v", err)
 	}
-	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 || !got.PaidShort.ExpiresAt.Equal(shortExp) {
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 || !got.PaidShort.ExpiresAt.Equal(shortExp) || got.PaidShort.Name != "dev" {
 		t.Fatalf("PaidShort not reloaded from pg: %+v", got.PaidShort)
+	}
+	// The stock-gated grant (the path every purchase takes) writes through the
+	// same upsert and counts its reservation under the store lock.
+	takenBefore := s.ShortStock(time.Now())[2]
+	found, err := s.MutateShortStock("pgtest-a@x.com", 2, func(x *Account, remaining int) bool {
+		x.PaidShort = &ShortDomain{Len: 2, ExpiresAt: shortExp}
+		return true
+	})
+	if !found || err != nil {
+		t.Fatalf("MutateShortStock: found=%v err=%v", found, err)
+	}
+	if got := s.ShortStock(time.Now())[2]; got != takenBefore+1 {
+		t.Fatalf("reservation not counted: 2-char taken %d, want %d", got, takenBefore+1)
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll grant: %v", err)
+	}
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 2 {
+		t.Fatalf("stock-gated grant not reloaded from pg: %+v", got.PaidShort)
 	}
 	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = nil }) {
 		t.Fatal("mutate paid_short nil")

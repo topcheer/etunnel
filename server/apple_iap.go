@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -212,14 +213,20 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 }
 
 // applyAppleConsumable applies a one-shot consumable (short subdomain
-// entitlement) at most once per transactionId.
+// entitlement: one name of the product's length) at most once per
+// transactionId.
 //
-// The consumed check, the grant and the marker are ONE critical section.
-// Apple's SUBSCRIBED webhook and the app's /verify call carry the same
-// transaction within milliseconds of each other; the old check-then-apply
-// split let both pass the check before either wrote the marker, so the
-// entitlement was granted twice and the transaction id recorded twice
-// (seen live: one sandbox transaction twice in `consumed`).
+// The consumed check, the stock check, the grant and the marker are ONE
+// critical section. Apple's ONE_TIME_CHARGE webhook and the app's /verify
+// call carry the same transaction within milliseconds of each other; the
+// old check-then-apply split let both pass the check before either wrote
+// the marker, so the entitlement was granted twice and the transaction id
+// recorded twice (seen live: one sandbox transaction twice in `consumed`).
+//
+// When every name of the length is taken the purchase is left UNCONSUMED
+// and errShortDomainSoldOut is returned: the webhook answers 5xx so Apple
+// re-sends the notification, and the app keeps the transaction unfinished
+// and re-sends it - it is applied as soon as a name is released.
 func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction) error {
 	if tx.RevocationDate != 0 {
 		return nil
@@ -228,19 +235,25 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 	if n == 0 {
 		return fmt.Errorf("invalid short-domain product %q", product)
 	}
-	already := false
-	found, err := s.accounts.mutate(email, func(a *Account) {
+	already, soldOut := false, false
+	now := time.Now()
+	found, err := s.accounts.MutateShortStock(email, n, func(a *Account, remaining int) bool {
 		l := appleLink(a)
 		if sliceContains(l.Consumed, tx.TransactionID) {
 			already = true
-			return
+			return false
 		}
-		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: time.Now().Add(subscriptionPeriod)}
+		if !shortStockFits(a, n, remaining, now) {
+			soldOut = true
+			return false
+		}
+		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: now.Add(subscriptionPeriod)}
 		l.Consumed = append(l.Consumed, tx.TransactionID)
 		if len(l.Consumed) > 50 {
 			l.Consumed = l.Consumed[len(l.Consumed)-50:]
 		}
 		l.AppAccountToken, l.OriginalTransactionID, l.Environment = tx.AppAccountToken, tx.OriginalTransactionID, tx.Environment
+		return true
 	})
 	switch {
 	case !found:
@@ -252,9 +265,11 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 	case already:
 		s.logf("appstore: consumable tx %s already applied for %s", tx.TransactionID, email)
 		return nil
+	case soldOut:
+		return fmt.Errorf("%w: tx %s (%d characters) for %s", errShortDomainSoldOut, tx.TransactionID, n, email)
 	}
 	s.logf("billing: apple %s redeemed %s (tx %s)", email, product, tx.TransactionID)
-	s.notifyUserAsync(email, "subscription", "Purchase complete", "Your short subdomain entitlement is active.", nil)
+	s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %d-character subdomain purchase is active. Pick the name under Tunnels.", n), nil)
 	return nil
 }
 
@@ -384,6 +399,16 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 		resp["status"] = "revoked"
 	case strings.HasPrefix(target, "short-domain-"):
 		if err := s.applyAppleConsumable(acct.Email, target, tx); err != nil {
+			if errors.Is(err, errShortDomainSoldOut) {
+				// Not consumed: the app keeps the transaction unfinished and the
+				// next sync re-sends it, so it lands once a name is released.
+				s.logf("appstore: sold out for %s: %v", acct.Email, err)
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": "sold out: every subdomain of this length is taken. Your purchase is kept and applied as soon as a name is released.",
+					"code":  "short_domain_sold_out",
+				})
+				return
+			}
 			s.logf("appstore: consumable for %s: %v", acct.Email, err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not apply purchase"})
 			return

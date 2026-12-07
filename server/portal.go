@@ -588,7 +588,15 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 		return
 	}
 	if remove {
-		s.accounts.Mutate(acct.Email, func(a *Account) { a.Domains = removeStr(a.Domains, dom) })
+		s.accounts.Mutate(acct.Email, func(a *Account) {
+			a.Domains = removeStr(a.Domains, dom)
+			// The purchase covered exactly that name: removing it frees the
+			// entitlement for a replacement (a fresh struct - snapshots may
+			// still hold the old pointer).
+			if ps := a.PaidShort; ps != nil && ps.Name == dom {
+				a.PaidShort = &ShortDomain{Len: ps.Len, ExpiresAt: ps.ExpiresAt}
+			}
+		})
 		writeJSON(w, http.StatusOK, map[string]string{"message": "removed " + dom})
 		return
 	}
@@ -598,12 +606,8 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	}
 	// Premium short subdomains (1-3 chars) need a purchased entitlement;
 	// Free accounts can buy one without a paid tier.
-	if price, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
-		writeJSON(w, http.StatusPaymentRequired, map[string]any{
-			"error":       "premium subdomain: purchase required",
-			"product":     shortDomainProductID(dom),
-			"price_cents": price,
-		})
+	if _, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
+		writePremiumRequired(w, dom)
 		return
 	}
 	// Atomic claim (#101): uniqueness + tier/entitlement gate + append in
@@ -611,20 +615,47 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	// concurrent Mutates and let two accounts register the same name.
 	now := time.Now()
 	claimed := s.accounts.TryClaimDomain(acct.Email, dom, func(a *Account) bool {
-		if _, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(a, dom, now) {
-			return false // premium short name without a live entitlement
+		if _, isShort := shortDomainPriceCents(dom, false); isShort {
+			if !accountMayUseShortDomain(a, dom, now) {
+				return false // premium short name without a live, unused entitlement
+			}
+			// One purchase, one name: the claim records the name on the
+			// entitlement in the SAME critical section as the append, so a
+			// concurrent second claim cannot reuse it (a fresh struct -
+			// snapshots may still hold the old pointer).
+			if ps := a.PaidShort; ps.Name == "" {
+				a.PaidShort = &ShortDomain{Len: ps.Len, ExpiresAt: ps.ExpiresAt, Name: dom}
+			}
+			return true
 		}
-		return len(a.Domains) < tier.CustomDomains || accountMayUseShortDomain(a, dom, now)
+		return len(a.Domains) < tier.CustomDomains
 	})
 	if !claimed {
 		if s.subdomainTakenBy(acct.Email, dom) {
 			http.Error(w, `{"error":"subdomain already taken by another account"}`, http.StatusConflict)
 			return
 		}
+		// A claim that lost the race for the entitlement's one name (another
+		// add registered it first) is a purchase question, not a quota one.
+		if _, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, now) {
+			writePremiumRequired(w, dom)
+			return
+		}
 		http.Error(w, `{"error":"tier domain limit reached (upgrade for more)"}`, http.StatusForbidden)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "domain " + dom + " added"})
+}
+
+// writePremiumRequired answers 402 for a premium short name the account holds
+// no unused entitlement for: the body names the product that unlocks it.
+func writePremiumRequired(w http.ResponseWriter, dom string) {
+	price, _ := shortDomainPriceCents(dom, false)
+	writeJSON(w, http.StatusPaymentRequired, map[string]any{
+		"error":       "premium subdomain: purchase required",
+		"product":     shortDomainProductID(dom),
+		"price_cents": price,
+	})
 }
 
 // shortDomainPriceCents prices premium short subdomains (1-3 chars), one
@@ -668,14 +699,21 @@ func shortDomainSKUCents(product string, crypto bool) (int64, bool) {
 	return 0, false
 }
 
-// accountMayUseShortDomain reports whether the account may use a premium
-// short subdomain: it holds a PaidShort entitlement whose expiry covers now.
-// (PaidShort outlives a paid tier to the end of its period; a Free account
-// can buy a short domain without a subscription.)
+// accountMayUseShortDomain reports whether the account may register the
+// premium short subdomain dom: it holds a PaidShort entitlement of that
+// exact length, still running, whose one name is not spent yet. (PaidShort
+// outlives a paid tier to the end of its period; a Free account can buy a
+// short domain without a subscription.)
 func accountMayUseShortDomain(a *Account, dom string, now time.Time) bool {
+	ps := a.PaidShort
 	// exact length: buying "short-domain-2" unlocks 2-char names only -
 	// a $2 entitlement must not grant the $3 single-character tier.
-	return a != nil && a.PaidShort != nil && len(dom) == a.PaidShort.Len && now.Before(a.PaidShort.ExpiresAt)
+	if ps == nil || len(dom) != ps.Len || !now.Before(ps.ExpiresAt) {
+		return false
+	}
+	// One purchase, one name: an entitlement that already registered its
+	// name does not unlock a second (remove the name to free it).
+	return ps.Name == "" || ps.Name == dom
 }
 
 // subdomainTakenBy reports whether dom is registered on an account other

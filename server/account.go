@@ -42,13 +42,28 @@ type accountBackend interface {
 	mutate(email string, fn func(*Account)) (bool, error)
 	List() []Account
 	PruneInactive(olderThan time.Duration, now time.Time) int
+	// ShortStock counts, under the store lock, the short-domain units already
+	// taken per name length (1-3): registered names plus live entitlements
+	// whose name is not picked yet (a paid reservation).
+	ShortStock(now time.Time) map[int]int
+	// MutateShortStock is mutate for a short-domain grant of length n: fn
+	// runs under the same lock as the stock count, with the units of that
+	// length still free, so it can refuse atomically when n is sold out. fn
+	// returns false to leave the account unchanged (found stays true).
+	MutateShortStock(email string, n int, fn func(a *Account, remaining int) bool) (bool, error)
 }
 
 // ShortDomain is the purchased entitlement to register premium short
-// subdomains (1-3 characters). Len is the maximum name length covered.
+// subdomains (1-3 characters). Len is the name length covered.
 type ShortDomain struct {
 	Len       int       `json:"len"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// Name is the subdomain registered under this purchase; empty until the
+	// buyer picks one. One purchase covers exactly ONE name of Len
+	// characters - the supply is finite (short_domain_stock.go) - so a used
+	// entitlement does not unlock a second name. Removing the name frees the
+	// entitlement for a replacement.
+	Name string `json:"name,omitempty"`
 }
 
 // Account is a registered (paid-plan) identity identified by API key.
@@ -425,6 +440,32 @@ func (s *AccountStore) List() []Account {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.Before(out[j].Created) })
 	return out
+}
+
+// ShortStock counts the short-domain units taken per length under the lock.
+func (s *AccountStore) ShortStock(now time.Time) map[int]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return shortStockTaken(s.byKey, now)
+}
+
+// MutateShortStock is mutate for a short-domain grant: fn sees how many units
+// of length n are still free and runs under the same lock as that count, so
+// two buyers cannot both take the last name.
+func (s *AccountStore) MutateShortStock(email string, n int, fn func(a *Account, remaining int) bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.byMail[email]
+	if !ok {
+		return false, nil
+	}
+	if !fn(a, shortDomainSupply(n)-shortStockTaken(s.byKey, time.Now())[n]) {
+		return true, nil // found; fn refused (sold out or already applied)
+	}
+	if err := s.saveLocked(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // ExpiredPaid returns emails of paid accounts whose subscription lapsed.

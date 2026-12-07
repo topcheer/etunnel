@@ -317,6 +317,14 @@ func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"login required before subscribing (see /login)"}`, http.StatusUnauthorized)
 		return
 	}
+	if isShort {
+		// Finite supply: never start a checkout for a length whose every
+		// name is taken - the buyer would pay for nothing.
+		if n := shortDomainLen(req.Tier); n == 0 || s.shortDomainRemaining(n) <= 0 {
+			http.Error(w, `{"error":"sold out: every subdomain of this length is taken"}`, http.StatusConflict)
+			return
+		}
+	}
 	cents, _ := s.tierPriceCents(req.Tier)
 	if isShort {
 		cents = shortCents
@@ -514,8 +522,11 @@ func shortDomainLen(product string) int {
 }
 
 // activateShortDomain grants the premium short-subdomain entitlement for
-// one subscription period. A Free account can buy one without a tier, so
-// the account is created on demand.
+// one subscription period - exactly one name of that length (ShortDomain.Name).
+// A Free account can buy one without a tier, so the account is created on
+// demand. The grant is stock-gated: it fails with errShortDomainSoldOut when
+// every name of the length is taken, which the payment webhook answers 5xx so
+// the provider retries once a name is released.
 func (s *Server) activateShortDomain(email, product string) (string, error) {
 	n := shortDomainLen(product)
 	if n == 0 {
@@ -524,16 +535,31 @@ func (s *Server) activateShortDomain(email, product string) (string, error) {
 	expires := time.Now().Add(subscriptionPeriod)
 	acct, ok := s.accounts.LookupEmail(email)
 	if !ok {
+		// Sold out before there is an account: do not create an empty one for
+		// a purchase that cannot be honoured (the atomic check follows below).
+		if s.shortDomainRemaining(n) <= 0 {
+			return "", fmt.Errorf("%w: %s (%s)", errShortDomainSoldOut, email, product)
+		}
 		var err error
 		acct, err = s.accounts.Create(email, "free")
 		if err != nil {
 			return "", err
 		}
 	}
-	if _, perr := s.accounts.mutate(email, func(a *Account) {
+	now, soldOut := time.Now(), false
+	_, perr := s.accounts.MutateShortStock(email, n, func(a *Account, remaining int) bool {
+		if !shortStockFits(a, n, remaining, now) {
+			soldOut = true
+			return false
+		}
 		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: expires}
-	}); perr != nil {
+		return true
+	})
+	if perr != nil {
 		return "", fmt.Errorf("persist short domain for %q: %w", email, perr)
+	}
+	if soldOut {
+		return "", fmt.Errorf("%w: %s (%s)", errShortDomainSoldOut, email, product)
 	}
 	s.notifyPayment(email, product)
 	return acct.APIKey, nil

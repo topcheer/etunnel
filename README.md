@@ -323,7 +323,7 @@ rules: [PROTOCOL.md](PROTOCOL.md#1-handshake).
 | any other base-domain path | 404 (noindex) - the landing is no longer served for unknown paths |
 | `GET /me/domain-check?d=<sub>` | subdomain availability probe for the `/me` page (session); custom subdomains are 1-63 chars, cross-account duplicates rejected |
 | `POST /me/<action>`, `POST /auth/passkey/remove` | account state changes (`reset`/`close`/`cancel`/`domain`, passkey removal; session). Same-origin enforced (#293): the browser `Origin` or `Referer` must be the portal base domain (tunnel-subdomain origins are rejected), the body must be `application/json`, and a request with neither header is refused |
-| `POST /api/billing/checkout` | tier checkout, or premium short subdomains (`tier: "short-domain-1/2/3"`, one-time $3/$2/$1 per 30-day period; crypto floors at $2; Free accounts may buy) |
+| `POST /api/billing/checkout` | tier checkout, or premium short subdomains (`tier: "short-domain-1/2/3"`, one-time $3/$2/$1 per 30-day period; crypto floors at $2; Free accounts may buy). The supply is finite - 36 one-, 1,296 two- and 47,952 three-character names exist - and one purchase registers exactly one name; a sold-out length answers 409 `sold out` here and at activation |
 | `/webhooks/stripe`, `/webhooks/paypal`, `/webhooks/nowpayments` | payment provider callbacks (crypto IPN) |
 | `127.0.0.1:9090/stats` | live tunnels, uptime, byte counters, billing status |
 | `127.0.0.1:9090/admin/accounts` | account management (`X-Admin-Token`) |

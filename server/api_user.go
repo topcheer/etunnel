@@ -124,17 +124,20 @@ func (s *Server) apiMe(w http.ResponseWriter, r *http.Request, acct Account) {
 		sub = meSubscription{Source: "web", ExpiresAt: acct.ExpiresAt}
 	}
 	resp := map[string]any{
-		"email":         acct.Email,
-		"name":          acct.Name,
-		"provider":      acct.Provider,
-		"tier":          acct.Tier,
-		"created":       acct.Created,
-		"expiresAt":     acct.ExpiresAt,
-		"lapsedAt":      acct.LapsedAt,
-		"domains":       s.domainViews(acct.Domains),
-		"paidShort":     acct.PaidShort,
-		"subscription":  sub,
-		"serverVersion": Version,
+		"email":     acct.Email,
+		"name":      acct.Name,
+		"provider":  acct.Provider,
+		"tier":      acct.Tier,
+		"created":   acct.Created,
+		"expiresAt": acct.ExpiresAt,
+		"lapsedAt":  acct.LapsedAt,
+		"domains":   s.domainViews(acct.Domains),
+		"paidShort": acct.PaidShort,
+		// Inventory of the 1-3 character names: the Store page shows what is
+		// left and stops selling a length at zero (short_domain_stock.go).
+		"shortDomainStock": s.shortDomainStockViews(),
+		"subscription":     sub,
+		"serverVersion":    Version,
 	}
 	if tier != nil {
 		resp["tierName"] = tier.Name
