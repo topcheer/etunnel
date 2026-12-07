@@ -103,10 +103,12 @@ final class StoreFlowTests: XCTestCase {
         }
     }
 
-    /// Buying Pro while Starter is active: the local StoreKit test environment
-    /// hands back the group's existing transaction (the sandbox performs a real
-    /// upgrade), so the assertion is about the app's honesty rather than the
-    /// environment: the notice names what the server actually granted.
+    /// Buying Pro while Starter is active is an upgrade: it takes effect at
+    /// once. With the levels as in App Store Connect (Pro = 1, Starter = 2) the
+    /// StoreKit environment hands back the new Pro transaction; the assertion
+    /// stays about the app's honesty - the notice names what the server
+    /// actually granted - so it also holds where an environment answers with
+    /// another transaction of the group.
     func testInGroupUpgradeNoticeMatchesGrantedProduct() async throws {
         try await configure(#"{"reset": true}"#)
         let api = APIClient(baseURL: mock)
@@ -123,6 +125,74 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertTrue(store.notice?.hasPrefix(grantedProduct.displayName) == true,
                       "\(store.notice ?? "nil") does not describe \(granted)")
         XCTAssertEqual(api.me?.tier, granted == "etunnel.pro.monthly" ? "pro" : "starter")
+    }
+
+    /// Polls until `condition` holds (the StoreKit daemon delivers a renewal
+    /// a moment after the accelerated period ends).
+    private func waitUntil(timeout: TimeInterval = 10, _ condition: () async -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return await condition()
+    }
+
+    /// Buying Starter while Pro runs is a downgrade. The StoreKit environment
+    /// (Pro = level 1, Starter = level 2, as in App Store Connect) confirms the
+    /// purchase at once but hands back the group's CURRENT transaction - the
+    /// Pro one, with its original expiry - and records Starter as the renewal
+    /// preference. The Starter transaction itself only arrives with the
+    /// renewal, through `Transaction.updates`. So nothing may switch the
+    /// account at the tap: it stays Pro until the period ends and then
+    /// changes without another tap.
+    func testDowngradeKeepsProUntilThePeriodEnds() async throws {
+        try await configure(#"{"reset": true}"#)
+        session.timeRate = .monthlyRenewalEveryThirtySeconds
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        let store = StoreManager(api: api)
+        await store.load()
+        await store.purchase(try XCTUnwrap(store.product("etunnel.pro.monthly")))
+        XCTAssertEqual(api.me?.tier, "pro")
+        let group = try XCTUnwrap(store.product("etunnel.pro.monthly")?.subscription?.subscriptionGroupID)
+        let statusBefore = try await Product.SubscriptionInfo.status(for: group).first
+        let before = try XCTUnwrap(statusBefore)
+        guard case .verified(let runningBefore) = before.transaction else {
+            return XCTFail("the subscription status is not verified")
+        }
+
+        await store.purchase(try XCTUnwrap(store.product("etunnel.starter.monthly")))
+        XCTAssertNil(store.errorMessage)
+        // The tap changed nothing yet: the account and the notice stay on Pro.
+        XCTAssertEqual(api.me?.tier, "pro")
+        XCTAssertEqual(api.me?.subscription?.productId, "etunnel.pro.monthly")
+        XCTAssertFalse(store.notice?.hasPrefix("Starter") == true, "\(store.notice ?? "nil") names a plan that is not running")
+        XCTAssertEqual(store.notice, "Pro plan active.")
+
+        // The downgrade is on record as the plan of the next period.
+        let statusAfter = try await Product.SubscriptionInfo.status(for: group).first
+        let after = try XCTUnwrap(statusAfter)
+        guard case .verified(let runningAfter) = after.transaction,
+              case .verified(let renewal) = after.renewalInfo else {
+            return XCTFail("the subscription status is not verified")
+        }
+        XCTAssertEqual(runningAfter.productID, "etunnel.pro.monthly")
+        XCTAssertEqual(runningAfter.expirationDate, runningBefore.expirationDate, "the running period was not cut short")
+        XCTAssertEqual(renewal.currentProductID, "etunnel.pro.monthly")
+        XCTAssertEqual(renewal.autoRenewPreference, "etunnel.starter.monthly")
+        XCTAssertTrue(renewal.willAutoRenew)
+
+        // At the period end the Starter transaction arrives through
+        // `Transaction.updates` and the account changes by itself.
+        let switched = await waitUntil(timeout: 50) { api.me?.tier == "starter" }
+        XCTAssertTrue(switched, "the account never changed to Starter (tier \(api.me?.tier ?? "nil"))")
+        XCTAssertEqual(api.me?.subscription?.productId, "etunnel.starter.monthly")
+        var entitlements: [String] = []
+        for await result in Transaction.currentEntitlements {
+            if case .verified(let t) = result { entitlements.append(t.productID) }
+        }
+        XCTAssertEqual(entitlements, ["etunnel.starter.monthly"])
     }
 
     /// The entitlement follows the server's PaidShort: a name it covers

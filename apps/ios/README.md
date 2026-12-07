@@ -184,9 +184,15 @@ Hosted unit tests (`etunnelTests/StoreFlowTests.swift`) drive `APIClient` and
 no purchase sheet or Apple ID is involved. Covered: rejected key / sign-in,
 product load, the 402 for a premium name, Starter purchase (appAccountToken,
 server verify, finish), consumable unlock, domain registration, a verify
-outage leaving the transaction unfinished until the next sync, and the notice
-after an in-group upgrade. Each test resets the keychain and the mock
-account (`POST /__mock/config {"reset": true}`).
+outage leaving the transaction unfinished until the next sync, the notice
+after an in-group upgrade, and a downgrade (Starter bought while Pro runs):
+the StoreKit environment - levels as in App Store Connect, Pro = 1,
+Starter = 2 - confirms the purchase at once but hands back the running Pro
+transaction and records Starter as the renewal preference, so the account
+stays Pro until the period ends and changes by itself when the Starter
+transaction arrives with its renewal. That test runs ~30 s (accelerated
+renewals). Each test resets the keychain and the mock account
+(`POST /__mock/config {"reset": true}`).
 
 `etunnelTests/AppleSignInTests.swift` covers the login itself: the token ->
 API key exchange (keychain persistence across a relaunch, the returning-user

@@ -79,7 +79,7 @@
           ],
           "displayPrice" : "9.99",
           "familyShareable" : false,
-          "groupNumber" : 2,
+          "groupNumber" : 1,
           "internalID" : "6E000000000000000000000000020002",
           "introductoryOffer" : null,
           "localizations" : [
@@ -104,7 +104,7 @@
           ],
           "displayPrice" : "2.99",
           "familyShareable" : false,
-          "groupNumber" : 1,
+          "groupNumber" : 2,
           "internalID" : "6E000000000000000000000000020001",
           "introductoryOffer" : null,
           "localizations" : [
