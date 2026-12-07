@@ -126,6 +126,135 @@ func TestAppleUpgradeIsImmediate(t *testing.T) {
 	}
 }
 
+// subscriptionNotices counts the "Subscription active" entries of the
+// account's in-app history (what notifyUser writes before pushing).
+func subscriptionNotices(t *testing.T, s *Server, email string) int {
+	t.Helper()
+	n := 0
+	for _, un := range accountOf(t, s, email).Notifications {
+		if un.Kind == "subscription" {
+			n++
+		}
+	}
+	return n
+}
+
+// settleNotices waits until the account holds want subscription notices, or
+// gives up after a moment (delivery is a goroutine).
+func settleNotices(t *testing.T, s *Server, email string, want int) int {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := subscriptionNotices(t, s, email)
+		if n >= want || time.Now().After(deadline) {
+			return n
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestAppleReappliedTransactionIsQuiet: the app re-sends the running
+// transaction at every launch, and after a downgrade tap too (StoreKit hands
+// back the group's current transaction, not a new one). The same period again
+// is not a new purchase: one purchase is announced once, a real renewal still
+// is.
+func TestAppleReappliedTransactionIsQuiet(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp := appleTestAccount(t, s, "reapply@t.test")
+	linkApple(t, s, cp.Email, appleTestAppToken)
+	s.accounts.Mutate(cp.Email, func(a *Account) {
+		a.Devices = []Device{{Token: strings.Repeat("ab", 32), Environment: "sandbox"}}
+	})
+	proEnd := time.Now().Add(20 * 24 * time.Hour).Truncate(time.Second)
+	tx := proTransaction("tx-p", "orig-p", proEnd)
+	if w := postApple(t, s, ca.notify(t, "SUBSCRIBED", notifID("n-p"), tx)); w.Code != http.StatusOK {
+		t.Fatalf("subscribe: %d", w.Code)
+	}
+	if n := settleNotices(t, s, cp.Email, 1); n != 1 {
+		t.Fatalf("the purchase was announced %d times, want 1", n)
+	}
+
+	// The app's /verify with the same transaction (Apple's webhook and the app
+	// carry one purchase within milliseconds; every launch re-sends it).
+	w := verifyApple(t, s, cp.APIKey, ca.jws(t, tx, "ES256"))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"active"`) || !strings.Contains(w.Body.String(), `"tier":"pro"`) {
+		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := subscriptionNotices(t, s, cp.Email); n != 1 {
+		t.Fatalf("the re-sent transaction was announced again: %d notices", n)
+	}
+
+	// A re-delivered webhook for the same period is quiet too.
+	if w := postApple(t, s, ca.notify(t, "DID_RENEW", notifID("n-again"), tx)); w.Code != http.StatusOK {
+		t.Fatalf("redelivered webhook: %d", w.Code)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := subscriptionNotices(t, s, cp.Email); n != 1 {
+		t.Fatalf("the re-delivered webhook was announced again: %d notices", n)
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() {
+		t.Fatalf("a re-applied period moved the account: %s until %s", got.Tier, got.ExpiresAt)
+	}
+
+	// A real renewal extends the period and is announced.
+	renewed := proTransaction("tx-p2", "orig-p", proEnd.Add(30*24*time.Hour))
+	if w := postApple(t, s, ca.notify(t, "DID_RENEW", notifID("n-renew"), renewed)); w.Code != http.StatusOK {
+		t.Fatalf("renewal: %d", w.Code)
+	}
+	if n := settleNotices(t, s, cp.Email, 2); n != 2 {
+		t.Fatalf("the renewal was not announced: %d notices", n)
+	}
+}
+
+// TestAppleDowngradeAsStoreKitDeliversIt: the sequence StoreKit produces for a
+// downgrade (observed in Apple's StoreKit Testing environment, see
+// apps/ios/etunnelTests StoreFlowTests): the purchase sheet confirms at once
+// but hands back the group's CURRENT transaction - the Pro one, with its
+// original expiry - and records Starter as the renewal preference (Apple
+// sends DID_CHANGE_RENEWAL_PREF). Starter's own transaction only arrives
+// with its first renewal, the moment Pro's period ends. The account must
+// stay Pro until then and change by itself at that point.
+func TestAppleDowngradeAsStoreKitDeliversIt(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp, proEnd := subscribePro(t, s, ca, "skdown@t.test")
+
+	// The tap: the app re-posts the running Pro transaction.
+	pro := proTransaction("tx-p", "orig-p", proEnd)
+	if w := verifyApple(t, s, cp.APIKey, ca.jws(t, pro, "ES256")); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"active"`) {
+		t.Fatalf("verify of the running transaction: %d %s", w.Code, w.Body.String())
+	}
+	// Apple's word that the next period is Starter.
+	if w := postAppleWithRenewal(t, ca, s, "DID_CHANGE_RENEWAL_PREF", notifID("n-pref"), pro,
+		appleRenewalInfo{AutoRenewProductID: appleTestStarter, AutoRenewStatus: 1}); w.Code != http.StatusOK {
+		t.Fatalf("DID_CHANGE_RENEWAL_PREF: %d", w.Code)
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore == nil || got.AppStore.PendingTier != "" {
+		t.Fatalf("the downgrade tap changed the running plan: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+
+	// Renewal day: Pro's period is over and Starter's first period starts.
+	expireNow(t, s, cp.Email)
+	st := starterTransaction("tx-s1", "orig-p", time.Now().Add(30*24*time.Hour).Truncate(time.Second))
+	if w := postApple(t, s, ca.notify(t, "DID_RENEW", notifID("n-s1"), st)); w.Code != http.StatusOK {
+		t.Fatalf("starter renewal: %d", w.Code)
+	}
+	got = accountOf(t, s, cp.Email)
+	if got.Tier != "starter" || got.ExpiresAt.Unix() != st.ExpiresDate/1000 || got.AppStore == nil || got.AppStore.PendingTier != "" || got.AppStore.ProductID != appleTestStarter {
+		t.Fatalf("the account did not become Starter at the period end: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+	// The app delivers the same new transaction a moment later: no change.
+	if w := verifyApple(t, s, cp.APIKey, ca.jws(t, st, "ES256")); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"active"`) || !strings.Contains(w.Body.String(), `"tier":"starter"`) {
+		t.Fatalf("verify of the Starter renewal: %d %s", w.Code, w.Body.String())
+	}
+	got = accountOf(t, s, cp.Email)
+	if got.Tier != "starter" || got.ExpiresAt.Unix() != st.ExpiresDate/1000 {
+		t.Fatalf("the re-sent Starter renewal moved the account: %s until %s", got.Tier, got.ExpiresAt)
+	}
+}
+
 // TestAppleLateLowerRenewalKeepsTheBetterPlan: a renewal of a lower plan
 // that arrives while a better one runs - the subscription the user moved up
 // from, retried after the upgrade, or one still running next to a plan

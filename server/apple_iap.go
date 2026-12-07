@@ -200,6 +200,7 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 	now := time.Now()
 	var curTier string
 	var curExpires time.Time
+	changed := false
 	found, err := s.accounts.mutate(email, func(a *Account) {
 		curTier, curExpires = a.Tier, a.ExpiresAt
 		if s.parkLowerPlan(a, parkedPlan{tier: tier, product: tx.ProductID, origTx: tx.OriginalTransactionID, expires: expires}, now) {
@@ -216,6 +217,7 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 		l.Environment, l.ExpiresAt = tx.Environment, expires
 		l.AutoRenew = ren == nil || ren.AutoRenewStatus == 1
 		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
+		changed = curTier != tier || !a.ExpiresAt.Equal(curExpires)
 	})
 	if !found {
 		return false, fmt.Errorf("etunnel: apple: account %q vanished during activation", email)
@@ -228,6 +230,19 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 			email, tier, curTier, curExpires.Format(time.RFC3339), tx.TransactionID)
 		s.notifyPlanChange(email, curTier, curExpires, tier)
 		return true, nil
+	}
+	if !changed {
+		// The same period again. The app re-sends the running transaction at
+		// every launch, and after a downgrade tap too: StoreKit confirms the
+		// purchase at once but hands back the group's CURRENT transaction, the
+		// one still running (the new plan's transaction arrives with its first
+		// renewal). Apple's SUBSCRIBED webhook and the app's /verify also carry
+		// one purchase within milliseconds. Seen live: one sandbox purchase
+		// "activated" seven times in three days, each with a push to the user
+		// and a payment event to the admin chat. Nothing changed, so nothing
+		// is announced.
+		s.logf("billing: apple %s already on %s until %s (tx %s)", email, tier, expires.Format(time.RFC3339), tx.TransactionID)
+		return false, nil
 	}
 	s.logf("billing: apple %s activated %s until %s (%s)", email, tier, expires.Format(time.RFC3339), tx.Environment)
 	s.notifyPayment(email, tier)
