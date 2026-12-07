@@ -47,6 +47,12 @@ type Tier struct {
 	// means unlimited. Per-IP limits cover anonymous tunnels; without this a
 	// single key could hold every subdomain (issue #10).
 	MaxTunnels int `json:"maxTunnels,omitempty"`
+	// Rank orders plans against each other: a higher rank is a better plan.
+	// It decides whether a purchase may replace the plan an account runs
+	// right now - a lower one waits until the current period ends (see
+	// applyAppleSubscription). Zero is Free or an unranked custom tier, which
+	// never counts as the better plan.
+	Rank int `json:"rank,omitempty"`
 }
 
 // TierFile is the on-disk format for custom tier definitions.
@@ -206,6 +212,7 @@ func DefaultTiers() map[string]*Tier {
 		},
 		"starter": {
 			Name:          "Starter",
+			Rank:          1,
 			TTL:           72 * time.Hour,
 			CustomDomains: 1,
 			Bandwidth:     10 * 1000 * 1000, // 10 Mbps
@@ -213,6 +220,7 @@ func DefaultTiers() map[string]*Tier {
 		},
 		"pro": {
 			Name:          "Pro",
+			Rank:          2,
 			TTL:           30 * 24 * time.Hour,
 			CustomDomains: 5,
 			Bandwidth:     10 * 1000 * 1000,

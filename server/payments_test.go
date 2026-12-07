@@ -64,16 +64,16 @@ func newBillingTestServer(t *testing.T) *Server {
 
 func TestActivateCreateAndRenew(t *testing.T) {
 	s := newBillingTestServer(t)
-	key1, err := s.activate("a@x.com", "pro")
+	key1, err := s.activate("a@x.com", "starter")
 	if err != nil || key1 == "" {
 		t.Fatalf("create: %v", err)
 	}
-	// renewal keeps the key, bumps the tier
+	// buying a better plan keeps the key and moves the account up at once
 	acct, ok := s.accounts.LookupEmail("a@x.com")
-	if !ok || acct.Tier != "pro" {
+	if !ok || acct.Tier != "starter" {
 		t.Fatalf("store state: %+v", acct)
 	}
-	key2, err := s.activate("a@x.com", "starter")
+	key2, err := s.activate("a@x.com", "pro")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +81,16 @@ func TestActivateCreateAndRenew(t *testing.T) {
 		t.Fatal("renewal must keep the same API key")
 	}
 	acct, _ = s.accounts.LookupEmail("a@x.com")
-	if acct.Tier != "starter" {
+	if acct.Tier != "pro" {
 		t.Fatalf("tier not updated: %s", acct.Tier)
+	}
+	// A lower plan bought while that one still runs waits for it instead of
+	// pulling the account down (TestWebLowerPlanWaitsForTheRunningOne).
+	if _, err := s.activate("a@x.com", "starter"); err != nil {
+		t.Fatal(err)
+	}
+	if acct, _ = s.accounts.LookupEmail("a@x.com"); acct.Tier != "pro" || acct.AppStore == nil || acct.AppStore.PendingTier != "starter" {
+		t.Fatalf("a lower plan replaced the running one: %s %+v", acct.Tier, acct.AppStore)
 	}
 	if _, err := s.activate("b@x.com", "nope"); err == nil {
 		t.Fatal("unknown tier must fail")

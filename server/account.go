@@ -124,6 +124,15 @@ type AppStoreLink struct {
 	ExpiresAt             time.Time `json:"expiresAt,omitempty"`
 	// Consumed lists consumable transaction ids already applied (one-shot).
 	Consumed []string `json:"consumed,omitempty"`
+	// PendingTier is a lower plan that arrived while a better one was still
+	// running - a downgrade Apple starts at the next renewal, a late renewal
+	// of another subscription, or a web plan bought next to an App Store one.
+	// It becomes the account's tier when the better plan's period ends
+	// instead of Free. Empty = none.
+	PendingTier                  string    `json:"pendingTier,omitempty"`
+	PendingProductID             string    `json:"pendingProductId,omitempty"`
+	PendingExpiresAt             time.Time `json:"pendingExpiresAt,omitzero"`
+	PendingOriginalTransactionID string    `json:"pendingOriginalTransactionId,omitempty"`
 }
 
 // Device is one registered APNs device (push notifications).

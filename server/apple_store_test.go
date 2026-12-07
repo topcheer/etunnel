@@ -109,6 +109,7 @@ func (ca *appleTestCA) notify(t *testing.T, typ, uuid string, tx appleTransactio
 const (
 	appleTestBundle    = "dev.ggcode.etunnel"
 	appleTestPro       = "dev.ggcode.etunnel.pro"
+	appleTestStarter   = "dev.ggcode.etunnel.starter"
 	appleTestShort     = "dev.ggcode.etunnel.short1"
 	appleTestAppToken  = "11111111-1111-4111-8111-111111111111"
 	appleTestAppToken2 = "22222222-2222-4222-8222-222222222222"
@@ -120,7 +121,7 @@ func appleTestServer(t *testing.T) (*Server, *appleTestCA) {
 	ca := newAppleTestCA(t)
 	s.appleIAP = appleIAPConfig{
 		BundleID:      appleTestBundle,
-		Products:      map[string]string{appleTestPro: "pro", appleTestShort: "short-domain-1"},
+		Products:      map[string]string{appleTestPro: "pro", appleTestStarter: "starter", appleTestShort: "short-domain-1"},
 		SandboxEmails: map[string]bool{"sandbox@t.test": true},
 		Roots:         ca.roots,
 	}

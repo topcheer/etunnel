@@ -172,6 +172,11 @@ func (x *appleAccountIndex) rebuild(list []Account) {
 		if l.OriginalTransactionID != "" {
 			byOrig[l.OriginalTransactionID] = list[i].Email
 		}
+		// A notification for the parked plan (with no appAccountToken on it)
+		// must still find the account after a restart.
+		if l.PendingOriginalTransactionID != "" {
+			byOrig[l.PendingOriginalTransactionID] = list[i].Email
+		}
 	}
 	x.mu.Lock()
 	x.byToken, x.byOrigTx = byToken, byOrig

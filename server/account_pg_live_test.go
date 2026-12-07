@@ -66,6 +66,22 @@ func TestPgAccountStoreLive(t *testing.T) {
 	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 || !got.PaidShort.ExpiresAt.Equal(shortExp) || got.PaidShort.Name != "dev" {
 		t.Fatalf("PaidShort not reloaded from pg: %+v", got.PaidShort)
 	}
+	// The plan parked behind a running one lives in the same JSONB link: it
+	// must survive the poll's reload too, or the downgrade is forgotten on
+	// the next 5s tick and the account lands on Free instead.
+	pendExp := shortExp.Add(30 * 24 * time.Hour)
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) {
+		l := appleLink(x)
+		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "starter", "dev.starter", pendExp, "orig-s"
+	}) {
+		t.Fatal("mutate pending plan")
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll pending: %v", err)
+	}
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.AppStore == nil || got.AppStore.PendingTier != "starter" || got.AppStore.PendingProductID != "dev.starter" || !got.AppStore.PendingExpiresAt.Equal(pendExp) || got.AppStore.PendingOriginalTransactionID != "orig-s" {
+		t.Fatalf("pending plan not reloaded from pg: %+v", got.AppStore)
+	}
 	// The stock-gated grant (the path every purchase takes) writes through the
 	// same upsert and counts its reservation under the store lock.
 	takenBefore := s.ShortStock(time.Now())[2]

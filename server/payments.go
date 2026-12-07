@@ -479,7 +479,19 @@ func (s *Server) activate(email, tier string) (string, error) {
 		// provider "done" and stop it retrying, and the customer would lose the
 		// tier on the next restart. The old code additionally called
 		// saveLockedSafe() and discarded its error — a second, pointless write.
+		var parked bool
+		var curTier string
+		var curExpires time.Time
+		now := time.Now()
 		found, perr := s.accounts.mutate(email, func(a *Account) {
+			curTier, curExpires = a.Tier, a.ExpiresAt
+			// A lower plan bought while a better one still runs (a web plan
+			// next to an App Store subscription) starts when that one ends,
+			// the way Apple itself handles a downgrade.
+			if s.parkLowerPlan(a, parkedPlan{tier: tier, expires: expires}, now) {
+				parked = true
+				return
+			}
 			a.Tier = tier
 			a.ExpiresAt = expires // every successful payment renews the period
 		})
@@ -488,6 +500,10 @@ func (s *Server) activate(email, tier string) (string, error) {
 		}
 		if perr != nil {
 			return "", fmt.Errorf("persist tier for %q: %w", email, perr)
+		}
+		if parked {
+			s.logf("billing: %s bought %s behind %s (runs until %s) - it starts at its end", email, tier, curTier, curExpires.Format(time.RFC3339))
+			s.notifyPlanChange(email, curTier, curExpires, tier)
 		}
 		s.notifyPayment(email, tier)
 		return acct.APIKey, nil
@@ -503,6 +519,30 @@ func (s *Server) activate(email, tier string) (string, error) {
 	}
 	s.notifyPayment(email, tier)
 	return acct.APIKey, nil
+}
+
+// rollbackWebPayment ends the plan a refunded or charged-back web payment
+// bought and kicks the account's tunnels. The payment may have bought the
+// plan parked behind a better, still running one (an App Store
+// subscription): then only the parked plan goes and nothing is kicked.
+func (s *Server) rollbackWebPayment(email string) {
+	var key string
+	parked := false
+	s.accounts.Mutate(email, func(a *Account) {
+		key = a.APIKey
+		if l := a.AppStore; l != nil && l.PendingTier != "" && l.PendingOriginalTransactionID == "" {
+			parked = true
+			l.PendingTier, l.PendingProductID, l.PendingExpiresAt = "", "", time.Time{}
+		}
+	})
+	if parked {
+		s.logf("billing: %s: web refund of the plan parked behind the current one - the current plan is kept", email)
+		return
+	}
+	if !s.accounts.DowngradeToFree(email) {
+		return
+	}
+	s.kickSessionsByAccount(key, "entitlement revoked (refund/chargeback)")
 }
 
 // shortDomainLen maps a short-domain product id to the name length it
@@ -904,10 +944,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		case paymentEventSeen("stripe:" + ev.ID):
 			s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
 		default:
-			if a, ok := s.accounts.LookupEmail(email); ok {
-				s.kickSessionsByAccount(a.APIKey, "entitlement revoked (refund/chargeback)")
-			}
-			s.accounts.DowngradeToFree(email)
+			s.rollbackWebPayment(email)
 			s.revokeShortDomainEntitlement(email)
 			markPaymentEvent("stripe:" + ev.ID)
 			s.logf("billing: stripe %s - %s rolled back to free", ev.Type, email)
@@ -1220,11 +1257,8 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 			s.logf("billing: paypal %s (%s) could not be attributed to an account; no rollback", ev.EventType, ev.ID)
 			break
 		}
-		s.accounts.DowngradeToFree(email)
+		s.rollbackWebPayment(email)
 		s.revokeShortDomainEntitlement(email)
-		if a, ok := s.accounts.LookupEmail(email); ok {
-			s.kickSessionsByAccount(a.APIKey, "entitlement revoked (refund/chargeback)")
-		}
 		markPaymentEvent("paypal:" + ev.ID)
 		s.logf("billing: paypal %s - %s rolled back to free", ev.EventType, email)
 	}
@@ -1472,10 +1506,7 @@ func (s *Server) handleNowPaymentsIPN(w http.ResponseWriter, r *http.Request) {
 		}
 		// task-46 (#350/#351) session-kick cascade lands separately; this
 		// base aligns with the Stripe rollback path (store + entitlement).
-		if a, ok := s.accounts.LookupEmail(email); ok {
-			s.kickSessionsByAccount(a.APIKey, "entitlement revoked (refund/chargeback)")
-		}
-		s.accounts.DowngradeToFree(email)
+		s.rollbackWebPayment(email)
 		s.revokeShortDomainEntitlement(email)
 		markPaymentEvent("now:" + nowPaymentID(ev))
 		s.logf("billing: nowpayments %s - %s rolled back to free", status, email)
@@ -1620,6 +1651,15 @@ func (s *Server) startTierReaper(ctx context.Context) {
 func (s *Server) reapExpiredTiers(now time.Time) int {
 	expired := s.accounts.ExpiredPaid(now)
 	for _, email := range expired {
+		if tier := s.takePendingPlan(email, now); tier != "" {
+			// The lower plan bought behind the ended one takes over; its limits
+			// differ, so live tunnels reconnect under them.
+			if a, ok := s.accounts.LookupEmail(email); ok {
+				s.kickSessionsByAccount(a.APIKey, "plan change")
+			}
+			s.logf("billing: subscription ended, %s moved to the pending %s plan", email, tier)
+			continue
+		}
 		if s.accounts.DowngradeToFree(email) {
 			// #351: the expired entitlement must stop serving - kick live
 			// tunnels so the free-tier limits re-apply on the next connect.

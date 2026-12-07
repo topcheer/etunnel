@@ -228,10 +228,13 @@ Integrate etunnel into this project to expose the local service on port <PORT> a
 | Concurrent tunnels | 2 per account (5 per IP when anonymous) | 5 | 20 |
 
 Tiers are configuration, not code: `etunneld -tiers tiers.json` maps a tier id to
-`{name, ttl, customDomains, bandwidth, maxTunnels}` (`maxTunnels: 0`
+`{name, ttl, customDomains, bandwidth, maxTunnels, rank}` (`maxTunnels: 0`
 means unlimited). `ttl` is a Go duration in nanoseconds (3h =
 `10800000000000`) and `bandwidth` is bits per second; a typo'd key aborts
-startup instead of silently lifting limits.
+startup instead of silently lifting limits. `rank` orders plans (higher is
+better; the built-in tiers are Free 0, Starter 1, Pro 2) and decides whether
+an App Store purchase may replace the plan an account runs right now: a
+lower-ranked one starts when the current period ends, a higher one at once.
 
 ## Paid plans
 

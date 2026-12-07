@@ -146,11 +146,15 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		if strings.HasPrefix(target, "short-domain-") {
 			return s.applyAppleConsumable(email, target, tx)
 		}
-		return s.applyAppleSubscription(email, target, tx, ren)
+		_, err := s.applyAppleSubscription(email, target, tx, ren)
+		return err
 	case "DID_CHANGE_RENEWAL_STATUS", "DID_CHANGE_RENEWAL_PREF", "PRICE_INCREASE_HAS_BEEN_INCREASED", "PRICE_INCREASE_HAS_BEEN_DECLINED", "GRACE_PERIOD_HAS_STARTED":
 		s.recordAppleRenewal(email, tx, ren)
 		return nil
 	case "DID_FAIL_TO_RENEW":
+		// The renewal that would have started a parked downgrade failed: it
+		// is not coming, so the account must not fall back to it later.
+		s.dropPendingPlan(email, tx.OriginalTransactionID)
 		s.notifyUserAsync(email, "billing", "Payment issue", "Apple could not renew your etunnel subscription. Update your payment method to keep your plan.", nil)
 		return nil
 	case "EXPIRED", "GRACE_PERIOD_EXPIRED":
@@ -161,7 +165,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 			s.revokeShortDomainEntitlement(email)
 			s.notifyUserAsync(email, "billing", "Purchase refunded", "Your short subdomain entitlement was refunded and released.", nil)
 		} else {
-			s.downgradeApple(email, "refunded")
+			s.refundApple(email, tx)
 		}
 		return nil
 	case "CONSUMPTION_REQUEST":
@@ -176,16 +180,32 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 // applyAppleSubscription grants the tier until Apple's expiresDate, never
 // shortening a longer entitlement the account already holds (e.g. a web
 // period bought meanwhile).
-func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction, ren *appleRenewalInfo) error {
+//
+// A lower plan that arrives while a better one is still running is not
+// applied now: it is parked as the account's pending plan and takes over
+// when the better plan's period ends (takePendingPlan). That is what Apple
+// means by a downgrade - the purchase is confirmed at once, the plan changes
+// at the next renewal - and it also covers a late or retried renewal of
+// another subscription, which says nothing about today. deferred reports
+// that the transaction was parked instead of applied.
+func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction, ren *appleRenewalInfo) (deferred bool, err error) {
 	if _, ok := s.cfg.Tiers[tier]; !ok {
-		return fmt.Errorf("etunnel: apple: product %q maps to unknown tier %q", tx.ProductID, tier)
+		return false, fmt.Errorf("etunnel: apple: product %q maps to unknown tier %q", tx.ProductID, tier)
 	}
 	expires := appleTime(tx.ExpiresDate)
 	if expires.IsZero() || time.Now().After(expires) {
 		s.logf("appstore: %s: transaction %s already expired (%s) - not granting %s", email, tx.TransactionID, expires.Format(time.RFC3339), tier)
-		return nil
+		return false, nil
 	}
+	now := time.Now()
+	var curTier string
+	var curExpires time.Time
 	found, err := s.accounts.mutate(email, func(a *Account) {
+		curTier, curExpires = a.Tier, a.ExpiresAt
+		if s.parkLowerPlan(a, parkedPlan{tier: tier, product: tx.ProductID, origTx: tx.OriginalTransactionID, expires: expires}, now) {
+			deferred = true
+			return
+		}
 		a.Tier = tier
 		if a.ExpiresAt.IsZero() || expires.After(a.ExpiresAt) {
 			a.ExpiresAt = expires
@@ -195,21 +215,24 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 		l.AppAccountToken, l.OriginalTransactionID, l.ProductID = tx.AppAccountToken, tx.OriginalTransactionID, tx.ProductID
 		l.Environment, l.ExpiresAt = tx.Environment, expires
 		l.AutoRenew = ren == nil || ren.AutoRenewStatus == 1
+		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
 	})
 	if !found {
-		return fmt.Errorf("etunnel: apple: account %q vanished during activation", email)
+		return false, fmt.Errorf("etunnel: apple: account %q vanished during activation", email)
 	}
 	if err != nil {
-		return fmt.Errorf("etunnel: apple: persist tier for %q: %w", email, err)
+		return false, fmt.Errorf("etunnel: apple: persist tier for %q: %w", email, err)
+	}
+	if deferred {
+		s.logf("billing: apple %s: %s parked behind %s (runs until %s), starts at its end (tx %s)",
+			email, tier, curTier, curExpires.Format(time.RFC3339), tx.TransactionID)
+		s.notifyPlanChange(email, curTier, curExpires, tier)
+		return true, nil
 	}
 	s.logf("billing: apple %s activated %s until %s (%s)", email, tier, expires.Format(time.RFC3339), tx.Environment)
 	s.notifyPayment(email, tier)
-	plan := tier
-	if t := s.cfg.Tiers[tier]; t != nil {
-		plan = t.Name
-	}
-	s.notifyUserAsync(email, "subscription", "Subscription active", fmt.Sprintf("%s plan active until %s.", plan, expires.Format("Jan 2, 2006")), map[string]string{"tier": tier})
-	return nil
+	s.notifyUserAsync(email, "subscription", "Subscription active", fmt.Sprintf("%s plan active until %s.", s.planLabel(tier), expires.Format("Jan 2, 2006")), map[string]string{"tier": tier})
+	return false, nil
 }
 
 // applyAppleConsumable applies a one-shot consumable (short subdomain
@@ -289,6 +312,9 @@ func (s *Server) recordAppleRenewal(email string, tx appleTransaction, ren *appl
 		expires = a.ExpiresAt
 	})
 	if wasOn && ren.AutoRenewStatus != 1 {
+		// Auto-renew off ends the subscription at its expiry: a lower plan
+		// parked behind it is never going to start.
+		s.dropPendingPlan(email, tx.OriginalTransactionID)
 		s.notifyUserAsync(email, "subscription", "Auto-renew turned off", fmt.Sprintf("Your subscription will not renew and ends on %s.", expires.Format("Jan 2, 2006")), nil)
 	}
 }
@@ -315,6 +341,12 @@ func (s *Server) expireAppleSubscription(email string, tx appleTransaction) {
 		s.logf("appstore: %s: subscription expired but the tier runs until %s (other channel) - kept", email, expires.Format(time.RFC3339))
 		return
 	}
+	// This notification and the renewal of the lower plan behind it cross
+	// in the mail; whichever arrives first must not end the account.
+	if s.takePendingPlan(email, time.Now()) != "" {
+		s.logf("billing: apple %s: subscription ended, the plan parked behind it takes over", email)
+		return
+	}
 	s.downgradeApple(email, "expired")
 }
 
@@ -326,6 +358,8 @@ func (s *Server) downgradeApple(email, why string) {
 		if a.AppStore != nil {
 			a.AppStore.ExpiresAt = time.Now()
 			a.AppStore.AutoRenew = false
+			a.AppStore.PendingTier, a.AppStore.PendingProductID = "", ""
+			a.AppStore.PendingExpiresAt, a.AppStore.PendingOriginalTransactionID = time.Time{}, ""
 		}
 	})
 	if !s.accounts.DowngradeToFree(email) {
@@ -334,6 +368,122 @@ func (s *Server) downgradeApple(email, why string) {
 	s.kickSessionsByAccount(key, "Apple subscription "+why)
 	s.logf("billing: apple %s downgraded (%s)", email, why)
 	s.notifyUserAsync(email, "subscription", "Subscription ended", "Your Apple subscription ended; tunnels now run on the Free plan.", nil)
+}
+
+// parkedPlan is a lower plan waiting behind a better one that is still
+// running.
+type parkedPlan struct {
+	tier, product, origTx string
+	expires               time.Time
+}
+
+// parkLowerPlan records p as the plan that starts when the account's current
+// period ends. It reports whether it did; a higher or an equally ranked plan,
+// or one bought after the current period ran out, is applied at once by the
+// caller.
+func (s *Server) parkLowerPlan(a *Account, p parkedPlan, now time.Time) bool {
+	if s.tierRank(p.tier) >= s.tierRank(a.Tier) || !a.ExpiresAt.After(now) {
+		return false
+	}
+	l := appleLink(a)
+	l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = p.tier, p.product, p.expires, p.origTx
+	return true
+}
+
+// notifyPlanChange tells the user that a plan they bought starts later.
+func (s *Server) notifyPlanChange(email, curTier string, curExpires time.Time, next string) {
+	s.notifyUserAsync(email, "subscription", "Plan change scheduled",
+		fmt.Sprintf("%s plan active until %s, then it changes to %s.", s.planLabel(curTier), curExpires.Format("Jan 2, 2006"), s.planLabel(next)), nil)
+}
+
+// tierRank is how good a plan is: a higher rank is a better plan, 0 is
+// Free or an unranked custom tier.
+func (s *Server) tierRank(tier string) int {
+	if t, ok := s.cfg.Tiers[tier]; ok && t != nil {
+		return t.Rank
+	}
+	return 0
+}
+
+// planLabel names a tier for messages: its configured name, else its id.
+func (s *Server) planLabel(tier string) string {
+	if t, ok := s.cfg.Tiers[tier]; ok && t != nil && t.Name != "" {
+		return t.Name
+	}
+	return tier
+}
+
+// takePendingPlan starts the plan parked behind the one that just ran out
+// instead of dropping the account to Free. It returns the tier started, ""
+// when nothing was waiting (none, expired, or no longer a configured
+// plan). The link moves to the parked subscription, so a late notification
+// for the ended plan reads as history (expireAppleSubscription).
+func (s *Server) takePendingPlan(email string, now time.Time) string {
+	var tier, product, orig string
+	var until time.Time
+	found, err := s.accounts.mutate(email, func(a *Account) {
+		l := a.AppStore
+		if l == nil || l.PendingTier == "" {
+			return
+		}
+		tier, product, orig, until = l.PendingTier, l.PendingProductID, l.PendingOriginalTransactionID, l.PendingExpiresAt
+		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
+		if _, ok := s.cfg.Tiers[tier]; !ok || tier == "free" || !until.After(now) {
+			tier = ""
+			return
+		}
+		a.Tier, a.ExpiresAt, a.LapsedAt = tier, until, time.Time{}
+		l.OriginalTransactionID, l.ProductID, l.ExpiresAt = orig, product, until
+	})
+	if !found {
+		return ""
+	}
+	if err != nil {
+		// The switch is in memory only. Report it as done: falling through
+		// to Free would take a paid plan away because a write failed.
+		s.logf("billing: %s: persist the pending %s plan: %v", email, tier, err)
+	}
+	return tier
+}
+
+// dropPendingPlan forgets the plan parked behind the current one when
+// Apple is no longer going to make that change: the current subscription
+// stopped renewing, or its renewal failed. origTx is the transaction the
+// news is about; a different subscription's news leaves the parked plan
+// alone.
+func (s *Server) dropPendingPlan(email, origTx string) {
+	s.accounts.Mutate(email, func(a *Account) {
+		l := a.AppStore
+		if l == nil || l.PendingTier == "" {
+			return
+		}
+		if origTx != "" && origTx != l.OriginalTransactionID && origTx != l.PendingOriginalTransactionID {
+			return
+		}
+		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
+	})
+}
+
+// refundApple ends the plan a refunded or revoked transaction paid for.
+// When that transaction belongs to a plan still parked behind the current
+// one, only the parked plan goes: the current plan was not refunded.
+func (s *Server) refundApple(email string, tx appleTransaction) {
+	pending := false
+	s.accounts.Mutate(email, func(a *Account) {
+		l := a.AppStore
+		if l == nil || l.PendingTier == "" || l.PendingOriginalTransactionID == "" {
+			return
+		}
+		if l.PendingOriginalTransactionID == tx.OriginalTransactionID && l.OriginalTransactionID != tx.OriginalTransactionID {
+			pending = true
+			l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
+		}
+	})
+	if pending {
+		s.logf("billing: apple %s: refund of the plan parked behind the current one - the current plan is kept", email)
+		return
+	}
+	s.downgradeApple(email, "refunded")
 }
 
 // handleAppleVerify is the client-side verification the companion app
@@ -394,7 +544,7 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(target, "short-domain-") {
 			s.revokeShortDomainEntitlement(acct.Email)
 		} else {
-			s.downgradeApple(acct.Email, "refunded")
+			s.refundApple(acct.Email, tx)
 		}
 		resp["status"] = "revoked"
 	case strings.HasPrefix(target, "short-domain-"):
@@ -417,12 +567,24 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 	case tx.ExpiresDate != 0 && appleTime(tx.ExpiresDate).Before(time.Now()):
 		resp["status"] = "expired"
 	default:
-		if err := s.applyAppleSubscription(acct.Email, target, tx, nil); err != nil {
+		deferred, err := s.applyAppleSubscription(acct.Email, target, tx, nil)
+		if err != nil {
 			s.logf("appstore: verify apply for %s: %v", acct.Email, err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not apply purchase"})
 			return
 		}
-		resp["status"], resp["tier"], resp["expiresAt"] = "active", target, appleTime(tx.ExpiresDate).UTC().Format(time.RFC3339)
+		if deferred {
+			// A downgrade: Apple confirmed the purchase, the plan changes when
+			// the current period ends. Report it as such, with the plan that
+			// is still running.
+			resp["status"], resp["tier"] = "scheduled", target
+			if cur, ok := s.accounts.LookupEmail(acct.Email); ok {
+				resp["currentTier"] = cur.Tier
+				resp["startsAt"] = cur.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+		} else {
+			resp["status"], resp["tier"], resp["expiresAt"] = "active", target, appleTime(tx.ExpiresDate).UTC().Format(time.RFC3339)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
