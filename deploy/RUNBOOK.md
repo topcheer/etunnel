@@ -127,11 +127,18 @@ systemctl restart etunneld
 | `APPLE_IAP_KEY_ID` / `APPLE_IAP_ISSUER_ID` / `APPLE_IAP_PRIVATE_KEY` | In-App Purchase 类型密钥 | **可选**的服务端交叉校验（App Store Server API）。**密钥类型必须是 "In-App Purchase"**（ASC → Users and Access → Integrations → In-App Purchase）：现有 ASC Key `8KNYUZ47F2` 对 `api.storekit.apple.com` 返回 401，不能复用。`APPLE_IAP_PRIVATE_KEY` 接受 .p8 文件路径或 PEM 内容 |
 | `APPLE_IAP_SERVER_URL` | 可选 | 覆盖默认 `https://api.storekit.itunes.apple.com`（沙盒用 `-sandbox` 域） |
 | `APNS_TEAM_ID` | `EGZFS7M525` | APNs auth key 所属 team |
-| `APNS_KEY_ID` | APNs 密钥 ID | **Keys → APNs Auth Key**（不是 Sign in with Apple 密钥：本机 `AuthKey_55W9UBLF4G.p8` 对 `api.push.apple.com` 实测 403 `InvalidProviderToken`，不可用） |
+| `APNS_KEY_ID` | APNs 密钥 ID | **Keys → APNs Auth Key**（不是 App Store Connect API 密钥：本机 `AuthKey_55W9UBLF4G.p8` / `AuthKey_8Y5P8MHY7S.p8` / `AuthKey_8KNYUZ47F2.p8` 对 `/v1/apps` 返回 200、均为 ASC API 密钥，对 `api.push.apple.com` 403 `InvalidProviderToken`，不可用） |
 | `APNS_PRIVATE_KEY` | .p8 路径或 PEM | 建议放 `/etc/etunnel/apns/`（root:root 0600），unit 以 root 运行可直接读 |
 | `APNS_TOPIC` | 默认 = `APPLE_IAP_BUNDLE_ID` | 一般无需单独设置 |
 | `APNS_ENVIRONMENT` | `production`（默认）/ `sandbox` | TestFlight 构建的推送走 production |
 
 通知历史（`/api/me/notifications`）无独立开关，始终记录；"通知开关"即 APNs 这组变量——缺 `APNS_TEAM_ID`/`APNS_KEY_ID`/`APNS_PRIVATE_KEY` 任一则中继关闭；配置了但密钥不可用会在**启动时**报错而不是静默丢推送。
+
+**密钥只能由账号持有人/ Admin 在网页创建**（ASC API 没有创建或下载密钥的端点；.p8 只能下载一次）：
+
+1. App Store Connect → 用户和访问 → 密钥 → 「+」→ 类型选「App 内购买项目」（不是 App Store Connect API 密钥，也不是 Media API）→ 下载，文件名 `SubscriptionKey_<KID>.p8`；`KID` = `APPLE_IAP_KEY_ID`，同页右上角 Issuer ID = `APPLE_IAP_ISSUER_ID`。
+2. developer.apple.com → Account → Keys → 「+」→ Apple Push Notifications service (APNs) → Continue → **APNs Auth Key** → 下载 `AuthKey_<KID>.p8`；`KID` = `APNS_KEY_ID`，`APNS_TEAM_ID` = `EGZFS7M525`。
+
+2026-12-07 本机盘点（`~/Downloads` 与 `~/.appstoreconnect/private_keys`）：上述两类密钥均无可用版本——`SubscriptionKey_N62DFZKT36` / `SubscriptionKey_X93R5FZMLP` 对 App Store Server API 返回 `Unauthenticated`（已吊销或属于其他团队），`AuthKey_D57NDZXMMB` 对 ASC / Server API / APNs 均无效。
 
 启用验收：启动日志出现 `appstore: billing enabled (bundle dev.ggcode.etunnel, N products)` 与 `apns: push relay enabled (topic dev.ggcode.etunnel)`；`POST /webhooks/appstore` 空 body 由 503 变为 400 `bad payload`。
