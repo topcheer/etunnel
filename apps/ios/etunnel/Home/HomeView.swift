@@ -56,7 +56,8 @@ struct HomeView: View {
                     LabeledContent("Tunnels", value: "\(me.tunnels?.active ?? 0) of \(limits.maxTunnels) running")
                     LabeledContent("Tunnel lifetime", value: ttlText(limits.ttlSeconds))
                     LabeledContent("Bandwidth", value: "\(limits.bandwidthMbps) Mbps")
-                    LabeledContent("Custom subdomains", value: "\(me.domains.count) of \(limits.customDomains)")
+                    // The short-subdomain purchase sits outside the plan quota.
+                    LabeledContent("Custom subdomains", value: "\(me.planDomains.count) of \(limits.customDomains)")
                     if let short = me.activePaidShort {
                         // One purchase is one name: show it once it is picked.
                         LabeledContent("Short subdomain", value: shortValue(short))

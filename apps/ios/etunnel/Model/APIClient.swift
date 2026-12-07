@@ -96,6 +96,10 @@ struct Me: Codable {
     /// Short enough to need the paid entitlement (1-3 characters).
     static func needsShortDomainEntitlement(_ name: String) -> Bool { (1...3).contains(name.count) }
 
+    /// Names outside the short-subdomain purchase: the ones that count
+    /// against the plan's custom-subdomain quota.
+    var planDomains: [DomainView] { domains.filter { !Self.needsShortDomainEntitlement($0.name) } }
+
     /// The inventory of one name length (nil on a server without it).
     func shortDomainStock(len: Int) -> ShortDomainStock? { shortDomainStock?[String(len)] }
 

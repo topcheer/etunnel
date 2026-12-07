@@ -76,7 +76,9 @@ struct TunnelsView: View {
             }
             addRow
             if let me = api.me, let limits = me.limits {
-                Text("\(me.domains.count) of \(limits.customDomains) plan subdomain\(limits.customDomains == 1 ? "" : "s") used" + suffixNote)
+                // The short-subdomain purchase sits outside the plan quota, so
+                // only the other names count against it.
+                Text("\(me.planDomains.count) of \(limits.customDomains) plan subdomain\(limits.customDomains == 1 ? "" : "s") used" + suffixNote)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -91,7 +93,7 @@ struct TunnelsView: View {
                         // One purchase covers exactly one name: either the one
                         // it registered, or the one still to pick.
                         if let name = short.registeredName {
-                            Text("\(name).\(base ?? "…") is registered under this \(short.lengthText) purchase, until \(shortDate(short)). Remove it to pick a different name of that length.")
+                            Text("\(displayName(name)) is registered under your short-subdomain purchase (\(short.lengthText)), until \(shortDate(short)). Remove it to pick a different name of that length.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -172,6 +174,11 @@ struct TunnelsView: View {
     }
 
     private var base: String? { api.subdomainBase }
+
+    /// A subdomain as the user types it - with the base when it is known.
+    private func displayName(_ name: String) -> String {
+        base.map { "\(name).\($0)" } ?? name
+    }
 
     private var suffixNote: String {
         guard let short = api.me?.activePaidShort else { return "" }
