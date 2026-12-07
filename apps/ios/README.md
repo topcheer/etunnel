@@ -45,11 +45,15 @@ update `scripts/exportOptions.plist` + `project.yml`.
 
 ## Sign in with Apple
 
-`Account/SignInView.swift` is the app's only login. Each tap generates a raw
+`Account/SignInView.swift` is the app's only login. It generates a raw
 nonce, sends Apple its SHA-256 (`request.nonce`) and posts the identity token
 plus the raw nonce to `POST /api/auth/apple`; the server verifies the token
 against Apple's JWKS and answers with the account's API key
-(`APIClient.signInWithApple`). The full name Apple delivers on the first
+(`APIClient.signInWithApple`). Overlapping authorization requests - a second
+ tap while the system sheet is still opening - share one nonce: the
+completion is not told which request it answers, and a per-request nonce
+made the server reject the first request's token with "nonce mismatch".
+The full name Apple delivers on the first
 authorization is forwarded once. `Push/PushRegistration.swift` registers the
 APNs device token with the signed-in account (`POST /api/me/devices`) and
 removes it on sign-out; alert delivery is provisional (quiet Notification

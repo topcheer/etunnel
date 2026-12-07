@@ -11,17 +11,18 @@ struct SignInView: View {
     @EnvironmentObject private var store: StoreManager
     @Environment(\.colorScheme) private var colorScheme
     @State private var busy = false
-    @State private var nonce = ""
+    @State private var session = AppleSignInSession()
 
     var body: some View {
         Form {
             Section {
                 SignInWithAppleButton(.signIn) { request in
-                    // The raw nonce is kept for the completion handler; Apple
-                    // embeds its SHA-256 in the identity token, so the server
-                    // can tell this request from a replayed token.
-                    nonce = AppleSignInNonce.make()
-                    request.nonce = AppleSignInNonce.sha256(nonce)
+                    // Apple embeds the request nonce's SHA-256 in the
+                    // identity token, so the server can tell this request
+                    // from a replayed token. Overlapping requests share one
+                    // raw nonce (AppleSignInSession): the completion is not
+                    // told which request it answers.
+                    request.nonce = AppleSignInNonce.sha256(session.start())
                     request.requestedScopes = [.fullName, .email]
                 } onCompletion: { result in
                     Task { await handle(result) }
@@ -42,6 +43,7 @@ struct SignInView: View {
     }
 
     private func handle(_ result: Result<ASAuthorization, Error>) async {
+        session.end()
         switch result {
         case .failure(let error as ASAuthorizationError) where error.code == .canceled:
             return // the user dismissed the sheet - not an error
@@ -58,7 +60,7 @@ struct SignInView: View {
             defer { busy = false }
             let name = [credential.fullName?.givenName, credential.fullName?.familyName]
                 .compactMap { $0 }.joined(separator: " ")
-            await api.signInWithApple(identityToken: token, nonce: nonce, name: name)
+            await api.signInWithApple(identityToken: token, nonce: session.raw, name: name)
             if api.isSignedIn {
                 await store.syncEntitlements(force: true)
                 PushRegistration.shared.enable()
@@ -78,5 +80,33 @@ enum AppleSignInNonce {
     /// Hex SHA-256, the form Apple puts in the identity token's `nonce` claim.
     static func sha256(_ raw: String) -> String {
         SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Nonce bookkeeping for the sign-in button. The button starts a new
+/// authorization request on every tap and a tap while the system sheet is
+/// still opening starts a second one - AuthKit fails that with -7071, but
+/// only after the app minted its nonce. The completion does not say which
+/// request it answers, so one raw nonce "for the next completion" handed
+/// the server the second request's nonce for the first request's token
+/// ("nonce mismatch", seen on a real Apple account in the simulator).
+/// Overlapping requests share a nonce instead; a fresh one is minted only
+/// once none is in flight.
+struct AppleSignInSession {
+    /// The raw nonce every request in flight hashed into `request.nonce`.
+    private(set) var raw = ""
+    /// Requests started and not yet answered (success, failure, cancel).
+    private(set) var pending = 0
+
+    mutating func start() -> String {
+        if pending == 0 {
+            raw = AppleSignInNonce.make()
+        }
+        pending += 1
+        return raw
+    }
+
+    mutating func end() {
+        pending = max(0, pending - 1)
     }
 }

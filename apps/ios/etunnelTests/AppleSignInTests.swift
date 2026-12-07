@@ -60,6 +60,31 @@ final class AppleSignInTests: XCTestCase {
         XCTAssertNotEqual(AppleSignInNonce.make(), AppleSignInNonce.make())
     }
 
+    /// A tap while the system sheet is still opening starts a second request.
+    /// Its nonce replaced the first request's, so the first request's token
+    /// was posted with the wrong raw nonce (the real server: "nonce mismatch").
+    func testOverlappingAuthorizationRequestsShareOneNonce() {
+        var session = AppleSignInSession()
+        let first = session.start()
+        XCTAssertEqual(session.start(), first, "the overlapping request reuses the first nonce")
+        XCTAssertEqual(session.pending, 2)
+
+        session.end() // the second request fails with -7071 and answers first
+        XCTAssertEqual(session.start(), first, "one request is still in flight")
+        session.end()
+        session.end()
+        XCTAssertEqual(session.pending, 0)
+
+        XCTAssertNotEqual(session.start(), first, "all requests answered: a fresh nonce")
+    }
+
+    func testEndNeverMakesThePendingCountNegative() {
+        var session = AppleSignInSession()
+        session.end()
+        XCTAssertEqual(session.pending, 0)
+        XCTAssertNotEqual(session.start(), "", "a stray end() must not disable nonce generation")
+    }
+
     func testSignInWithAppleExchangesTheTokenForTheAccountKey() async throws {
         try await reset()
         let api = APIClient(baseURL: mock)
