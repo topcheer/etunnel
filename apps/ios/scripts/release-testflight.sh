@@ -56,4 +56,5 @@ xcodebuild -exportArchive -archivePath "$ARCHIVE" \
     -authenticationKeyPath "$KEY" -authenticationKeyID "$KEY_ID" \
     -authenticationKeyIssuerID "$ISSUER"
 
-echo "== uploaded build $BUILD; poll processing with scripts/asc.py"
+echo "== uploaded build $BUILD; App Store Connect -> TestFlight shows it once processing is done"
+echo "   (API: GET /v1/builds?filter[app]=<app id>&sort=-uploadedDate -> processingState VALID)"
