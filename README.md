@@ -452,7 +452,7 @@ through the same activation path as the web channels:
 ```sh
 APPLE_IAP_BUNDLE_ID=dev.ggcode.etunnel        # enables the channel
 APPLE_IAP_PRODUCTS=<product>:pro;<product>:starter;<product>:short-domain-2
-APPLE_IAP_SANDBOX_EMAILS=you@example.com      # accounts allowed to redeem sandbox purchases
+APPLE_IAP_SANDBOX_EMAILS=you@example.com      # accounts allowed to redeem sandbox purchases; "*" = all (keep during App Review)
 APPLE_IAP_KEY_ID=<key id>                     # optional App Store Server API cross-check
 APPLE_IAP_ISSUER_ID=<issuer id>
 APPLE_IAP_PRIVATE_KEY=/path/AuthKey_<id>.p8   # In-App Purchase key (PEM or file)

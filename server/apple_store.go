@@ -30,10 +30,14 @@ var appleRootCAG3 []byte
 // APPLE_IAP_ISSUER_ID / APPLE_IAP_PRIVATE_KEY - deliberately distinct from
 // the Sign in with Apple names APPLE_KEY_ID / APPLE_PRIVATE_KEY, auth.go).
 // APPLE_IAP_SANDBOX_EMAILS lists the accounts allowed to redeem sandbox
-// purchases (App Review and developer testing); everyone else's sandbox
-// transactions are logged and ignored so a test purchase never buys a
-// real tier. The single entry "*" allows every account (internal
-// TestFlight testing only; it is reported as a startup warning).
+// purchases; everyone else's sandbox transactions are logged and ignored so
+// a test purchase never buys a real tier. The single entry "*" allows every
+// account (reported as a startup notice). Only TestFlight, App Review and
+// development-signed builds produce sandbox transactions - App Store builds
+// always send "Production" - and App Review buys in the sandbox with the
+// reviewers' own Apple Accounts, which sign in through Apple and cannot be
+// known in advance. Narrowing the list while a build is in review leaves the
+// reviewers' purchase locked; keep "*" for as long as the app is submitted.
 type appleIAPConfig struct {
 	BundleID      string
 	Products      map[string]string // product id -> tier or short-domain-N
@@ -99,7 +103,7 @@ func appleIAPFromEnv() appleIAPConfig {
 		}
 	}
 	if c.SandboxEmails["*"] {
-		c.Problems = append(c.Problems, "APPLE_IAP_SANDBOX_EMAILS=*: every account can redeem sandbox (TestFlight) purchases - remove it before the public release")
+		c.Problems = append(c.Problems, "APPLE_IAP_SANDBOX_EMAILS=*: every account can redeem sandbox (TestFlight / App Review) purchases - keep it while a build is in review; App Store purchases are unaffected")
 	}
 	return c
 }

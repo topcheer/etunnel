@@ -125,8 +125,8 @@ systemctl restart etunneld
 **当前生产状态**：IAP 通道已启用（5 个商品，启动日志 `appstore: billing enabled`，webhook 空体 400）；APNs 推送中继已启用（启动日志 `apns: push relay enabled (topic dev.ggcode.etunnel)`，密钥 `5PCM77672T`）；ASC 的 App Store Server Notifications 两个 URL 已指向 `https://t.etun.uk/webhooks/appstore`，沙盒测试通知已实收。**iOS 登录自 052c146 起只有「通过 Apple 登录」**：`POST /api/auth/apple`（验签细节见部署记录 2026-12-07 12:00），不需要额外环境变量；`APPLE_CLIENT_ID`（网页 Services ID）与 `APPLE_IAP_BUNDLE_ID`（原生 token 的 aud）两个都接受。App 会在登录后把 APNs device token 注册到 `POST /api/me/devices`，退出登录时删除。
 
 **公开上架前必须处理**：
-1. 把 `APPLE_IAP_SANDBOX_EMAILS=*` 换成具体账号或清空——`*` 让任何账号的沙盒购买都入账，只适合 TestFlight 内测期。
-2. 真机走一遍沙盒购买（TestFlight build ≥ 4 + 沙盒 Apple ID），看 `appstore:` 日志确认交叉校验与入账；同一台设备确认能收到一条 APNs 推送（登录后日志应有 `push: device registered for <email> (production)`）。
+1. **`APPLE_IAP_SANDBOX_EMAILS` 保持 `*`，送审前不要收窄。** App 审核在沙盒环境里购买（Apple："App Review evaluates your In-App Purchases in the same sandbox environment you use for testing"），审核员用他们自己的 Apple 账号「通过 Apple 登录」建号，这个账号事先不可能知道；收窄成具体账号 = 审核员买了不解锁 = 2.1 被拒。`*` 只影响沙盒交易，而沙盒交易只来自 TestFlight / 审核 / 开发签名构建，App Store 正式版走 Production、不经过这个开关——所以它可以常驻，残余风险仅是「外部 TestFlight 测试员可免费拿到付费档」，用 TestFlight 分发范围来控制。（此前写的「上架前必须改掉」是错的，2026-12-07 更正；生产二进制在下次部署前仍打印旧提示语。）
+2. 真机走一遍「通过 Apple 登录 → 沙盒购买」（TestFlight build ≥ 4，**不需要沙盒测试员账号**：TestFlight 永远是沙盒环境，购买默认记在「媒体与购买项目」里已登录的 Apple 账号上），看 `appstore:` 日志确认交叉校验与入账；同一台设备确认能收到一条 APNs 推送（登录后日志应有 `push: device registered for <email> (production)`）。
 3. 吊销无人持有 .p8 的旧 APNs key（`9Q76APP67N`、`4XLQ44CT88`），避免遗留可用凭据。
 4. App 审核用截图/说明更新为「通过 Apple 登录」流程（旧截图若展示了 API key 登录页需替换）。
 
@@ -134,7 +134,7 @@ systemctl restart etunneld
 | --- | --- | --- |
 | `APPLE_IAP_BUNDLE_ID` | `dev.ggcode.etunnel` | 与 `apps/ios/project.yml` 的 bundle 一致；同时作为 APNs 默认 topic |
 | `APPLE_IAP_PRODUCTS` | `etunnel.pro.monthly:pro;etunnel.starter.monthly:starter;etunnel.shortdomain.1:short-domain-1;etunnel.shortdomain.2:short-domain-2;etunnel.shortdomain.3:short-domain-3` | 格式 `product:target`，分号分隔；target 为 tier 名或短域 entitlement。`enabled()` 要求 **bundle id 与 products 同时非空**，只设 bundle id 不生效。商品已于 2026-12-07 由 ggops 在 ASC 建好并逐项回读核验：5 个全部 READY_TO_SUBMIT（USA 价 Starter $2.99 / Pro $9.99 / 短域 $2.99、$1.99、$0.99，各 175 个地区等价定价；审核截图已换成真实商店页 1320×2868） |
-| `APPLE_IAP_SANDBOX_EMAILS` | 逗号分隔的 **etunnel 账号**邮箱，或单独一个 `*` | 允许沙盒（TestFlight / 审核）交易入账的 etunnel 账号——按 App 内登录的账号邮箱匹配，不是 Apple 沙盒测试员的 Apple ID；空 = 不接受沙盒购买；`*` = 全部放行（56e1688 起，启动日志带告警；上架前必须改掉）。生产现值 `*` |
+| `APPLE_IAP_SANDBOX_EMAILS` | 逗号分隔的 **etunnel 账号**邮箱，或单独一个 `*` | 允许沙盒（TestFlight / 审核）交易入账的 etunnel 账号——按 App 内登录的账号邮箱匹配，不是 Apple 沙盒测试员的 Apple ID；空 = 不接受沙盒购买；`*` = 全部放行（56e1688 起，启动日志带提示）。**送审期间必须保持 `*`**（审核员用未知的 Apple 账号在沙盒里购买），见上方第 1 条。生产现值 `*` |
 | `APPLE_IAP_KEY_ID` / `APPLE_IAP_ISSUER_ID` / `APPLE_IAP_PRIVATE_KEY` | In-App Purchase 类型密钥；生产现用 `B575LKZDMD` / Issuer `69a6de7d-3567-47e3-e053-5b8c7c11a4d1` / `/etc/etunnel/apple/SubscriptionKey_B575LKZDMD.p8` | **可选**的服务端交叉校验（App Store Server API）。**密钥类型必须是 "In-App Purchase"**（ASC → Users and Access → Integrations → In-App Purchase）：ASC Key `8KNYUZ47F2` 没有 In-App Purchase 角色，对 Server API 返回 401，不能复用。`APPLE_IAP_PRIVATE_KEY` 接受 .p8 文件路径或 PEM 内容。JWT 必须是 `iss`=Issuer ID（UUID，不是 Team ID）、`aud=appstoreconnect-v1`、`bid`=bundle id（56e1688 起；缺 `bid` Apple 回空体 401）。注意：App 未上架时 **生产域** api.storekit.itunes.apple.com 对本 app 回 401，沙盒域正常——上架后自然恢复 |
 | `APPLE_IAP_SERVER_URL` | 可选 | 覆盖默认 `https://api.storekit.itunes.apple.com`（沙盒用 `-sandbox` 域） |
 | `APNS_TEAM_ID` | `EGZFS7M525` | APNs auth key 所属 team |
@@ -153,3 +153,20 @@ systemctl restart etunneld
 2026-12-07 本机盘点（`~/Downloads` 与 `~/.appstoreconnect/private_keys`，用正确 claims 实测）：`SubscriptionKey_B575LKZDMD.p8` 是用户新建的 In-App Purchase 密钥（生产在用），`SubscriptionKey_N62DFZKT36` / `SubscriptionKey_X93R5FZMLP` 同样有效（N62DFZKT36 是 burrow 生产的 Server API 密钥）；`AuthKey_55W9UBLF4G` / `AuthKey_8Y5P8MHY7S` / `AuthKey_8KNYUZ47F2` 是 ASC API 密钥，`AuthKey_D57NDZXMMB` 对 ASC / Server API / APNs 均无效（疑似 Sign in with Apple 密钥）——这四个对 `api.push.apple.com` 一律 403 `InvalidProviderToken`，不能当 APNs key 用。（早先一次探测把 Issuer UUID 误写成 Team ID，得到过 "Unauthenticated" 的错误结论，已更正。）APNs key：2026-12-07 用户新建 `5PCM77672T`（生产在用，本机 `~/Downloads/AuthKey_5PCM77672T.p8`）；旧的 `9Q76APP67N`、`4XLQ44CT88` 的 .p8 不在本机、两个 k3s 集群的任何 Secret、burrow 处（burrow 生产从未配置 APNs，其 backend/deploy-v2.yaml 里那段是注释），等于已丢失，建议吊销。
 
 启用验收：启动日志出现 `appstore: billing enabled (bundle dev.ggcode.etunnel, N products)` 与 `apns: push relay enabled (topic dev.ggcode.etunnel)`；`POST /webhooks/appstore` 空 body 由 503 变为 400 `bad payload`。
+
+**「通过 Apple 登录」与内购的测试矩阵**（2026-12-07 调研；依据 Apple 文档 *Testing Apple In-App Purchases with sandbox*、*Testing at all stages of development with Xcode and the sandbox*、*Authenticating users with Sign in with Apple*）：
+
+原生 App 的「通过 Apple 登录」只能使用设备上已登录的 iCloud 用户（设置顶部的 Apple 账号，必须是普通 Apple 账号——Apple 原文 "Native apps only allow the signed-in iCloud user to use Sign in with Apple"）。沙盒测试员登不进那个槽位，表现为「升级账户安全」或「用户名或密码错误」，这不是故障。内购的沙盒账号是另一个独立槽位：**设置 → 开发者 → Sandbox Apple Account**（iOS 18+；首次在开发签名 App 里尝试购买后出现；更早的 iOS 在「设置 → App Store → Sandbox Account」），登录它不需要退出设备上的普通账号。两者不需要是同一个 Apple 账号——App 用 `appAccountToken` 把沙盒购买挂到「通过 Apple 登录」的 etunnel 账号上。
+
+| 环境 | 登录身份 | 内购环境 | 交易签名 | 生产服务器入账 |
+| --- | --- | --- | --- | --- |
+| 模拟器 + `Configuration/etunnel.storekit` | 普通 Apple 账号（模拟器「设置」顶部登录） | StoreKit Testing（本地） | Xcode | 否——验签链不是 Apple，只能配 `scripts/mock-api.py` |
+| 模拟器 + 设置 → 开发者 → Sandbox Apple Account | 同上 | 沙盒（入口在 iOS 27.2 模拟器实测存在；Apple 只承诺真机，未实测） | App Store | 是（需 `*` 或在名单内） |
+| 真机 + Xcode 运行（开发签名） | 自己的 Apple 账号 | 沙盒：首次购买时弹窗登录沙盒测试员，或用设置 → 开发者 → Sandbox Apple Account | App Store | 是 |
+| 真机 + TestFlight（推荐的真实端到端） | 自己的 Apple 账号 | 沙盒，默认记在「媒体与购买项目」的账号上，无需沙盒测试员 | App Store | 是 |
+| App Store 正式版 | 用户自己的 Apple 账号 | Production | App Store | 是（生产路径） |
+| App 审核 | 审核员自己的 Apple 账号 | 沙盒 | App Store | 是，前提是 `APPLE_IAP_SANDBOX_EMAILS=*` |
+
+需要沙盒控制项（改续订速率、清购买记录、模拟扣费失败）时才登录沙盒测试员：TestFlight 下还要先在「设置 → Apple 账号 → 媒体与购买项目」退出生产账号，否则购买仍记在生产账号上。
+
+**审核备注模板**（ASC → App Review Information → 备注；App 只有「通过 Apple 登录」，无法提供 demo 账号，审核员用自己的 Apple 账号即可）：`Sign-in: Sign in with Apple only - please use your own Apple Account; no demo account is available or needed. Purchases run in the sandbox and are free of charge. External service: the app is a client of the etunnel relay at t.etun.uk.`

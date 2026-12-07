@@ -77,6 +77,31 @@ Testing in Xcode (`Configuration/etunnel.storekit`); TestFlight uses the real
 sandbox, which the server only accepts for etunnel accounts listed in
 `APPLE_IAP_SANDBOX_EMAILS` (or every account while that list is `*`).
 
+Sign in with Apple and the sandbox use two different Apple Accounts on
+purpose. A native app can only offer Sign in with Apple for the iCloud user
+signed in at the top of Settings, which has to be a regular Apple Account - a
+sandbox tester cannot sign in there ("Upgrade Account Security" / wrong
+password). Sandbox purchases use a separate slot, Settings > Developer >
+Sandbox Apple Account (iOS 18+; Settings > App Store > Sandbox Account
+before), and TestFlight purchases run in the sandbox with the Media &
+Purchases account even without one. The two never have to match: the purchase
+is tied to the signed-in etunnel account through `appAccountToken`.
+
+What each environment proves against the production server:
+
+- Simulator + `Configuration/etunnel.storekit`: purchases are signed by
+  Xcode, not by the App Store, so the production server rejects them - use
+  the mock API. Sign in with Apple itself is real once a regular Apple
+  Account is signed in under Settings in the simulator.
+- Simulator + Settings > Developer > Sandbox Apple Account: the slot exists
+  (seen on iOS 27.2), but Apple documents the sandbox for devices only;
+  untested here.
+- Device + TestFlight: the real end to end - Sign in with Apple, a free
+  sandbox purchase credited by the production server. That needs
+  `APPLE_IAP_SANDBOX_EMAILS=*`, which has to stay that way through App
+  Review: the reviewers buy in the sandbox with their own Apple Accounts.
+- The full matrix: `deploy/RUNBOOK.md` section 7.
+
 ## Store flow tests
 
 ```sh
