@@ -32,7 +32,8 @@ var appleRootCAG3 []byte
 // APPLE_IAP_SANDBOX_EMAILS lists the accounts allowed to redeem sandbox
 // purchases (App Review and developer testing); everyone else's sandbox
 // transactions are logged and ignored so a test purchase never buys a
-// real tier.
+// real tier. The single entry "*" allows every account (internal
+// TestFlight testing only; it is reported as a startup warning).
 type appleIAPConfig struct {
 	BundleID      string
 	Products      map[string]string // product id -> tier or short-domain-N
@@ -44,7 +45,13 @@ type appleIAPConfig struct {
 	ServerKey  []byte // PEM
 	ServerURL  string // override (tests); default Apple's environment host
 	HTTPClient *http.Client
-	Problems   []string // startup warnings (bad product mappings)
+	Problems   []string // startup warnings (bad product mappings, open sandbox list)
+}
+
+// sandboxAllowed reports whether an etunnel account may redeem sandbox
+// (TestFlight / App Review) purchases.
+func (c appleIAPConfig) sandboxAllowed(email string) bool {
+	return c.SandboxEmails["*"] || c.SandboxEmails[strings.ToLower(email)]
 }
 
 func (c appleIAPConfig) enabled() bool {
@@ -90,6 +97,9 @@ func appleIAPFromEnv() appleIAPConfig {
 		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
 			c.SandboxEmails[e] = true
 		}
+	}
+	if c.SandboxEmails["*"] {
+		c.Problems = append(c.Problems, "APPLE_IAP_SANDBOX_EMAILS=*: every account can redeem sandbox (TestFlight) purchases - remove it before the public release")
 	}
 	return c
 }

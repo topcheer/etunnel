@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -210,6 +211,63 @@ func TestAppleIAPFromEnv(t *testing.T) {
 	t.Setenv("APPLE_IAP_BUNDLE_ID", "")
 	if appleIAPFromEnv().enabled() {
 		t.Fatal("channel must stay off without a bundle id")
+	}
+}
+
+func TestAppleIAPSandboxWildcard(t *testing.T) {
+	t.Setenv("APPLE_IAP_BUNDLE_ID", "dev.x")
+	t.Setenv("APPLE_IAP_PRODUCTS", "p:pro")
+	t.Setenv("APPLE_IAP_SANDBOX_EMAILS", "a@t.test, *")
+	c := appleIAPFromEnv()
+	if !c.sandboxAllowed("A@T.test") || !c.sandboxAllowed("anyone@else.test") {
+		t.Fatal("the wildcard must let every account redeem sandbox purchases")
+	}
+	if len(c.Problems) != 1 || !strings.Contains(c.Problems[0], "APPLE_IAP_SANDBOX_EMAILS=*") {
+		t.Fatalf("an open sandbox list must be reported at startup: %v", c.Problems)
+	}
+	t.Setenv("APPLE_IAP_SANDBOX_EMAILS", "a@t.test")
+	c = appleIAPFromEnv()
+	if !c.sandboxAllowed("a@t.test") || c.sandboxAllowed("anyone@else.test") || len(c.Problems) != 0 {
+		t.Fatal("without the wildcard only the listed accounts pass")
+	}
+}
+
+// Apple answers 401 to a Server API token whose audience or bundle claim is
+// wrong, and In-App Purchase keys are app-scoped: without bid nothing works.
+func TestAppleServerJWTCarriesDocumentedClaims(t *testing.T) {
+	key := newP256(t)
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1796600000, 0)
+	tok, err := appleServerJWT("KEY123", "issuer-uuid", "dev.ggcode.etunnel", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("want 3 JWS parts, got %d", len(parts))
+	}
+	var hdr struct{ Alg, Kid string }
+	if hb, _ := base64.RawURLEncoding.DecodeString(parts[0]); json.Unmarshal(hb, &hdr) != nil || hdr.Alg != "ES256" || hdr.Kid != "KEY123" {
+		t.Fatalf("header wrong: %s", parts[0])
+	}
+	var claims map[string]any
+	pb, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	if err := json.Unmarshal(pb, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims["iss"] != "issuer-uuid" || claims["aud"] != "appstoreconnect-v1" || claims["bid"] != "dev.ggcode.etunnel" {
+		t.Fatalf("claims wrong: %s", pb)
+	}
+	if _, has := claims["bundleId"]; has || claims["iat"] != float64(now.Unix()) || claims["exp"] != float64(now.Add(5*time.Minute).Unix()) {
+		t.Fatalf("claims wrong: %s", pb)
+	}
+	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if len(sig) != 64 || !ecdsa.Verify(&key.PublicKey, sum[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+		t.Fatal("signature is not a raw R||S ES256 signature over the signing input")
 	}
 }
 

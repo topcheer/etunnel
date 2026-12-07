@@ -130,7 +130,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 			tx.TransactionID, tx.ProductID, tx.AppAccountToken, tx.OriginalTransactionID)
 		return nil
 	}
-	if tx.Environment == "Sandbox" && !s.appleIAP.SandboxEmails[strings.ToLower(email)] {
+	if tx.Environment == "Sandbox" && !s.appleIAP.sandboxAllowed(email) {
 		s.logf("appstore: sandbox tx %s for %s ignored (not in APPLE_IAP_SANDBOX_EMAILS)", tx.TransactionID, email)
 		return nil
 	}
@@ -341,7 +341,7 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown product " + tx.ProductID})
 		return
 	}
-	if tx.Environment == "Sandbox" && !s.appleIAP.SandboxEmails[strings.ToLower(acct.Email)] {
+	if tx.Environment == "Sandbox" && !s.appleIAP.sandboxAllowed(acct.Email) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "sandbox purchases are not accepted for this account"})
 		return
 	}
@@ -444,7 +444,10 @@ func (s *Server) appleServerCrossCheck(tx *appleTransaction) error {
 }
 
 // appleServerJWT builds the ES256 bearer token for the App Store Server
-// API (5-minute lifetime, Apple's documented claims).
+// API (5-minute lifetime, Apple's documented claims): iss is the
+// In-App Purchase key's issuer id, aud is appstoreconnect-v1 and bid is the
+// app's bundle id - In-App Purchase keys are app-scoped and Apple answers
+// 401 to a token without bid.
 func appleServerJWT(keyID, issuer, bundleID string, keyPEM []byte, now time.Time) (string, error) {
 	key, err := parseP256Key(keyPEM)
 	if err != nil {
@@ -453,7 +456,7 @@ func appleServerJWT(keyID, issuer, bundleID string, keyPEM []byte, now time.Time
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","kid":"` + keyID + `","typ":"JWT"}`))
 	claims, err := json.Marshal(map[string]any{
 		"iss": issuer, "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
-		"aud": "appstoreconnect-ios", "bundleId": bundleID,
+		"aud": "appstoreconnect-v1", "bid": bundleID,
 	})
 	if err != nil {
 		return "", err
