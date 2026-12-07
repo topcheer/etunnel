@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -255,10 +256,187 @@ func TestAppleDowngradeAsStoreKitDeliversIt(t *testing.T) {
 	}
 }
 
+// postAppleSubtype is a notification with a subtype and signedRenewalInfo -
+// what Apple sends for a plan change (DID_CHANGE_RENEWAL_PREF / UPGRADE or
+// DOWNGRADE).
+func postAppleSubtype(t *testing.T, ca *appleTestCA, s *Server, typ, subtype, uuid string, tx appleTransaction, ren appleRenewalInfo) *httptest.ResponseRecorder {
+	t.Helper()
+	signed := ca.jws(t, map[string]any{
+		"notificationType": typ, "subtype": subtype, "notificationUUID": uuid,
+		"data": map[string]any{
+			"bundleId":              tx.BundleID,
+			"environment":           tx.Environment,
+			"signedTransactionInfo": ca.jws(t, tx, "ES256"),
+			"signedRenewalInfo":     ca.jws(t, ren, "ES256"),
+		},
+	}, "ES256")
+	return postApple(t, s, signed)
+}
+
+// TestAppleUpgradeNotificationAppliesAtOnce: Apple reports an upgrade as
+// DID_CHANGE_RENEWAL_PREF with subtype UPGRADE and the better product's
+// transaction ("Upgrades take effect immediately"). It has to apply on its
+// own: when the app's /verify fails at that moment (Apple's API answered 500
+// to a real sandbox upgrade) the webhook is the only path.
+func TestAppleUpgradeNotificationAppliesAtOnce(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp := appleTestAccount(t, s, "upnotif@t.test")
+	linkApple(t, s, cp.Email, appleTestAppToken)
+	stEnd := time.Now().Add(10 * 24 * time.Hour).Truncate(time.Second)
+	if w := postApple(t, s, ca.notify(t, "SUBSCRIBED", notifID("n-st"), starterTransaction("tx-s", "orig-s", stEnd))); w.Code != http.StatusOK {
+		t.Fatalf("subscribe: %d", w.Code)
+	}
+	proEnd := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Second)
+	pro := proTransaction("tx-p", "orig-s", proEnd)
+	if w := postAppleSubtype(t, ca, s, "DID_CHANGE_RENEWAL_PREF", "UPGRADE", notifID("n-up"), pro,
+		appleRenewalInfo{OriginalTransactionID: "orig-s", AutoRenewProductID: appleTestPro, AutoRenewStatus: 1}); w.Code != http.StatusOK {
+		t.Fatalf("upgrade notification: %d", w.Code)
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore == nil || got.AppStore.PendingTier != "" || got.AppStore.ProductID != appleTestPro {
+		t.Fatalf("the upgrade notification did not apply Pro: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+
+	// A downgrade is only the next period's plan: the running one is untouched.
+	if w := postAppleSubtype(t, ca, s, "DID_CHANGE_RENEWAL_PREF", "DOWNGRADE", notifID("n-down"), pro,
+		appleRenewalInfo{OriginalTransactionID: "orig-s", AutoRenewProductID: appleTestStarter, AutoRenewStatus: 1}); w.Code != http.StatusOK {
+		t.Fatalf("downgrade notification: %d", w.Code)
+	}
+	got = accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore == nil || got.AppStore.PendingTier != "" {
+		t.Fatalf("the downgrade notification changed the running plan: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+}
+
+// TestAppleEarlierLowerPeriodIsNeitherAppliedNorParked: for a downgrade in
+// the sandbox StoreKit handed back the Starter transaction the user held
+// BEFORE the upgrade - a period that ended hours before the running Pro one
+// (seen live). It says nothing about today, so it is not applied, and it can
+// never start, so it is not parked either; the plan changes when Starter's
+// own renewal arrives at the period end.
+func TestAppleEarlierLowerPeriodIsNeitherAppliedNorParked(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp, proEnd := subscribePro(t, s, ca, "earlier@t.test")
+
+	old := starterTransaction("tx-s-old", "orig-s", proEnd.Add(-7*time.Hour))
+	w := verifyApple(t, s, cp.APIKey, ca.jws(t, old, "ES256"))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"scheduled"`) || !strings.Contains(w.Body.String(), `"currentTier":"pro"`) {
+		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore == nil || got.AppStore.PendingTier != "" {
+		t.Fatalf("an earlier period was applied or parked: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+
+	// The app re-sends the running transaction right after the tap.
+	if w := verifyApple(t, s, cp.APIKey, ca.jws(t, proTransaction("tx-p", "orig-p", proEnd), "ES256")); w.Code != http.StatusOK {
+		t.Fatalf("re-sent Pro: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore.PendingTier != "" {
+		t.Fatalf("the re-sent Pro changed the account: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+
+	// Period end: nothing was parked, Starter's own renewal applies it.
+	expireNow(t, s, cp.Email)
+	st := starterTransaction("tx-s-new", "orig-s", time.Now().Add(30*24*time.Hour).Truncate(time.Second))
+	if w := postApple(t, s, ca.notify(t, "DID_RENEW", notifID("n-s-new"), st)); w.Code != http.StatusOK {
+		t.Fatalf("starter renewal: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); got.Tier != "starter" || got.ExpiresAt.Unix() != st.ExpiresDate/1000 {
+		t.Fatalf("Starter did not start at the period end: %s until %s", got.Tier, got.ExpiresAt)
+	}
+}
+
+// TestAppleReappliedCurrentPlanKeepsTheParkedPlan: the app re-sends the
+// running transaction at every launch. The same period again must not wipe
+// the plan parked behind it (it did: a parked web plan or downgrade survived
+// only until the next launch); only a new period of the running plan does.
+func TestAppleReappliedCurrentPlanKeepsTheParkedPlan(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp, proEnd := subscribePro(t, s, ca, "keep@t.test")
+	stEnd := proEnd.Add(30 * 24 * time.Hour)
+	if w := verifyApple(t, s, cp.APIKey, ca.jws(t, starterTransaction("tx-s", "orig-s", stEnd), "ES256")); w.Code != http.StatusOK {
+		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
+	}
+	for i := 0; i < 2; i++ {
+		if w := verifyApple(t, s, cp.APIKey, ca.jws(t, proTransaction("tx-p", "orig-p", proEnd), "ES256")); w.Code != http.StatusOK {
+			t.Fatalf("re-sent Pro: %d", w.Code)
+		}
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.Tier != "pro" || got.AppStore == nil || got.AppStore.PendingTier != "starter" || !got.AppStore.PendingExpiresAt.Equal(stEnd) {
+		t.Fatalf("re-sending the running period wiped the parked plan: %+v", got.AppStore)
+	}
+
+	// A new period of the running plan does supersede it: the downgrade was
+	// not going to start.
+	proEnd2 := proEnd.Add(30 * 24 * time.Hour)
+	expireNow(t, s, cp.Email)
+	if w := postApple(t, s, ca.notify(t, "DID_RENEW", notifID("n-p2"), proTransaction("tx-p2", "orig-p", proEnd2))); w.Code != http.StatusOK {
+		t.Fatalf("pro renewal: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd2.Unix() || got.AppStore.PendingTier != "" {
+		t.Fatalf("a new Pro period kept the parked plan: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
+	}
+}
+
+type appleStubTransport func(*http.Request) (*http.Response, error)
+
+func (f appleStubTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func appleStubAnswer(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}
+}
+
+// TestAppleCrossCheckRetriesAppleServerBlips: Apple's server API answered
+// "http 500" (errorCode 5000001) to the verify of a real sandbox upgrade and
+// 200 a minute later, and the app could only say "verification unavailable".
+// One retry rides out the blip; a lasting failure still refuses the
+// transaction and applies nothing.
+func TestAppleCrossCheckRetriesAppleServerBlips(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp, proEnd := subscribePro(t, s, ca, "blip@t.test")
+	s.appleIAP.KeyID, s.appleIAP.IssuerID, s.appleIAP.ServerKey = "KEY1", "issuer-uuid", apnsTestKeyPEM(t)
+	renewed := proTransaction("tx-p2", "orig-p", proEnd.Add(30*24*time.Hour))
+	calls := 0
+	s.appleIAP.HTTPClient = &http.Client{Transport: appleStubTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Header.Get("Authorization") == "" {
+			t.Errorf("no bearer token on the server API call")
+		}
+		if calls == 1 {
+			return appleStubAnswer(http.StatusInternalServerError, `{"errorCode":5000001,"errorMessage":"An unknown error occurred. Please try again."}`), nil
+		}
+		return appleStubAnswer(http.StatusOK, `{"signedTransactionInfo":`+jsonStr(ca.jws(t, renewed, "ES256"))+`}`), nil
+	})}
+	w := verifyApple(t, s, cp.APIKey, ca.jws(t, renewed, "ES256"))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"active"`) || calls != 2 {
+		t.Fatalf("verify after a blip: %d %s (calls %d)", w.Code, w.Body.String(), calls)
+	}
+	if got := accountOf(t, s, cp.Email); got.Tier != "pro" || got.ExpiresAt.Unix() != renewed.ExpiresDate/1000 {
+		t.Fatalf("the renewal verified after the retry was not applied: %s until %s", got.Tier, got.ExpiresAt)
+	}
+
+	calls = 0
+	s.appleIAP.HTTPClient = &http.Client{Transport: appleStubTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return appleStubAnswer(http.StatusInternalServerError, `{"errorCode":5000001}`), nil
+	})}
+	later := proTransaction("tx-p3", "orig-p", proEnd.Add(60*24*time.Hour))
+	w = verifyApple(t, s, cp.APIKey, ca.jws(t, later, "ES256"))
+	if w.Code != http.StatusBadGateway || calls != 2 {
+		t.Fatalf("a lasting Apple failure: %d %s (calls %d)", w.Code, w.Body.String(), calls)
+	}
+	if got := accountOf(t, s, cp.Email); got.ExpiresAt.Unix() != renewed.ExpiresDate/1000 {
+		t.Fatalf("an unverified transaction was applied: until %s", got.ExpiresAt)
+	}
+}
+
 // TestAppleLateLowerRenewalKeepsTheBetterPlan: a renewal of a lower plan
 // that arrives while a better one runs - the subscription the user moved up
 // from, retried after the upgrade, or one still running next to a plan
-// bought on the web - must not pull the account back down.
+// bought on the web - must not pull the account back down. Its period ends
+// before the running one, so nothing of it is parked.
 func TestAppleLateLowerRenewalKeepsTheBetterPlan(t *testing.T) {
 	s, ca := appleTestServer(t)
 	cp, proEnd := subscribePro(t, s, ca, "late@t.test")
@@ -267,7 +445,7 @@ func TestAppleLateLowerRenewalKeepsTheBetterPlan(t *testing.T) {
 		t.Fatalf("late renewal: %d", w.Code)
 	}
 	got := accountOf(t, s, cp.Email)
-	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore.PendingTier != "starter" {
+	if got.Tier != "pro" || got.ExpiresAt.Unix() != proEnd.Unix() || got.AppStore.PendingTier != "" {
 		t.Fatalf("a lower plan's renewal lowered the account: %s until %s %+v", got.Tier, got.ExpiresAt, got.AppStore)
 	}
 

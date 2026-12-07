@@ -18,6 +18,14 @@ const (
 	appleServerAPISandbox    = "https://api.storekit-sandbox.itunes.apple.com"
 )
 
+// appleNotificationName is "TYPE" or "TYPE/SUBTYPE" for the journal.
+func appleNotificationName(typ, subtype string) string {
+	if subtype == "" {
+		return typ
+	}
+	return typ + "/" + subtype
+}
+
 // handleAppStoreWebhook receives App Store Server Notifications V2. The
 // JWS signedPayload is verified against Apple's root, de-duplicated by
 // notificationUUID through the shared payment-event window (payments.go)
@@ -136,6 +144,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		return nil
 	}
 	ren := s.decodeAppleRenewal(n.Data.SignedRenewalInfo)
+	s.logf("appstore: %s for %s (tx %s, %s, %s)", appleNotificationName(n.NotificationType, n.Subtype), email, tx.TransactionID, tx.ProductID, tx.Environment)
 	s.appleAccts.link(email, tx.AppAccountToken, tx.OriginalTransactionID)
 	switch n.NotificationType {
 	case "SUBSCRIBED", "DID_RENEW", "OFFER_REDEEMED", "RENEWAL_EXTENDED", "RENEWAL_EXTENDED_AT_CHEAPER_PRICE",
@@ -148,7 +157,20 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		}
 		_, err := s.applyAppleSubscription(email, target, tx, ren)
 		return err
-	case "DID_CHANGE_RENEWAL_STATUS", "DID_CHANGE_RENEWAL_PREF", "PRICE_INCREASE_HAS_BEEN_INCREASED", "PRICE_INCREASE_HAS_BEEN_DECLINED", "GRACE_PERIOD_HAS_STARTED":
+	case "DID_CHANGE_RENEWAL_PREF":
+		// An upgrade arrives here, with the better product's transaction: Apple's
+		// documentation - "Upgrades take effect immediately". It was treated as
+		// a preference note only, so an upgrade the app could not verify (Apple's
+		// API answered 500 at that moment) never took effect until the app
+		// re-sent it. A downgrade carries the running plan's transaction; the
+		// next period renews as the lower product and that renewal applies it.
+		if n.Subtype == "UPGRADE" {
+			_, err := s.applyAppleSubscription(email, target, tx, ren)
+			return err
+		}
+		s.recordAppleRenewal(email, tx, ren)
+		return nil
+	case "DID_CHANGE_RENEWAL_STATUS", "PRICE_INCREASE_HAS_BEEN_INCREASED", "PRICE_INCREASE_HAS_BEEN_DECLINED", "GRACE_PERIOD_HAS_STARTED":
 		s.recordAppleRenewal(email, tx, ren)
 		return nil
 	case "DID_FAIL_TO_RENEW":
@@ -182,12 +204,19 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 // period bought meanwhile).
 //
 // A lower plan that arrives while a better one is still running is not
-// applied now: it is parked as the account's pending plan and takes over
-// when the better plan's period ends (takePendingPlan). That is what Apple
-// means by a downgrade - the purchase is confirmed at once, the plan changes
-// at the next renewal - and it also covers a late or retried renewal of
-// another subscription, which says nothing about today. deferred reports
-// that the transaction was parked instead of applied.
+// applied now. When its own period outlasts the running one it is parked
+// as the account's pending plan and takes over when the better plan's
+// period ends (takePendingPlan); that is what Apple means by a downgrade
+// when StoreKit hands back a transaction for the new period. In the sandbox
+// a downgrade tap instead handed back the Starter transaction the user held
+// BEFORE the upgrade (seen live: a period ending seven hours before the
+// running Pro one): it can never start, so it is neither applied nor parked.
+// Both also cover a late or retried renewal of another subscription, which
+// says nothing about today. deferred reports that the transaction was not
+// applied; the caller tells the user, who just confirmed the purchase.
+//
+// Re-sending the period that is already running (the app does at every
+// launch) changes nothing and keeps the plan parked behind it.
 func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction, ren *appleRenewalInfo) (deferred bool, err error) {
 	if _, ok := s.cfg.Tiers[tier]; !ok {
 		return false, fmt.Errorf("etunnel: apple: product %q maps to unknown tier %q", tx.ProductID, tier)
@@ -200,11 +229,12 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 	now := time.Now()
 	var curTier string
 	var curExpires time.Time
-	changed := false
+	changed, parked := false, false
 	found, err := s.accounts.mutate(email, func(a *Account) {
 		curTier, curExpires = a.Tier, a.ExpiresAt
-		if s.parkLowerPlan(a, parkedPlan{tier: tier, product: tx.ProductID, origTx: tx.OriginalTransactionID, expires: expires}, now) {
+		if s.tierRank(tier) < s.tierRank(a.Tier) && a.ExpiresAt.After(now) {
 			deferred = true
+			parked = expires.After(a.ExpiresAt) && s.parkLowerPlan(a, parkedPlan{tier: tier, product: tx.ProductID, origTx: tx.OriginalTransactionID, expires: expires}, now)
 			return
 		}
 		a.Tier = tier
@@ -216,8 +246,11 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 		l.AppAccountToken, l.OriginalTransactionID, l.ProductID = tx.AppAccountToken, tx.OriginalTransactionID, tx.ProductID
 		l.Environment, l.ExpiresAt = tx.Environment, expires
 		l.AutoRenew = ren == nil || ren.AutoRenewStatus == 1
-		l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
-		changed = curTier != tier || !a.ExpiresAt.Equal(curExpires)
+		if changed = curTier != tier || !a.ExpiresAt.Equal(curExpires); changed {
+			// A new period of this plan supersedes whatever was parked behind
+			// the last one. The same period again leaves the parked plan alone.
+			l.PendingTier, l.PendingProductID, l.PendingExpiresAt, l.PendingOriginalTransactionID = "", "", time.Time{}, ""
+		}
 	})
 	if !found {
 		return false, fmt.Errorf("etunnel: apple: account %q vanished during activation", email)
@@ -226,9 +259,13 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 		return false, fmt.Errorf("etunnel: apple: persist tier for %q: %w", email, err)
 	}
 	if deferred {
-		s.logf("billing: apple %s: %s parked behind %s (runs until %s), starts at its end (tx %s)",
-			email, tier, curTier, curExpires.Format(time.RFC3339), tx.TransactionID)
-		s.notifyPlanChange(email, curTier, curExpires, tier)
+		if parked {
+			s.logf("billing: apple %s: %s parked behind %s (runs until %s), starts at its end (tx %s)",
+				email, tier, curTier, curExpires.Format(time.RFC3339), tx.TransactionID)
+		} else {
+			s.logf("billing: apple %s: %s tx %s (period ended %s, before the running %s) - not applied, not parked",
+				email, tier, tx.TransactionID, expires.Format(time.RFC3339), curTier)
+		}
 		return true, nil
 	}
 	if !changed {
@@ -596,6 +633,7 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 			if cur, ok := s.accounts.LookupEmail(acct.Email); ok {
 				resp["currentTier"] = cur.Tier
 				resp["startsAt"] = cur.ExpiresAt.UTC().Format(time.RFC3339)
+				s.notifyPlanChange(acct.Email, cur.Tier, cur.ExpiresAt, target)
 			}
 		} else {
 			resp["status"], resp["tier"], resp["expiresAt"] = "active", target, appleTime(tx.ExpiresDate).UTC().Format(time.RFC3339)
@@ -639,7 +677,27 @@ func (s *Server) appleServerCrossCheck(tx *appleTransaction) error {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	resp, err := client.Do(req)
+	// Apple's API has blips: a sandbox upgrade got "http 500" (errorCode
+	// 5000001) at the moment of purchase and 200 a minute later, and the app
+	// could only show "verification unavailable". One retry before that.
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		resp, err = client.Do(req)
+		if err == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			break
+		}
+		if attempt > 0 {
+			break
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+			resp = nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(700 * time.Millisecond):
+		}
+	}
 	if err != nil {
 		return err
 	}
