@@ -3,11 +3,16 @@
 
 State lives in memory: the API key is `test-key`. Every request is logged to
 /tmp/etunnel-mock/access.log so a test run can be checked afterwards.
+
+POST /api/auth/apple mirrors the real Sign in with Apple endpoint without the
+JWKS check (it only decodes the token), but enforces the same nonce rule, so
+the client-side exchange is exercised end to end.
 Usage: mock-api.py [port]   (default 8787)
 """
 import base64
 import copy
 import datetime
+import hashlib
 import json
 import sys
 import threading
@@ -17,7 +22,8 @@ API_KEY = "test-key"
 TOKEN = "11111111-2222-3333-4444-555555555555"
 LOG = "/tmp/etunnel-mock/access.log"
 lock = threading.RLock()  # log_message() runs inside handle_request()'s critical section
-state = {"tier": "free", "expiresAt": None, "domains": [], "paidShort": None, "sub": None, "closed": 0, "failVerify": False}
+state = {"tier": "free", "expiresAt": None, "domains": [], "paidShort": None, "sub": None, "closed": 0, "failVerify": False,
+         "identity": None, "devices": []}  # identity: {sub, email, name} of the signed-in Apple user
 INITIAL = copy.deepcopy(state)  # reset target (state holds a list, so a shallow copy would share it)
 last = {}  # fields of the most recent verified transaction (test debugging)
 
@@ -33,7 +39,9 @@ def me():
     tier = state["tier"]
     limits = {"free": (1, 2, 1, 10800), "starter": (1, 5, 10, 259200), "pro": (5, 20, 10, 2592000)}[tier]
     return {
-        "email": "tester@example.com", "name": "Tester", "provider": "email", "tier": tier,
+        "email": state["identity"]["email"] if state["identity"] else "tester@example.com",
+        "name": state["identity"]["name"] if state["identity"] else "Tester",
+        "provider": "apple" if state["identity"] else "email", "tier": tier,
         "created": rfc(-30), "expiresAt": state["expiresAt"] or "0001-01-01T00:00:00Z", "lapsedAt": "0001-01-01T00:00:00Z",
         "domains": [{"name": d, "url": "https://" + d + ".t.etun.uk"} for d in state["domains"]],
         "paidShort": state["paidShort"],
@@ -69,6 +77,34 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def apple_sign_in(self):
+        # Same contract as server/auth_apple_native.go: {identityToken, nonce, name}
+        # -> {apiKey, email, tier}; the token must carry SHA-256(nonce).
+        body = self.body()
+        token = body.get("identityToken", "")
+        claims = jws_payload(token) if token.count(".") == 2 else {}
+        sub = claims.get("sub", "")
+        want = hashlib.sha256((body.get("nonce") or "").encode()).hexdigest()
+        if not sub or not want or claims.get("nonce") != want:
+            return self.send(401, {"error": "invalid Apple identity token"})
+        email = (claims.get("email") or sub + "@users.noreply.apple.com").lower()
+        identity = {"sub": sub, "email": email, "name": body.get("name") or ""}
+        with lock:
+            # A returning user (name not re-delivered) keeps the first name.
+            if not (state["identity"] and state["identity"]["sub"] == sub and identity["name"] == ""):
+                state["identity"] = identity
+            tier = state["tier"]
+        return self.send(200, {"apiKey": API_KEY, "email": email, "tier": tier})
+
+    def register_device(self):
+        req = self.body()
+        token = (req.get("token") or "").lower()
+        if not all(c in "0123456789abcdef" for c in token) or not 64 <= len(token) <= 256:
+            return self.send(400, {"error": "device token must be 32-128 bytes of hex"})
+        with lock:
+            state["devices"] = [d for d in state["devices"] if d != token] + [token]
+        return self.send(200, {"ok": True})
+
     def handle_request(self):
         if self.command == "POST" and self.path.split("?")[0] == "/__mock/config":
             # Test control (no auth): {"failVerify": true} simulates a server outage;
@@ -77,15 +113,23 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if body.get("reset"):
                     state.clear()
-                    state.update(INITIAL)
-                state.update({k: v for k, v in body.items() if k in state})
+                    state.update(copy.deepcopy(INITIAL))  # lists/dicts must not be shared with INITIAL
+                state.update({k: v for k, v in body.items() if k in state and not isinstance(state[k], (list, dict))})
             return self.send(200, {"ok": True})
+        if self.command == "POST" and self.path.split("?")[0] == "/api/auth/apple":
+            return self.apple_sign_in()
         with lock:
             if self.headers.get("Authorization") != "Bearer " + API_KEY:
                 return self.send(401, {"error": "missing API key (Authorization: Bearer <key>)"})
             path = self.path.split("?")[0]
             if self.command == "GET" and path == "/__mock/debug":
-                return self.send(200, last)
+                return self.send(200, {"lastVerify": last, "devices": list(state["devices"]), "identity": state["identity"]})
+            if self.command == "POST" and path == "/api/me/devices":
+                return self.register_device()
+            if self.command == "DELETE" and path.startswith("/api/me/devices/"):
+                name = path.rsplit("/", 1)[1]
+                state["devices"] = [d for d in state["devices"] if d != name]
+                return self.send(200, {"ok": True})
             if self.command == "GET" and path == "/api/me":
                 return self.send(200, me())
             if self.command == "GET" and path == "/api/me/appstore-token":

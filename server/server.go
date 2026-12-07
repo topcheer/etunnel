@@ -35,6 +35,9 @@ type Server struct {
 	// than process-global: two Servers in one process (tests, embedders) must
 	// not share one bucket, which made repeated runs fail with 429.
 	regLimiter *registerLimiter
+	// appleAuthLimiter throttles rejected native Sign in with Apple attempts
+	// (auth_apple_native.go); nil falls back to the package default.
+	appleAuthLimiter *registerLimiter
 	// kickWG tracks kickSessionsByAccount's async finisher (#396): Run's
 	// shutdown gives it a bounded wait so it is not left writing recordClose
 	// into a pool that is already closed. The finisher self-bounds at 30s.
@@ -204,6 +207,7 @@ func New(cfg Config) (*Server, error) {
 	// Companion app (apps/ios): API-key JSON surface + App Store channel.
 	mux.HandleFunc("/api/me", s.handleAPIMe)
 	mux.HandleFunc("/api/me/", s.handleAPIMe)
+	mux.HandleFunc("/api/auth/apple", s.handleAppleNativeSignIn) // iOS companion: Sign in with Apple
 	mux.HandleFunc("/api/billing/apple/verify", s.handleAppleVerify)
 	mux.HandleFunc("/webhooks/appstore", s.handleAppStoreWebhook)
 	mux.HandleFunc("/billing/crypto/success", s.handleCryptoSuccess)

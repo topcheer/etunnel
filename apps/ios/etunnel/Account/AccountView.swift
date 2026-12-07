@@ -18,51 +18,6 @@ struct AccountView: View {
     }
 }
 
-struct SignInView: View {
-    @EnvironmentObject private var api: APIClient
-    @EnvironmentObject private var store: StoreManager
-    @State private var key = ""
-    @State private var busy = false
-
-    var body: some View {
-        Form {
-            Section {
-                SecureField("API key", text: $key)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("account.apiKey")
-                Button {
-                    Task { await signIn() }
-                } label: {
-                    if busy { ProgressView() } else { Text("Sign in") }
-                }
-                .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
-                .accessibilityIdentifier("account.signIn")
-            } header: {
-                Text("API key")
-            } footer: {
-                Text("Paste the API key of your etunnel account. The web dashboard shows it after logging in.")
-            }
-            if let error = api.lastError {
-                Section { Text(error).foregroundStyle(.red).font(.callout) }
-            }
-            Section {
-                Link("Open t.etun.uk to get your key", destination: URL(string: "https://t.etun.uk/login")!)
-            }
-        }
-    }
-
-    private func signIn() async {
-        busy = true
-        defer { busy = false }
-        await api.signIn(key)
-        if api.isSignedIn {
-            key = ""
-            await store.syncEntitlements(force: true)
-        }
-    }
-}
-
 struct SignedInView: View {
     @EnvironmentObject private var api: APIClient
     @State private var copied = false
@@ -110,11 +65,16 @@ struct SignedInView: View {
                 } header: {
                     Text("API key")
                 } footer: {
-                    Text("Use this key with the etunnel CLI and SDKs.")
+                    Text("For the etunnel CLI and SDKs. Sign in with Apple on another device and the same account, plans and keys come with it.")
                 }
             }
             Section {
-                Button("Sign out", role: .destructive) { api.signOut() }
+                Button("Sign out", role: .destructive) {
+                    Task {
+                        await PushRegistration.shared.signOut()
+                        api.signOut()
+                    }
+                }
             }
         }
         .task {

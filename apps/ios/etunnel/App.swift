@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct etunnelApp: App {
+    // AppDelegate only relays the APNs device token (Push/PushRegistration.swift).
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var api = APIClient.shared
     @StateObject private var store = StoreManager(api: APIClient.shared)
 
@@ -41,6 +43,7 @@ struct RootView: View {
             await api.bootstrap()
             await store.load()
             await store.syncEntitlements()
+            PushRegistration.shared.start()
         }
     }
 }

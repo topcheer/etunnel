@@ -482,12 +482,24 @@ APNS_ENVIRONMENT=production                 # or sandbox
 
 ### Companion app API
 
+The iOS app's only login is **Sign in with Apple** (App Review guideline 4.8;
+there is no key or email to type). `POST /api/auth/apple` takes the identity
+token the app obtained from Apple plus the raw nonce it bound to the request
+and answers `{apiKey, email, tier}`: the token is verified like any client
+JWT (RS256 against Apple's JWKS, issuer, audience = `APPLE_CLIENT_ID` or
+`APPLE_IAP_BUNDLE_ID`, expiry, `nonce == SHA-256(raw nonce)` so a captured
+token cannot be replayed), then the Apple subject is mapped to an account by
+the same find-or-create logic as the web flow. The app keeps the returned key
+in the keychain and uses it as the bearer below; the user only sees it as the
+CLI/SDK key on the Account tab. Rejected attempts are throttled per IP.
+
 `/api/me*` is the JSON surface the mobile app uses instead of the HTML
 portal. It authenticates with the account's API key
 (`Authorization: Bearer <key>`) and never opens a tunnel:
 
 | Endpoint | Purpose |
 |---|---|
+| `POST /api/auth/apple` | Sign in with Apple -> account API key |
 | `GET /api/me` | account, plan, limits, domains, subscription |
 | `GET /api/me/tunnels` | running tunnels with live request/byte/visitor counters |
 | `GET /api/me/tunnels/{sub}/stats` | one tunnel: live view + recent history |

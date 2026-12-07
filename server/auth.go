@@ -313,32 +313,10 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request, pro
 		http.Error(w, "email not verified by provider, verify it there first", http.StatusForbidden)
 		return
 	}
-	// find-or-create by (provider, subject); link email as fallback identity.
-	var acct *Account
-	if a, ok := s.accounts.FindByProvider(provider, id.subject); ok {
-		acct = a
-	} else if _, ok := s.accounts.LookupEmail(id.email); ok {
-		// Claim an existing anonymous (register-created) account. The API key
-		// is rotated on claim (#2): whoever pre-registered this address loses
-		// the key they were handed, so email squatting yields no persistence.
-		s.accounts.Mutate(id.email, func(a *Account) {
-			a.Provider, a.Subject, a.Name = provider, id.subject, id.name
-		})
-		s.accounts.ResetKey(id.email)
-		acct, _ = s.accounts.LookupEmail(id.email)
-	} else {
-		// #386: the provider-supplied email goes through the same shared
-		// validator as register/admin - an OAuth profile must not mint an
-		// account the admin API would reject.
-		acct, err = s.createAccountChecked(id.email, "free")
-		if err != nil {
-			s.logf("auth: %s account create refused: %v", provider, err)
-			http.Error(w, "account create failed", http.StatusUnprocessableEntity)
-			return
-		}
-		s.accounts.Mutate(id.email, func(a *Account) {
-			a.Provider, a.Subject, a.Name = provider, id.subject, id.name
-		})
+	acct, err := s.oauthFindOrCreate(provider, id)
+	if err != nil {
+		http.Error(w, "account create failed", http.StatusUnprocessableEntity)
+		return
 	}
 	http.SetCookie(w, s.sessionCookie(acct.Email))
 	// Resume the pre-login hop (e.g. the CLI grant page) when the login
@@ -353,6 +331,39 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request, pro
 		}
 	}
 	http.Redirect(w, r, "/me", http.StatusSeeOther)
+}
+
+// oauthFindOrCreate maps a provider-verified identity to an account. Shared by
+// the web code flow and the native Sign in with Apple endpoint so both bind
+// the same (provider, subject) pair to the same account.
+func (s *Server) oauthFindOrCreate(provider string, id *oauthIdentityRes) (*Account, error) {
+	// find-or-create by (provider, subject); link email as fallback identity.
+	if a, ok := s.accounts.FindByProvider(provider, id.subject); ok {
+		return a, nil
+	}
+	if _, ok := s.accounts.LookupEmail(id.email); ok {
+		// Claim an existing anonymous (register-created) account. The API key
+		// is rotated on claim (#2): whoever pre-registered this address loses
+		// the key they were handed, so email squatting yields no persistence.
+		s.accounts.Mutate(id.email, func(a *Account) {
+			a.Provider, a.Subject, a.Name = provider, id.subject, id.name
+		})
+		s.accounts.ResetKey(id.email)
+		acct, _ := s.accounts.LookupEmail(id.email)
+		return acct, nil
+	}
+	// #386: the provider-supplied email goes through the same shared
+	// validator as register/admin - an OAuth profile must not mint an
+	// account the admin API would reject.
+	acct, err := s.createAccountChecked(id.email, "free")
+	if err != nil {
+		s.logf("auth: %s account create refused: %v", provider, err)
+		return nil, err
+	}
+	s.accounts.Mutate(id.email, func(a *Account) {
+		a.Provider, a.Subject, a.Name = provider, id.subject, id.name
+	})
+	return acct, nil
 }
 
 type oauthIdentityRes struct {

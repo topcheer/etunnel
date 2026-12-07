@@ -81,11 +81,25 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertTrue(api.me?.domains.contains { $0.name == "ab" } ?? false)
 
         // Everything the server accepted is finished; nothing waits for a retry.
-        var unfinished = 0
-        for await _ in Transaction.unfinished {
-            unfinished += 1
-        }
+        // finish() settles asynchronously in the StoreKit daemon, so poll briefly.
+        let unfinished = await unfinishedCount(settlesTo: 0)
         XCTAssertEqual(unfinished, 0)
+    }
+
+    /// Counts `Transaction.unfinished`, retrying until it reaches `expected`
+    /// (the daemon applies finish() a moment after the call returns).
+    private func unfinishedCount(settlesTo expected: Int, timeout: TimeInterval = 5) async -> Int {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            var count = 0
+            for await _ in Transaction.unfinished {
+                count += 1
+            }
+            if count == expected || Date() > deadline {
+                return count
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 
     /// Buying Pro while Starter is active: the local StoreKit test environment

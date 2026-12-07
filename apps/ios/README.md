@@ -3,15 +3,19 @@
 Account/subscription manager for etunnel: plan, quotas, in-app purchases
 (Apple IAP), live tunnels, their stats, push notifications. The app never
 opens a tunnel itself (iOS suspends background apps); it talks to the
-server's API-key authenticated `/api/me*` endpoints.
+server's `/api/me*` endpoints. **Sign in with Apple is the only login**
+(App Review guideline 4.8): the server maps the Apple identity to the etunnel
+account and returns its API key, which the app keeps in the keychain as the
+`Authorization: Bearer` credential - nobody types a key or an email.
 
 ## Layout
 
 - `project.yml` - xcodegen spec; the generated `etunnel.xcodeproj` is ignored.
 - `etunnel/` - SwiftUI sources (`Model/APIClient.swift`, `Store/`, `Account/`,
-  `Home/`, `Tunnels/`), `Info.plist` (generated from project.yml),
-  `etunnel.entitlements` (aps-environment), `Resources/` (asset catalog with the
-  1024 icon rendered from `assets/icon.svg`, `PrivacyInfo.xcprivacy`).
+  `Home/`, `Tunnels/`, `Push/`), `Info.plist` (generated from project.yml),
+  `etunnel.entitlements` (aps-environment, Sign in with Apple), `Resources/`
+  (asset catalog with the 1024 icon rendered from `assets/icon.svg`,
+  `PrivacyInfo.xcprivacy`).
 - `Configuration/etunnel.storekit` - StoreKit test products mirroring the
   App Store Connect items; selected in the scheme so Xcode runs never hit
   the real store.
@@ -35,9 +39,21 @@ open etunnel.xcodeproj
 
 Signing is manual: team `EGZFS7M525`, distribution certificate "Apple
 Distribution: Junjun Zhang", profile "etunnel AppStore 2026-12" (App Store,
-bundle `dev.ggcode.etunnel`, push enabled). Recreate the profile through the
-App Store Connect API when it expires (2027-10-19) and update
-`scripts/exportOptions.plist` + `project.yml`.
+bundle `dev.ggcode.etunnel`, push + Sign in with Apple enabled). Recreate the
+profile through the App Store Connect API when it expires (2027-10-19) and
+update `scripts/exportOptions.plist` + `project.yml`.
+
+## Sign in with Apple
+
+`Account/SignInView.swift` is the app's only login. Each tap generates a raw
+nonce, sends Apple its SHA-256 (`request.nonce`) and posts the identity token
+plus the raw nonce to `POST /api/auth/apple`; the server verifies the token
+against Apple's JWKS and answers with the account's API key
+(`APIClient.signInWithApple`). The full name Apple delivers on the first
+authorization is forwarded once. `Push/PushRegistration.swift` registers the
+APNs device token with the signed-in account (`POST /api/me/devices`) and
+removes it on sign-out; alert delivery is provisional (quiet Notification
+Center, no permission prompt).
 
 ## In-app purchases
 
@@ -77,6 +93,14 @@ server verify, finish), consumable unlock, domain registration, a verify
 outage leaving the transaction unfinished until the next sync, and the notice
 after an in-group upgrade. Each test resets the keychain and the mock
 account (`POST /__mock/config {"reset": true}`).
+
+`etunnelTests/AppleSignInTests.swift` covers the login itself: the token ->
+API key exchange (keychain persistence across a relaunch, the returning-user
+case without email/name), a mismatched nonce being rejected, and APNs device
+registration/removal. The mock serves `POST /api/auth/apple` with the same
+nonce rule but without the JWKS check - the real verification is covered by
+`server/auth_apple_native_test.go` with self-signed ES256 tokens.
+(`APIClient.signIn(key)` is compiled into Debug builds only, for these tests.)
 
 The host app stays idle under XCTest (no bootstrap, no StoreKit listener) so
 the test session is in place before the first StoreKit call.

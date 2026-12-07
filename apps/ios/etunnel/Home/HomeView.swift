@@ -27,7 +27,7 @@ struct HomeView: View {
                     } else if api.isSignedIn {
                         HStack { Spacer(); ProgressView(); Spacer() }
                     } else {
-                        Button("Sign in with your API key", action: openAccount)
+                        Button("Sign in with Apple", action: openAccount)
                             .buttonStyle(.borderedProminent)
                     }
                 }

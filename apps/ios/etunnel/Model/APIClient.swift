@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import UIKit
 
 // MARK: - Errors
 
@@ -17,6 +18,7 @@ struct APIError: LocalizedError {
 struct Me: Codable {
     let email: String
     let name: String
+    let provider: String?
     let tier: String
     let tierName: String
     let expiresAt: Date?
@@ -77,6 +79,14 @@ struct Tunnel: Codable, Identifiable {
 }
 
 struct AppStoreToken: Codable { let token: String }
+
+/// `POST /api/auth/apple` answer: the account behind the Apple identity and
+/// its API key (kept in the keychain; the user never sees or types a key).
+struct AppleSignInResponse: Codable {
+    let apiKey: String
+    let email: String?
+    let tier: String?
+}
 
 struct AppleVerifyResult: Codable {
     let ok: Bool
@@ -178,7 +188,8 @@ enum Keychain {
 // MARK: - API client
 
 /// JSON client for the `/api/me*` companion surface. Authenticated with the
-/// account's API key (`Authorization: Bearer`), stored in the keychain.
+/// account's API key (`Authorization: Bearer`), minted by Sign in with Apple
+/// and stored in the keychain - the only login the app offers.
 @MainActor
 final class APIClient: ObservableObject {
     static let shared = APIClient()
@@ -222,6 +233,9 @@ final class APIClient: ObservableObject {
 
     // MARK: Account
 
+    #if DEBUG
+    /// Key sign-in for the hosted tests only (they drive `scripts/mock-api.py`).
+    /// Shipping builds have exactly one login: `signInWithApple`.
     func signIn(_ key: String) async {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -234,6 +248,47 @@ final class APIClient: ObservableObject {
         } catch {
             apiKey = previous
             fail(error)
+        }
+    }
+    #endif
+
+    /// Sign in with Apple: exchanges the identity token for the account's API
+    /// key. `nonce` is the raw nonce whose SHA-256 the token carries (the
+    /// server rejects a token that does not); `name` is the full name Apple
+    /// delivers on the first authorization only.
+    func signInWithApple(identityToken: String, nonce: String, name: String) async {
+        let previous = apiKey
+        apiKey = nil
+        do {
+            let response: AppleSignInResponse = try decoder.decode(
+                AppleSignInResponse.self,
+                from: try await raw("POST", "api/auth/apple",
+                                    body: ["identityToken": identityToken, "nonce": nonce, "name": name]))
+            guard !response.apiKey.isEmpty else {
+                throw APIError(status: 200, message: "server returned no API key")
+            }
+            apiKey = response.apiKey
+            try await refreshMe()
+            Keychain.write(response.apiKey)
+            lastError = nil
+        } catch {
+            apiKey = previous
+            fail(error)
+        }
+    }
+
+    /// Registers this device's APNs token so tunnel events reach it
+    /// (`POST /api/me/devices`). The entitlement pins `aps-environment` to
+    /// production for every build, so the environment is always production.
+    func registerDevice(token: String) async throws {
+        let response: ActionResponse = try await post("api/me/devices", body: [
+            "token": token,
+            "environment": "production",
+            "locale": Locale.current.identifier,
+            "name": UIDevice.current.name,
+        ])
+        if response.ok != true {
+            throw APIError(status: 200, message: "device registration was not acknowledged")
         }
     }
 
@@ -252,7 +307,7 @@ final class APIClient: ObservableObject {
         } catch {
             if (error as? APIError)?.status == 401 {
                 signOut()
-                lastError = "The saved API key was rejected - sign in again."
+                lastError = "Your Apple ID could not be verified - please sign in again."
             } else {
                 fail(error)
             }
@@ -277,6 +332,14 @@ final class APIClient: ObservableObject {
     }
 
     func tunnels() async throws -> [Tunnel] { try await get("api/me/tunnels") }
+
+    /// Forgets this device's APNs token (`DELETE /api/me/devices/{token}`).
+    func removeDevice(token: String) async throws {
+        let response: ActionResponse = try await send("DELETE", "api/me/devices/\(token)")
+        if response.ok != true {
+            throw APIError(status: 200, message: "device removal was not acknowledged")
+        }
+    }
 
     func closeTunnels() async throws {
         let response: ActionResponse = try await post("api/me/close", body: [:])
