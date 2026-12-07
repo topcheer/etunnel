@@ -21,6 +21,8 @@ account and returns its API key, which the app keeps in the keychain as the
   the real store.
 - `etunnelTests/` + `scripts/mock-api.py` - store flow tests against the
   StoreKit test environment and a local stand-in for `/api/me*`.
+- `etunnelUITests/StoreScreenshotTests.swift` - opt-in App Store screenshot
+  run; skipped unless `SCREENSHOT_DIR` is set.
 - `scripts/release-testflight.sh` - archive + upload to App Store Connect.
 - `scripts/exportOptions.plist` - manual signing, `destination: upload`.
 
@@ -105,6 +107,26 @@ What each environment proves against the production server:
   `APPLE_IAP_SANDBOX_EMAILS=*`, which has to stay that way through App
   Review: the reviewers buy in the sandbox with their own Apple Accounts.
 - The full matrix: `deploy/RUNBOOK.md` section 7.
+
+## Store screenshots
+
+The store copy and the submission checklist are in `store-listing.md`.
+Screenshots come from the app itself, on a 6.9-inch simulator (1320 x 2868,
+the iPhone 6.9" size App Store Connect expects), signed in to the mock so the
+email on Home and Account is `tester@example.com` and not a personal address:
+
+```sh
+python3 scripts/mock-api.py 8787 &          # a hosted test run leaves test-key in the keychain
+TEST_RUNNER_SCREENSHOT_DIR=/tmp/etunnel-shots \
+TEST_RUNNER_SCREENSHOT_API_URL=http://127.0.0.1:8787 \
+xcodebuild test -project etunnel.xcodeproj -scheme etunnel \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro Max' \
+  -only-testing:etunnelUITests/StoreScreenshotTests
+```
+
+The taps go through XCTest's automation: a simulator booted without a window
+does not take `idb` taps. Without `SCREENSHOT_DIR` the test is skipped, so an
+ordinary `xcodebuild test` still passes.
 
 ## Store flow tests
 

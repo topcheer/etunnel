@@ -73,12 +73,26 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.ggcode.etunnel.tests
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
+  etunnelUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: etunnelUITests
+    dependencies:
+      - target: etunnel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ggcode.etunnel.uitests
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
 schemes:
   etunnel:
     build:
       targets:
         etunnel: all
         etunnelTests: [test]
+        etunnelUITests: [test]
     run:
       config: Debug
       # Local StoreKit test products mirroring the App Store Connect items
@@ -87,3 +101,4 @@ schemes:
       config: Debug
       targets:
         - etunnelTests
+        - etunnelUITests

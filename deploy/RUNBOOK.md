@@ -128,7 +128,7 @@ systemctl restart etunneld
 1. **`APPLE_IAP_SANDBOX_EMAILS` 保持 `*`，送审前不要收窄。** App 审核在沙盒环境里购买（Apple："App Review evaluates your In-App Purchases in the same sandbox environment you use for testing"），审核员用他们自己的 Apple 账号「通过 Apple 登录」建号，这个账号事先不可能知道；收窄成具体账号 = 审核员买了不解锁 = 2.1 被拒。`*` 只影响沙盒交易，而沙盒交易只来自 TestFlight / 审核 / 开发签名构建，App Store 正式版走 Production、不经过这个开关——所以它可以常驻，残余风险仅是「外部 TestFlight 测试员可免费拿到付费档」，用 TestFlight 分发范围来控制。（此前写的「上架前必须改掉」是错的，2026-12-07 更正；生产二进制在下次部署前仍打印旧提示语。）
 2. 真机走一遍「通过 Apple 登录 → 沙盒购买」（TestFlight build ≥ 4，**不需要沙盒测试员账号**：TestFlight 永远是沙盒环境，购买默认记在「媒体与购买项目」里已登录的 Apple 账号上），看 `appstore:` 日志确认交叉校验与入账；同一台设备确认能收到一条 APNs 推送（登录后日志应有 `push: device registered for <email> (production)`）。
 3. 吊销无人持有 .p8 的旧 APNs key（`9Q76APP67N`、`4XLQ44CT88`），避免遗留可用凭据。
-4. App 审核用截图/说明更新为「通过 Apple 登录」流程（旧截图若展示了 API key 登录页需替换）。
+4. App 审核用截图/说明更新为「通过 Apple 登录」流程：**2026-12-07 已完成**——截图 3 张（1320×2868，演示账号）、审核备注、描述/关键词/副标题/隐私政策链接/分类/免费定价/175 个地区可用性均已通过 ASC API 写入并回读，build 5 已关联到版本 1.0。仍需账号持有人在 ASC 网页完成的三项：审核联系人（姓/名/电话/邮箱）、App 隐私标签（公开 API 不提供）、真机走一遍后点「提交审核」。完整清单与文案事实来源见 `apps/ios/store-listing.md`。
 
 | 变量 | 值 | 前置条件 / 说明 |
 | --- | --- | --- |
