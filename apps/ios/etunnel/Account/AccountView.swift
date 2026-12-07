@@ -35,7 +35,9 @@ struct SignedInView: View {
                         LabeledContent("Environment", value: "Sandbox")
                     }
                     if let short = me.activePaidShort {
-                        LabeledContent("Short subdomain", value: "1 name of \(short.lengthText) · until \(short.expiresAt?.formatted(date: .abbreviated, time: .omitted) ?? "")")
+                        // One purchase is one name: show it once it is picked.
+                        let until = short.expiresAt?.formatted(date: .abbreviated, time: .omitted) ?? ""
+                        LabeledContent("Short subdomain", value: short.registeredName.map { "\($0) · until \(until)" } ?? "1 name of \(short.lengthText) · until \(until)")
                     }
                 }
                 if let limits = me.limits {

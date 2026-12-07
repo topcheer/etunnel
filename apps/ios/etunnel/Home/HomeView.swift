@@ -58,7 +58,8 @@ struct HomeView: View {
                     LabeledContent("Bandwidth", value: "\(limits.bandwidthMbps) Mbps")
                     LabeledContent("Custom subdomains", value: "\(me.domains.count) of \(limits.customDomains)")
                     if let short = me.activePaidShort {
-                        LabeledContent("Short subdomain", value: "\(short.lengthText) · until \(shortDate(short))")
+                        // One purchase is one name: show it once it is picked.
+                        LabeledContent("Short subdomain", value: shortValue(short))
                     }
                 }
             }
@@ -79,6 +80,11 @@ struct HomeView: View {
             return "Renews \(expiry.formatted(date: .abbreviated, time: .shortened))"
         }
         return "Active until \(expiry.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    private func shortValue(_ short: Me.PaidShort) -> String {
+        if let name = short.registeredName { return "\(name) · until \(shortDate(short))" }
+        return "\(short.lengthText) · until \(shortDate(short))"
     }
 
     private func shortDate(_ short: Me.PaidShort) -> String {

@@ -21,15 +21,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 API_KEY = "test-key"
 TOKEN = "11111111-2222-3333-4444-555555555555"
 LOG = "/tmp/etunnel-mock/access.log"
+# Mirror of server/short_domain_stock.go: [a-z0-9-] names, no edge hyphen.
+SUPPLY = {1: 36, 2: 1296, 3: 47952}
 lock = threading.RLock()  # log_message() runs inside handle_request()'s critical section
 state = {"tier": "free", "expiresAt": None, "domains": [], "paidShort": None, "sub": None, "closed": 0, "failVerify": False,
-         "identity": None, "devices": [], "rejectKey": False}  # identity: {sub, email, name} of the signed-in Apple user; rejectKey: answer 401 so the app signs out
+         "identity": None, "devices": [], "rejectKey": False,
+         "soldOut": [], "soldOutOnVerify": []}  # soldOut: lengths the Store shows as taken; soldOutOnVerify: the 409 the server answers when the last unit went during the purchase
+# identity: {sub, email, name} of the signed-in Apple user; rejectKey: answer 401 so the app signs out
 INITIAL = copy.deepcopy(state)  # reset target (state holds a list, so a shallow copy would share it)
 last = {}  # fields of the most recent verified transaction (test debugging)
 
 
 def rfc(days=0):
     return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+
+
+def paid_covers(name):
+    """The server's accountMayUseShortDomain: the purchase is of this length and either unspent or already this name."""
+    ps = state["paidShort"]
+    return bool(ps and ps.get("len") == len(name) and (not ps.get("name") or ps.get("name") == name))
+
+
+def stock():
+    """Inventory per length as /api/me reports it: registered names plus unspent purchases."""
+    taken = {n: sum(1 for d in state["domains"] if len(d) == n) for n in SUPPLY}
+    ps = state["paidShort"]
+    if ps and not ps.get("name") and ps.get("len") in taken:
+        taken[ps["len"]] += 1
+    return {str(n): {"total": SUPPLY[n], "remaining": 0 if n in state["soldOut"] else max(0, SUPPLY[n] - taken[n])} for n in SUPPLY}
 
 
 def me():
@@ -45,6 +64,7 @@ def me():
         "created": rfc(-30), "expiresAt": state["expiresAt"] or "0001-01-01T00:00:00Z", "lapsedAt": "0001-01-01T00:00:00Z",
         "domains": [{"name": d, "url": "https://" + d + ".t.etun.uk"} for d in state["domains"]],
         "paidShort": state["paidShort"],
+        "shortDomainStock": stock(),
         "subscription": sub,
         "serverVersion": "mock",
         "tierName": tier.capitalize(),
@@ -115,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
                     state.clear()
                     state.update(copy.deepcopy(INITIAL))  # lists/dicts must not be shared with INITIAL
                 # paidShort/sub are dicts a test may want to overwrite mid-run.
-                state.update({k: v for k, v in body.items() if k in state and (not isinstance(state[k], (list, dict)) or k in ("paidShort", "sub"))})
+                state.update({k: v for k, v in body.items() if k in state and (not isinstance(state[k], (list, dict)) or k in ("paidShort", "sub", "soldOut", "soldOutOnVerify"))})
             return self.send(200, {"ok": True})
         if self.command == "POST" and self.path.split("?")[0] == "/api/auth/apple":
             return self.apple_sign_in()
@@ -151,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "appAccountToken missing from the transaction"})
                 if pid.startswith("etunnel.shortdomain."):
                     n = int(pid.rsplit(".", 1)[1])
+                    if n in state["soldOutOnVerify"]:
+                        # The server's 409: sold out, the purchase is NOT consumed.
+                        return self.send(409, {"error": "sold out: every subdomain of this length is taken. Your purchase is kept and applied as soon as a name is released.", "code": "short_domain_sold_out"})
                     state["paidShort"] = {"len": n, "expiresAt": rfc(30)}
                     return self.send(200, {"ok": True, "productId": pid, "productType": "Consumable", "environment": "Xcode", "status": "active", "entitlement": "short-domain-%d" % n})
                 tier = "pro" if pid == "etunnel.pro.monthly" else "starter"
@@ -160,20 +183,26 @@ class Handler(BaseHTTPRequestHandler):
                 name = (self.body().get("domain") or "").strip().lower()
                 if not name.isalnum():
                     return self.send(400, {"error": "invalid subdomain: use letters and digits", "got": name})
-                if len(name) <= 3 and not (state["paidShort"] and state["paidShort"]["len"] == len(name)):
+                if len(name) <= 3 and name not in state["domains"] and not paid_covers(name):
                     return self.send(402, {"error": "premium subdomain: purchase required", "product": "short-domain-%d" % len(name), "price_cents": 100 * (4 - len(name))})
                 # Same gate as the server's TryClaimDomain: a name covered by a live
                 # short-domain entitlement bypasses the plan quota, everything else
                 # needs a free slot (tier limits as in me()).
-                covered = len(name) <= 3 and bool(state["paidShort"] and state["paidShort"]["len"] == len(name))
+                covered = len(name) <= 3 and paid_covers(name)
                 if name not in state["domains"] and not covered and len(state["domains"]) >= {"free": 1, "starter": 1, "pro": 5}[state["tier"]]:
                     return self.send(403, {"error": "tier domain limit reached (upgrade for more)"})
                 if name not in state["domains"]:
                     state["domains"].append(name)
+                # One purchase is one name: the claim spends it.
+                if covered and state["paidShort"] and not state["paidShort"].get("name"):
+                    state["paidShort"]["name"] = name
                 return self.send(200, {"message": "domain " + name + " added"})
             if self.command == "DELETE" and path.startswith("/api/me/domain/"):
                 name = path.rsplit("/", 1)[1]
                 state["domains"] = [d for d in state["domains"] if d != name]
+                # Removing the name frees the purchase for a replacement.
+                if state["paidShort"] and state["paidShort"].get("name") == name:
+                    state["paidShort"]["name"] = ""
                 return self.send(200, {"message": "removed " + name})
             if self.command == "POST" and path == "/api/me/close":
                 state["closed"] += 1

@@ -24,6 +24,9 @@ struct Me: Codable {
     let expiresAt: Date?
     let domains: [DomainView]
     let paidShort: PaidShort?
+    /// Inventory per name length ("1", "2", "3"): the supply of 1-3
+    /// character names is finite, a sold-out length cannot be bought.
+    let shortDomainStock: [String: ShortDomainStock]?
     let subscription: Subscription?
     let limits: Limits?
     let tunnels: TunnelsCount?
@@ -36,9 +39,26 @@ struct Me: Codable {
     struct PaidShort: Codable {
         let len: Int
         let expiresAt: Date?
+        /// The name registered under this purchase; nil until it is picked.
+        /// One purchase covers exactly ONE name of that length.
+        let name: String?
 
         /// "1 character" / "3 characters": the name length this purchase unlocks.
         var lengthText: String { "\(len) character\(len == 1 ? "" : "s")" }
+
+        /// The purchase's registered name, once picked.
+        var registeredName: String? {
+            guard let name, !name.isEmpty else { return nil }
+            return name
+        }
+    }
+    struct ShortDomainStock: Codable {
+        let total: Int
+        let remaining: Int
+
+        var soldOut: Bool { remaining <= 0 }
+        /// "35 of 36 left"
+        var text: String { "\(remaining.formatted()) of \(total.formatted()) left" }
     }
     struct Subscription: Codable {
         let source: String
@@ -75,6 +95,9 @@ struct Me: Codable {
 
     /// Short enough to need the paid entitlement (1-3 characters).
     static func needsShortDomainEntitlement(_ name: String) -> Bool { (1...3).contains(name.count) }
+
+    /// The inventory of one name length (nil on a server without it).
+    func shortDomainStock(len: Int) -> ShortDomainStock? { shortDomainStock?[String(len)] }
 
 }
 

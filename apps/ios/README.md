@@ -112,21 +112,37 @@ What each environment proves against the production server:
 
 The number in `etunnel.shortdomain.N` / `short-domain-N` is the **name
 length** the purchase unlocks, not a quantity: one purchase lets the account
-register one N-character name (`a.t.etun.uk`, `ai.t.etun.uk`, `dev.t.etun.uk`)
+register **one** N-character name (`a.t.etun.uk`, `ai.t.etun.uk`, `dev.t.etun.uk`)
 for 30 days, **in addition to** the plan's custom-subdomain quota. Shorter
 names are rarer and cost more (1 char $2.99 > 2 chars $1.99 > 3 chars
 $0.99 in the USA store; other storefronts show Apple's equalized price).
 The Store rows spell this out with an example name, because "1 costs more
 than 3" reads as reversed otherwise.
 
+**Inventory.** The supply is finite by construction - 36 one-, 1,296 two-
+and 47,952 three-character names (`[a-z0-9-]`, no edge hyphen) - and each
+purchase takes one unit: a registered name, or an entitlement whose name is
+not picked yet. `/api/me` reports it as `shortDomainStock`
+(`{"1": {total, remaining}, ...}`); the Store caption shows what is left
+and a sold-out length has no buy button. The server enforces it on every
+channel: checkout answers 409, the payment webhook 5xx (the provider
+retries), and Apple's notification / the app's `/verify` leave the purchase
+**unconsumed** - the app keeps the transaction unfinished and its next sync
+applies it once a name is released (expiry and refund put units back).
+
 Server side the entitlement is `Account.PaidShort` (`paidShort` in
-`/api/me`: `{len, expiresAt}`), released at expiry or on refund. It is
+`/api/me`: `{len, expiresAt, name}`), released at expiry or on refund. It is
 persisted in Postgres as the `paid_short` column - a grant that is not
 written is dropped by the store's 5s poll, which is exactly what happened to
 the first sandbox purchase (consumed marker written, entitlement gone).
 `applyAppleConsumable` applies check + grant + marker in one critical
 section: the webhook and the app's `/verify` carry the same transaction
 within milliseconds.
+
+**One purchase, one name.** The claim records the chosen name on the
+entitlement (`name`) in the same critical section as the append, so a
+second name of that length is another purchase (the 402 again); removing
+the name frees it for a replacement.
 
 In the app: Home and Account show the entitlement while it runs
 (`Me.activePaidShort`, nil once lapsed); Tunnels → Custom subdomains has the

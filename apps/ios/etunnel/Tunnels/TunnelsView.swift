@@ -88,9 +88,17 @@ struct TunnelsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Short subdomain included")
                             .font(.callout.weight(.semibold))
-                        Text("Register one \(short.lengthText) name in addition to the plan quota, until \(shortDate(short)).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        // One purchase covers exactly one name: either the one
+                        // it registered, or the one still to pick.
+                        if let name = short.registeredName {
+                            Text("\(name).\(base ?? "…") is registered under this \(short.lengthText) purchase, until \(shortDate(short)). Remove it to pick a different name of that length.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Register one \(short.lengthText) name in addition to the plan quota, until \(shortDate(short)).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .accessibilityIdentifier("tunnels.shortEntitlement")
@@ -101,15 +109,22 @@ struct TunnelsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\"\(typedName)\" is a premium \(typedName.count) character\(typedName.count == 1 ? "" : "s") name.")
                         .font(.callout)
-                    Text("Buy \(product.displayName) (\(product.displayPrice)) to register it for 30 days.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Buy \(product.displayName) · \(product.displayPrice)") {
-                        Task { await buyThenAdd(product) }
+                    if api.me?.shortDomainStock(len: typedName.count)?.soldOut == true {
+                        // Finite supply: nothing to buy until a name is released.
+                        Text("Sold out: every \(typedName.count)-character name is taken. Names return to the store when a purchase expires.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Buy \(product.displayName) (\(product.displayPrice)) to register it for 30 days.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Buy \(product.displayName) · \(product.displayPrice)") {
+                            Task { await buyThenAdd(product) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.purchasingID != nil)
+                        .accessibilityIdentifier("tunnels.buyPremium")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.purchasingID != nil)
-                    .accessibilityIdentifier("tunnels.buyPremium")
                 }
             } else if quotaFull, let me = api.me, let limits = me.limits {
                 VStack(alignment: .leading, spacing: 8) {
@@ -160,6 +175,7 @@ struct TunnelsView: View {
 
     private var suffixNote: String {
         guard let short = api.me?.activePaidShort else { return "" }
+        if let name = short.registeredName { return " · + 1 short (\(name))" }
         return " · + 1 short (\(short.lengthText))"
     }
 
@@ -226,7 +242,11 @@ struct TunnelsView: View {
     private func buyThenAdd(_ product: Product) async {
         let name = typedName
         await store.purchase(product)
+        // The Store tab shows store.errorMessage; this tab must say it too
+        // (sold out, not signed in), or the tapped button does nothing.
+        if let message = store.errorMessage { error = message }
         guard api.me?.activePaidShort != nil else { return } // cancelled, failed or still pending
+        error = nil
         newDomain = name
         await add()
     }

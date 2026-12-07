@@ -79,6 +79,7 @@ final class StoreFlowTests: XCTestCase {
         try await api.addDomain("ab")
         XCTAssertEqual(api.lastAction, "domain ab added")
         XCTAssertTrue(api.me?.domains.contains { $0.name == "ab" } ?? false)
+        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "ab", "the purchase is spent on the name it registered")
 
         // Everything the server accepted is finished; nothing waits for a retry.
         // finish() settles asynchronously in the StoreKit daemon, so poll briefly.
@@ -151,6 +152,22 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertEqual(api.me?.activePaidShort?.lengthText, "3 characters")
         try await api.addDomain("dev")
         XCTAssertTrue(api.me?.domains.contains { $0.name == "dev" } ?? false)
+        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "dev")
+
+        // One purchase is one name: a second 3-character name is another
+        // purchase; removing the first frees it for a replacement.
+        XCTAssertEqual(api.me?.shortDomainStock(len: 3)?.total, 47_952)
+        do {
+            try await api.addDomain("api")
+            XCTFail("expected the second name to need its own purchase")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 402)
+            XCTAssertEqual(error.product, "short-domain-3")
+        }
+        try await api.removeDomain("dev")
+        XCTAssertNil(api.me?.activePaidShort?.registeredName)
+        try await api.addDomain("api")
+        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "api")
 
         // Lapsed: the server released the name, the UI must not offer it.
         try await configure(#"{"paidShort": {"len": 3, "expiresAt": "2020-01-01T00:00:00Z"}}"#)
@@ -159,6 +176,38 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertNil(api.me?.activePaidShort)
         XCTAssertTrue(Me.needsShortDomainEntitlement("ab"))
         XCTAssertFalse(Me.needsShortDomainEntitlement("abcd"))
+    }
+
+    /// Finite supply: a sold-out length is refused before StoreKit opens a
+    /// sheet, and the server's 409 (the last unit gone between the check and
+    /// the purchase) leaves the transaction unfinished until the next sync
+    /// applies it.
+    func testSoldOutLengthIsNotPurchased() async throws {
+        try await configure(#"{"reset": true, "soldOut": [2]}"#)
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        XCTAssertEqual(api.me?.shortDomainStock(len: 1)?.text, "36 of 36 left")
+        XCTAssertEqual(api.me?.shortDomainStock(len: 2)?.soldOut, true)
+        let store = StoreManager(api: api)
+        await store.load()
+        await store.purchase(try XCTUnwrap(store.product("etunnel.shortdomain.2")))
+        XCTAssertEqual(store.errorMessage, "Sold out: every 2-character name is taken. Names return to the store when a purchase expires.")
+        XCTAssertNil(store.notice)
+        XCTAssertNil(api.me?.paidShort)
+
+        try await configure(#"{"reset": true, "soldOutOnVerify": [2]}"#)
+        await store.purchase(try XCTUnwrap(store.product("etunnel.shortdomain.2")))
+        XCTAssertTrue(store.errorMessage?.hasPrefix("sold out") == true, "\(store.errorMessage ?? "nil")")
+        XCTAssertNil(api.me?.paidShort, "a sold-out purchase grants nothing yet")
+        let waiting = await unfinishedCount(settlesTo: 1)
+        XCTAssertEqual(waiting, 1, "the purchase waits for a name instead of being finished")
+
+        try await configure(#"{"soldOutOnVerify": []}"#)
+        await store.syncEntitlements(force: true)
+        XCTAssertEqual(store.notice, "Purchase restored.")
+        XCTAssertEqual(api.me?.activePaidShort?.len, 2)
+        let settled = await unfinishedCount(settlesTo: 0)
+        XCTAssertEqual(settled, 0)
     }
 
     func testPurchaseSurvivesServerOutage() async throws {

@@ -74,8 +74,15 @@ struct StoreView: View {
                 }
             }
             .navigationTitle("Store")
-            .task { await store.load() }
-            .refreshable { await store.reload() }
+            .task {
+                await store.load()
+                // Stock counts move with every purchase: read them fresh.
+                _ = try? await api.refreshMe()
+            }
+            .refreshable {
+                await store.reload()
+                _ = try? await api.refreshMe()
+            }
         }
     }
 
@@ -87,17 +94,20 @@ struct StoreView: View {
     /// One short-subdomain product. The number in the product is the NAME
     /// LENGTH it unlocks (1-3 characters), not a quantity - the row says so
     /// with an example, because "1 costs more than 3" reads as reversed
-    /// otherwise.
+    /// otherwise. The supply is finite, so the caption shows what is left
+    /// and a sold-out length has no buy button.
     private func shortDomainRow(_ product: Product) -> some View {
         let n = StoreManager.nameLength(product.id) ?? 0
+        let stock = n > 0 ? api.me?.shortDomainStock(len: n) : nil
         return ProductRow(
             product: product,
             title: n > 0 ? "\(n)-character name" : product.displayName,
             subtitle: n > 0 ? "Register one \(n)-character subdomain, e.g. \(example(n)).\(base)" : product.description,
-            caption: "One purchase · 30 days",
+            caption: stock.map { "\($0.text) · 30 days" } ?? "One purchase · 30 days",
             isCurrent: false,
             purchasingID: store.purchasingID,
-            highlighted: store.focusProductID == product.id
+            highlighted: store.focusProductID == product.id,
+            soldOut: stock?.soldOut == true
         ) {
             await store.purchase(product)
         }
@@ -109,7 +119,16 @@ struct StoreView: View {
         }.joined(separator: " · ")
         return Text("The number is the name's length, not a quantity: shorter names are rarer, so they cost more."
                     + (prices.isEmpty ? "" : " Prices: " + prices + ".")
-                    + " A purchase lets this account register one name of that length for 30 days, under Tunnels → Custom subdomains.")
+                    + " The supply is finite - " + supplyText + " exist - and one purchase registers one name of that length for 30 days, under Tunnels → Custom subdomains.")
+    }
+
+    /// "36 one-, 1,296 two- and 47,952 three-character names", from the
+    /// server's inventory (the fallback is the server's own supply table).
+    private var supplyText: String {
+        func total(_ n: Int) -> Int {
+            api.me?.shortDomainStock(len: n)?.total ?? [1: 36, 2: 1_296, 3: 47_952][n]!
+        }
+        return "\(total(1).formatted()) one-, \(total(2).formatted()) two- and \(total(3).formatted()) three-character names"
     }
 
     private func example(_ n: Int) -> String {
@@ -140,6 +159,8 @@ struct ProductRow: View {
     let isCurrent: Bool
     let purchasingID: String?
     var highlighted = false
+    /// No buy button: every name of this length is taken.
+    var soldOut = false
     let buy: () async -> Void
 
     var body: some View {
@@ -161,6 +182,11 @@ struct ProductRow: View {
                     .foregroundStyle(.green)
             } else if purchasingID == product.id {
                 ProgressView()
+            } else if soldOut {
+                Text("Sold out")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("soldout.\(product.id)")
             } else {
                 Button(product.displayPrice) {
                     Task { await buy() }

@@ -122,6 +122,15 @@ final class StoreManager: ObservableObject {
         purchasingID = product.id
         defer { purchasingID = nil }
         do {
+            // A short-domain length can sell out: ask the server right before
+            // the sheet, so the last unit is not promised twice.
+            if let n = Self.nameLength(product.id) {
+                _ = try? await api.refreshMe()
+                if api.me?.shortDomainStock(len: n)?.soldOut == true {
+                    errorMessage = "Sold out: every \(n)-character name is taken. Names return to the store when a purchase expires."
+                    return
+                }
+            }
             let token = try await api.appStoreToken()
             let result = try await product.purchase(options: [.appAccountToken(token)])
             switch result {
@@ -141,6 +150,10 @@ final class StoreManager: ObservableObject {
                 break
             }
         } catch {
+            // A 409 "sold out" (the last unit went between the check and the
+            // purchase) carries the server's wording for the buyer; the
+            // transaction stays unfinished and the next sync applies it once
+            // a name is free.
             errorMessage = (error as? APIError)?.message ?? error.localizedDescription
         }
     }
