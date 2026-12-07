@@ -1,0 +1,130 @@
+{
+  "identifier" : "E7A1C2D3",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "0.99",
+      "familyShareable" : false,
+      "internalID" : "6E000000000000000000000000000003",
+      "localizations" : [
+        {
+          "description" : "Reserve a 3-char subdomain for 30 days.",
+          "displayName" : "3-Character Subdomain",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "etunnel.shortdomain.3",
+      "referenceName" : "Short Subdomain 3 chars",
+      "type" : "Consumable"
+    },
+    {
+      "displayPrice" : "1.99",
+      "familyShareable" : false,
+      "internalID" : "6E000000000000000000000000000002",
+      "localizations" : [
+        {
+          "description" : "Reserve a 2-char subdomain for 30 days.",
+          "displayName" : "2-Character Subdomain",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "etunnel.shortdomain.2",
+      "referenceName" : "Short Subdomain 2 chars",
+      "type" : "Consumable"
+    },
+    {
+      "displayPrice" : "2.99",
+      "familyShareable" : false,
+      "internalID" : "6E000000000000000000000000000001",
+      "localizations" : [
+        {
+          "description" : "Reserve a 1-char subdomain for 30 days.",
+          "displayName" : "1-Character Subdomain",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "etunnel.shortdomain.1",
+      "referenceName" : "Short Subdomain 1 char",
+      "type" : "Consumable"
+    }
+  ],
+  "settings" : {
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+
+    ]
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "6E000000000000000000000000010000",
+      "localizations" : [
+        {
+          "description" : "eTunnel plans",
+          "displayName" : "eTunnel Plans",
+          "locale" : "en_US"
+        }
+      ],
+      "name" : "eTunnel Plans",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "9.99",
+          "familyShareable" : false,
+          "groupNumber" : 2,
+          "internalID" : "6E000000000000000000000000020002",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "30-day tunnels, 20 tunnels, 5 subdomains.",
+              "displayName" : "Pro",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "etunnel.pro.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "eTunnel Pro Monthly",
+          "subscriptionGroupID" : "6E000000000000000000000000010000",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "2.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "6E000000000000000000000000020001",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "72h tunnels, 10 Mbps, 5 tunnels, 1 subdomain.",
+              "displayName" : "Starter",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "etunnel.starter.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "eTunnel Starter Monthly",
+          "subscriptionGroupID" : "6E000000000000000000000000010000",
+          "type" : "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 3,
+    "minor" : 0
+  }
+}

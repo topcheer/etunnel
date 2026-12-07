@@ -1,0 +1,341 @@
+import Foundation
+import Security
+
+// MARK: - Errors
+
+/// A non-2xx answer from the etunnel API (`{"error": "...", ...}`).
+struct APIError: LocalizedError {
+    let status: Int
+    let message: String
+    /// Server product id on a 402 "premium subdomain: purchase required".
+    var product: String?
+    var errorDescription: String? { message }
+}
+
+// MARK: - Models (mirror the JSON of server/api_user.go)
+
+struct Me: Codable {
+    let email: String
+    let name: String
+    let tier: String
+    let tierName: String
+    let expiresAt: Date?
+    let domains: [DomainView]
+    let paidShort: PaidShort?
+    let subscription: Subscription?
+    let limits: Limits?
+    let tunnels: TunnelsCount?
+
+    struct DomainView: Codable, Hashable, Identifiable {
+        let name: String
+        let url: String
+        var id: String { name }
+    }
+    struct PaidShort: Codable {
+        let len: Int
+        let expiresAt: Date?
+    }
+    struct Subscription: Codable {
+        let source: String
+        let productId: String?
+        let autoRenew: Bool
+        let expiresAt: Date?
+        let environment: String?
+    }
+    struct Limits: Codable {
+        let customDomains: Int
+        let maxTunnels: Int
+        let bandwidthMbps: Int
+        let ttlSeconds: Int
+        let paid: Bool
+    }
+    struct TunnelsCount: Codable {
+        let active: Int
+        let max: Int
+    }
+
+    /// Expiry that is still in the future; nil when the account has no running period.
+    var activeExpiry: Date? {
+        guard let e = GoDate.meaningful(expiresAt), e > Date() else { return nil }
+        return e
+    }
+}
+
+struct Tunnel: Codable, Identifiable {
+    let subdomain: String
+    let url: String
+    let custom: Bool
+    let live: Bool
+    let started: Date
+    let expiresAt: Date?
+    let durationSeconds: Int
+    let requests: Int
+    let bytesIn: Int
+    let bytesOut: Int
+    let visitors: Int
+    var id: String { subdomain + "@" + String(Int(started.timeIntervalSince1970)) }
+}
+
+struct AppStoreToken: Codable { let token: String }
+
+struct AppleVerifyResult: Codable {
+    let ok: Bool
+    let status: String
+    let productId: String?
+    let productType: String?
+    let environment: String?
+    let tier: String?
+    let entitlement: String?
+    let expiresAt: Date?
+}
+
+/// `{ok}` / `{message}` / `{closed}` answers of the action endpoints.
+struct ActionResponse: Codable {
+    let ok: Bool?
+    let message: String?
+    let closed: Int?
+    var text: String {
+        if let message = message { return message }
+        if let closed = closed { return "Closed \(closed) tunnel\(closed == 1 ? "" : "s")" }
+        return ok == true ? "Done" : ""
+    }
+}
+
+// MARK: - Dates
+
+enum GoDate {
+    private static let formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    /// Parses Go's RFC3339Nano output by dropping the fractional seconds.
+    static func parse(_ raw: String) -> Date? {
+        var text = Substring(raw)
+        if let dot = text.firstIndex(of: ".") {
+            let rest = text[text.index(after: dot)...]
+            if let tz = rest.firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
+                text = text[text.startIndex..<dot] + rest[tz...]
+            } else {
+                text = text[text.startIndex..<dot] + "Z"
+            }
+        }
+        return formatter.date(from: String(text))
+    }
+
+    /// Go's zero time ("0001-01-01T00:00:00Z") is how the server says "none".
+    static func meaningful(_ date: Date?) -> Date? {
+        guard let date = date, date.timeIntervalSince1970 > 0 else { return nil }
+        return date
+    }
+}
+
+// MARK: - Keychain
+
+enum Keychain {
+    private static let service = "dev.ggcode.etunnel"
+    private static let account = "api-key"
+
+    static func read() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func write(_ value: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = Data(value.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// MARK: - API client
+
+/// JSON client for the `/api/me*` companion surface. Authenticated with the
+/// account's API key (`Authorization: Bearer`), stored in the keychain.
+@MainActor
+final class APIClient: ObservableObject {
+    static let shared = APIClient()
+
+    let baseURL: URL
+    @Published private(set) var apiKey: String?
+    @Published private(set) var me: Me?
+    @Published var lastError: String?
+    @Published var lastAction: String?
+
+    private let session: URLSession
+    private let decoder: JSONDecoder
+
+    init(baseURL: URL? = nil) {
+        self.baseURL = baseURL ?? Self.configuredBaseURL()
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        session = URLSession(configuration: cfg)
+        decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            guard let date = GoDate.parse(raw) else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "unsupported date \(raw)"))
+            }
+            return date
+        }
+        apiKey = Keychain.read()
+    }
+
+    /// `-apiBaseURL <url>` (launch argument) points the app at a local server for tests.
+    private static func configuredBaseURL() -> URL {
+        if let raw = UserDefaults.standard.string(forKey: "apiBaseURL"),
+           let url = URL(string: raw), let scheme = url.scheme, !scheme.isEmpty {
+            return url
+        }
+        return URL(string: "https://t.etun.uk")!
+    }
+
+    var isSignedIn: Bool { apiKey != nil }
+    var tierName: String { me?.tierName ?? "Free" }
+
+    // MARK: Account
+
+    func signIn(_ key: String) async {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let previous = apiKey
+        apiKey = trimmed
+        do {
+            try await refreshMe()
+            Keychain.write(trimmed)
+            lastError = nil
+        } catch {
+            apiKey = previous
+            fail(error)
+        }
+    }
+
+    func signOut() {
+        Keychain.delete()
+        apiKey = nil
+        me = nil
+        lastError = nil
+    }
+
+    /// Refreshes the account; a 401 means the stored key is no longer valid.
+    func bootstrap() async {
+        guard isSignedIn else { return }
+        do {
+            try await refreshMe()
+        } catch {
+            if (error as? APIError)?.status == 401 {
+                signOut()
+                lastError = "The saved API key was rejected - sign in again."
+            } else {
+                fail(error)
+            }
+        }
+    }
+
+    // MARK: Endpoints
+
+    func refreshMe() async throws { me = try await get("api/me") }
+
+    /// The stable UUID sent as StoreKit `appAccountToken`.
+    func appStoreToken() async throws -> UUID {
+        let response: AppStoreToken = try await get("api/me/appstore-token")
+        guard let uuid = UUID(uuidString: response.token) else {
+            throw APIError(status: 200, message: "server returned an invalid appAccountToken")
+        }
+        return uuid
+    }
+
+    func verifyApple(_ signedTransaction: String) async throws -> AppleVerifyResult {
+        try await post("api/billing/apple/verify", body: ["signedTransaction": signedTransaction])
+    }
+
+    func tunnels() async throws -> [Tunnel] { try await get("api/me/tunnels") }
+
+    func closeTunnels() async throws {
+        let response: ActionResponse = try await post("api/me/close", body: [:])
+        lastAction = response.text
+    }
+
+    func addDomain(_ name: String) async throws {
+        let response: ActionResponse = try await post("api/me/domain", body: ["domain": name])
+        lastAction = response.text
+        try await refreshMe()
+    }
+
+    func removeDomain(_ name: String) async throws {
+        let response: ActionResponse = try await send("DELETE", "api/me/domain/\(name)")
+        lastAction = response.text
+        try await refreshMe()
+    }
+
+    // MARK: Transport
+
+    private func fail(_ error: Error) {
+        lastError = (error as? APIError)?.message ?? error.localizedDescription
+    }
+
+    private func get<T: Decodable>(_ path: String) async throws -> T {
+        try await send("GET", path)
+    }
+
+    private func post<T: Decodable>(_ path: String, body: [String: Any]) async throws -> T {
+        try await send("POST", path, body: body)
+    }
+
+    private func send<T: Decodable>(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> T {
+        try decoder.decode(T.self, from: try await raw(method, path, body: body))
+    }
+
+    private func raw(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> Data {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let apiKey = apiKey {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        if let body = body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw APIError(status: status,
+                           message: Self.field(data, "error") ?? "HTTP \(status)",
+                           product: Self.field(data, "product"))
+        }
+        return data
+    }
+
+    private static func field(_ data: Data, _ key: String) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object[key] as? String
+    }
+}

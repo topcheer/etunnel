@@ -1,0 +1,143 @@
+import StoreKit
+import StoreKitTest
+import XCTest
+@testable import etunnel
+
+/// Store + API flow against the StoreKit test environment
+/// (Configuration/etunnel.storekit) and a local stand-in for t.etun.uk
+/// (scripts/mock-api.py on 127.0.0.1:8787).
+@MainActor
+final class StoreFlowTests: XCTestCase {
+    private var session: SKTestSession!
+    private let mock = URL(string: "http://127.0.0.1:8787")!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        // The keychain outlives the app: start every test signed out.
+        Keychain.delete()
+        session = try SKTestSession(configurationFileNamed: "etunnel")
+        session.disableDialogs = true
+        session.clearTransactions()
+    }
+
+    /// Test control for scripts/mock-api.py (account reset, verify failures).
+    private func configure(_ json: String) async throws {
+        var request = URLRequest(url: mock.appendingPathComponent("__mock/config"))
+        request.httpMethod = "POST"
+        request.httpBody = Data(json.utf8)
+        _ = try await URLSession.shared.data(for: request)
+    }
+
+    func testGoDateParsesGoZeroAndNanoTimes() {
+        XCTAssertEqual(GoDate.parse("2026-12-07T00:24:03Z")?.timeIntervalSince1970, 1796603043)
+        XCTAssertEqual(GoDate.parse("2026-12-07T00:24:03.123456789Z")?.timeIntervalSince1970, 1796603043)
+        XCTAssertEqual(GoDate.parse("2026-12-07T08:24:03.5+08:00")?.timeIntervalSince1970, 1796603043)
+        XCTAssertNil(GoDate.meaningful(GoDate.parse("0001-01-01T00:00:00Z")))
+        XCTAssertNil(GoDate.parse("yesterday"))
+    }
+
+    func testSignInProductsAndRedeemPurchases() async throws {
+        try await configure(#"{"reset": true}"#)
+        let api = APIClient(baseURL: mock)
+
+        // A wrong key is rejected and not stored.
+        await api.signIn("wrong-key")
+        XCTAssertNil(api.apiKey)
+        XCTAssertNotNil(api.lastError)
+
+        await api.signIn("test-key")
+        XCTAssertEqual(api.me?.email, "tester@example.com")
+        XCTAssertEqual(api.me?.tier, "free")
+        XCTAssertNil(api.me?.activeExpiry, "Go zero time decodes as no expiry")
+
+        let store = StoreManager(api: api)
+        await store.load()
+        XCTAssertEqual(store.products.count, 5, "all StoreKit test products load")
+
+        // A 2-char name needs its entitlement: the 402 names the product.
+        do {
+            try await api.addDomain("ab")
+            XCTFail("expected the premium-name 402")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 402)
+            XCTAssertEqual(error.product, "short-domain-2")
+        }
+
+        let starter = try XCTUnwrap(store.product("etunnel.starter.monthly"))
+        await store.purchase(starter)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.notice, "Starter plan active.")
+        XCTAssertEqual(api.me?.tier, "starter")
+        XCTAssertEqual(api.me?.subscription?.source, "apple")
+        XCTAssertNotNil(api.me?.activeExpiry)
+
+        let two = try XCTUnwrap(store.product("etunnel.shortdomain.2"))
+        await store.purchase(two)
+        XCTAssertEqual(store.notice, "2-Character Subdomain unlocked.")
+        XCTAssertEqual(api.me?.paidShort?.len, 2)
+
+        try await api.addDomain("ab")
+        XCTAssertEqual(api.lastAction, "domain ab added")
+        XCTAssertTrue(api.me?.domains.contains { $0.name == "ab" } ?? false)
+
+        // Everything the server accepted is finished; nothing waits for a retry.
+        var unfinished = 0
+        for await _ in Transaction.unfinished {
+            unfinished += 1
+        }
+        XCTAssertEqual(unfinished, 0)
+    }
+
+    /// Buying Pro while Starter is active: the local StoreKit test environment
+    /// hands back the group's existing transaction (the sandbox performs a real
+    /// upgrade), so the assertion is about the app's honesty rather than the
+    /// environment: the notice names what the server actually granted.
+    func testInGroupUpgradeNoticeMatchesGrantedProduct() async throws {
+        try await configure(#"{"reset": true}"#)
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        let store = StoreManager(api: api)
+        await store.load()
+        await store.purchase(try XCTUnwrap(store.product("etunnel.starter.monthly")))
+        XCTAssertEqual(api.me?.tier, "starter")
+
+        await store.purchase(try XCTUnwrap(store.product("etunnel.pro.monthly")))
+        XCTAssertNil(store.errorMessage)
+        let granted = try XCTUnwrap(api.me?.subscription?.productId)
+        let grantedProduct = try XCTUnwrap(store.product(granted))
+        XCTAssertTrue(store.notice?.hasPrefix(grantedProduct.displayName) == true,
+                      "\(store.notice ?? "nil") does not describe \(granted)")
+        XCTAssertEqual(api.me?.tier, granted == "etunnel.pro.monthly" ? "pro" : "starter")
+    }
+
+    func testPurchaseSurvivesServerOutage() async throws {
+        try await configure(#"{"reset": true}"#)
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        let store = StoreManager(api: api)
+        await store.load()
+        let starter = try XCTUnwrap(store.product("etunnel.starter.monthly"))
+
+        // Server down for verification: the transaction must stay unfinished.
+        try await configure(#"{"failVerify": true}"#)
+
+        await store.purchase(starter)
+        XCTAssertEqual(api.me?.tier, "free", "nothing applied while the server fails")
+        var unfinished = 0
+        for await _ in Transaction.unfinished {
+            unfinished += 1
+        }
+        XCTAssertEqual(unfinished, 1, "an unverified purchase is not finished")
+
+        // Server back: the next sync re-sends it and finishes it.
+        try await configure(#"{"failVerify": false}"#)
+        await store.syncEntitlements(force: true)
+        XCTAssertEqual(store.notice, "Purchase restored.")
+        XCTAssertEqual(api.me?.tier, "starter")
+        unfinished = 0
+        for await _ in Transaction.unfinished {
+            unfinished += 1
+        }
+        XCTAssertEqual(unfinished, 0)
+    }
+}

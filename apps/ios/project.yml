@@ -50,7 +50,39 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: false
+          # `-apiBaseURL http://127.0.0.1:<port>` runs the app against scripts/mock-api.py in the simulator
+          NSAllowsLocalNetworking: true
     entitlements:
       path: etunnel/etunnel.entitlements
       properties:
         aps-environment: production
+  etunnelTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: etunnelTests
+      # StoreKit test products loaded by SKTestSession in the tests
+      - path: Configuration/etunnel.storekit
+        buildPhase: resources
+    dependencies:
+      - target: etunnel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ggcode.etunnel.tests
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  etunnel:
+    build:
+      targets:
+        etunnel: all
+        etunnelTests: [test]
+    run:
+      config: Debug
+      # Local StoreKit test products mirroring the App Store Connect items
+      storeKitConfiguration: Configuration/etunnel.storekit
+    test:
+      config: Debug
+      targets:
+        - etunnelTests

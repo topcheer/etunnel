@@ -2,36 +2,45 @@ import SwiftUI
 
 @main
 struct etunnelApp: App {
+    @StateObject private var api = APIClient.shared
+    @StateObject private var store = StoreManager(api: APIClient.shared)
+
     var body: some Scene {
         WindowGroup {
             RootView()
+                .environmentObject(api)
+                .environmentObject(store)
         }
     }
 }
 
 struct RootView: View {
-    var body: some View {
-        TabView {
-            PlaceholderView(title: "Home", systemImage: "house")
-            PlaceholderView(title: "Tunnels", systemImage: "point.3.connected.trianglepath.dotted")
-            PlaceholderView(title: "Store", systemImage: "bag")
-            PlaceholderView(title: "Account", systemImage: "person.crop.circle")
-        }
-    }
-}
+    @EnvironmentObject private var api: APIClient
+    @EnvironmentObject private var store: StoreManager
+    @State private var tab = 0
 
-struct PlaceholderView: View {
-    let title: String
-    let systemImage: String
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                Image(systemName: systemImage).font(.system(size: 40)).foregroundStyle(.secondary)
-                Text(title).font(.title2.bold())
-                Text("etunnel companion").foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle(title)
+        TabView(selection: $tab) {
+            HomeView(openStore: { tab = 2 }, openAccount: { tab = 3 })
+                .tabItem { Label("Home", systemImage: "house") }
+                .tag(0)
+            TunnelsView(store: store, openStore: { tab = 2 })
+                .tabItem { Label("Tunnels", systemImage: "point.3.connected.trianglepath.dotted") }
+                .tag(1)
+            StoreView(store: store, openAccount: { tab = 3 })
+                .tabItem { Label("Store", systemImage: "bag") }
+                .tag(2)
+            AccountView()
+                .tabItem { Label("Account", systemImage: "person.crop.circle") }
+                .tag(3)
+        }
+        .task {
+            // As a unit-test host the app stays idle: the tests drive their own
+            // APIClient/StoreManager after creating the StoreKit test session.
+            guard NSClassFromString("XCTestCase") == nil else { return }
+            await api.bootstrap()
+            await store.load()
+            await store.syncEntitlements()
         }
     }
 }
