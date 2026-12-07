@@ -58,8 +58,8 @@ only after the server accepted it, so a purchase survives a server outage
 the App Store Server Notifications webhook (`POST /webhooks/appstore`) and
 through `Transaction.updates` while the app runs. Sandboxed by StoreKit
 Testing in Xcode (`Configuration/etunnel.storekit`); TestFlight uses the real
-sandbox, which the server only accepts for accounts listed in
-`APPLE_IAP_SANDBOX_EMAILS`.
+sandbox, which the server only accepts for etunnel accounts listed in
+`APPLE_IAP_SANDBOX_EMAILS` (or every account while that list is `*`).
 
 ## Store flow tests
 
