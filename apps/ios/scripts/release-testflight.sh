@@ -48,6 +48,16 @@ if [ "$GOT" != "$BUILD" ]; then
     exit 1
 fi
 
+# Same idea for the device family. xcodegen's target preset ("1,2") once
+# overrode the project-level "1", which turned the app into a universal
+# binary: App Store Connect then demands iPad screenshots.
+FAMILY=$(/usr/bin/plutil -extract UIDeviceFamily json -o - \
+    "$ARCHIVE/Products/Applications/etunnel.app/Info.plist")
+if [ "$FAMILY" != "[1]" ]; then
+    echo "archive UIDeviceFamily=$FAMILY but the app is iPhone only; check TARGETED_DEVICE_FAMILY in project.yml" >&2
+    exit 1
+fi
+
 echo "== validating + uploading"
 xcodebuild -exportArchive -archivePath "$ARCHIVE" \
     -exportPath "$OUT/export" \

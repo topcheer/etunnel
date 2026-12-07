@@ -30,6 +30,11 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: "etunnel AppStore 2026-12"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_STRICT_CONCURRENCY: minimal
+        # iPhone only. xcodegen's preset for an application target sets
+        # "1,2" here and silently overrides the project-level "1"; a
+        # universal binary makes App Store Connect demand iPad screenshots
+        # for a portrait-only app never laid out for iPad.
+        TARGETED_DEVICE_FAMILY: "1"
     info:
       path: etunnel/Info.plist
       properties:
