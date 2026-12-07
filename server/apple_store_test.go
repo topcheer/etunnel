@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -380,6 +381,44 @@ func TestAppleConsumableAppliedOnce(t *testing.T) {
 	}
 	if got = accountOf(t, s, cp.Email); got.PaidShort != nil {
 		t.Fatal("refund did not revoke the short-domain entitlement")
+	}
+}
+
+// The webhook and the app's verify call can deliver the same consumable
+// transaction concurrently; exactly one apply may go through (#460: the
+// check-then-apply split recorded one sandbox transaction twice).
+func TestAppleConsumableConcurrentApplyGrantsOnce(t *testing.T) {
+	s, _ := appleTestServer(t)
+	cp := appleTestAccount(t, s, "race@t.test")
+	linkApple(t, s, cp.Email, appleTestAppToken)
+	tx := appleTransaction{TransactionID: "c-race", OriginalTransactionID: "c-race", BundleID: appleTestBundle,
+		ProductID: appleTestShort, ProductType: "Consumable", AppAccountToken: appleTestAppToken, Environment: "Production"}
+	const n = 16
+	target := s.appleIAP.Products[appleTestShort] // the server-side "short-domain-N" id
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = s.applyAppleConsumable(cp.Email, target, tx)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("apply %d: %v", i, err)
+		}
+	}
+	got := accountOf(t, s, cp.Email)
+	if got.PaidShort == nil || got.PaidShort.Len != shortDomainLen(target) {
+		t.Fatalf("entitlement not granted: %+v", got.PaidShort)
+	}
+	if len(got.AppStore.Consumed) != 1 {
+		t.Fatalf("transaction applied %d times: %v", len(got.AppStore.Consumed), got.AppStore.Consumed)
 	}
 }
 

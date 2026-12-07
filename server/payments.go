@@ -497,19 +497,28 @@ func (s *Server) activate(email, tier string) (string, error) {
 	return acct.APIKey, nil
 }
 
-// activateShortDomain grants the premium short-subdomain entitlement for
-// one subscription period. A Free account can buy one without a tier, so
-// the account is created on demand.
-func (s *Server) activateShortDomain(email, product string) (string, error) {
+// shortDomainLen maps a short-domain product id to the name length it
+// unlocks ("short-domain-2" -> 2); 0 when the product is not one of them.
+func shortDomainLen(product string) int {
 	n := 0
 	for _, c := range strings.TrimPrefix(product, "short-domain-") {
 		if c < '0' || c > '9' {
-			n = 0
-			break
+			return 0
 		}
 		n = n*10 + int(c-'0')
 	}
 	if n < 1 || n > 3 {
+		return 0
+	}
+	return n
+}
+
+// activateShortDomain grants the premium short-subdomain entitlement for
+// one subscription period. A Free account can buy one without a tier, so
+// the account is created on demand.
+func (s *Server) activateShortDomain(email, product string) (string, error) {
+	n := shortDomainLen(product)
+	if n == 0 {
 		return "", fmt.Errorf("invalid short-domain product %q", product)
 	}
 	expires := time.Now().Add(subscriptionPeriod)

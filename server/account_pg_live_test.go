@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPgAccountStoreLive(t *testing.T) {
@@ -49,6 +51,29 @@ func TestPgAccountStoreLive(t *testing.T) {
 	// mutate persists domains
 	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.Domains = []string{"dev"} }) {
 		t.Fatal("mutate")
+	}
+	// #460: the premium short-subdomain entitlement must survive the poll's
+	// loadAll in BOTH directions - a grant that is not written is dropped on
+	// the next 5s poll (customer paid, got nothing), and a revoke that is not
+	// written resurrects a refunded entitlement.
+	shortExp := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Microsecond)
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: shortExp} }) {
+		t.Fatal("mutate paid_short")
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll: %v", err)
+	}
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 || !got.PaidShort.ExpiresAt.Equal(shortExp) {
+		t.Fatalf("PaidShort not reloaded from pg: %+v", got.PaidShort)
+	}
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = nil }) {
+		t.Fatal("mutate paid_short nil")
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll 2: %v", err)
+	}
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort != nil {
+		t.Fatalf("cleared PaidShort resurrected from pg: %+v", got.PaidShort)
 	}
 	// snapshot is a copy (key changed above; re-resolve)
 	cur, _ := s.LookupEmail("pgtest-a@x.com")
@@ -106,4 +131,69 @@ func TestPgAccountStoreLive(t *testing.T) {
 	}
 	// delete
 	s.pool.Exec(ctx, `DELETE FROM accounts WHERE email LIKE 'pgtest-%'`)
+}
+
+// The production upgrade path for #460: a table created before paid_short
+// existed (the exact pre-#460 schema, row included) must come through
+// migrate() with the column added, the row intact and its entitlement
+// readable/writable on the next loadAll.
+func TestPgPaidShortMigratesFromPre460Schema(t *testing.T) {
+	dsn := os.Getenv("ET_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ET_PG_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer pool.Close()
+	pool.Exec(ctx, `DROP TABLE IF EXISTS accounts`)
+	// Exact schema newPgAccountStore created before paid_short existed.
+	if _, err := pool.Exec(ctx, `
+CREATE TABLE accounts (
+  api_key    TEXT PRIMARY KEY,
+  email      TEXT NOT NULL UNIQUE,
+  tier       TEXT NOT NULL,
+  created    TIMESTAMPTZ NOT NULL,
+  provider   TEXT NOT NULL DEFAULT '',
+  subject    TEXT NOT NULL DEFAULT '',
+  name       TEXT NOT NULL DEFAULT '',
+  domains    TEXT[] NOT NULL DEFAULT '{}',
+  expires_at TIMESTAMPTZ,
+  lapsed_at  TIMESTAMPTZ,
+  last_seen  TIMESTAMPTZ,
+  passkeys   JSONB NOT NULL DEFAULT '[]',
+  appstore     JSONB,
+  devices      JSONB NOT NULL DEFAULT '[]',
+  notifications JSONB NOT NULL DEFAULT '[]'
+)`); err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (api_key, email, tier, created, domains, appstore)
+VALUES ('pgtest-old-key', 'pgtest-old@x.com', 'starter', now(), '{dev}', '{"consumed":["tx-paid"],"autoRenew":false}')`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	s, err := newPgAccountStore(dsn) // runs migrate(): ALTER TABLE ... ADD COLUMN paid_short
+	if err != nil {
+		t.Fatalf("store over pre-#460 schema: %v", err)
+	}
+	defer s.Close()
+	got, ok := s.LookupEmail("pgtest-old@x.com")
+	if !ok || got.Tier != "starter" || len(got.Domains) != 1 || got.Domains[0] != "dev" || got.AppStore == nil || len(got.AppStore.Consumed) != 1 {
+		t.Fatalf("row did not survive the migration: %+v ok=%v", got, ok)
+	}
+	if got.PaidShort != nil {
+		t.Fatalf("pre-existing row must load without an entitlement: %+v", got.PaidShort)
+	}
+	if !s.Mutate("pgtest-old@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: time.Now().Add(72 * time.Hour)} }) {
+		t.Fatal("mutate")
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll: %v", err)
+	}
+	if got, _ := s.LookupEmail("pgtest-old@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 {
+		t.Fatalf("entitlement not durable after migration: %+v", got.PaidShort)
+	}
+	pool.Exec(ctx, `DROP TABLE IF EXISTS accounts`)
 }

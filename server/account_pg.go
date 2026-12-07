@@ -17,7 +17,8 @@ package server
 //	  domains   TEXT[] NOT NULL DEFAULT '{}',
 //	  expires_at TIMESTAMPTZ,   -- NULL = no expiry
 //	  lapsed_at  TIMESTAMPTZ,   -- NULL = never paid
-//	  last_seen  TIMESTAMPTZ
+//	  last_seen  TIMESTAMPTZ,   -- NULL = never seen
+//	  paid_short JSONB          -- NULL = no premium short-subdomain entitlement
 //	);
 //
 // The store keeps the same in-memory maps as the JSON store (hot path stays
@@ -162,18 +163,21 @@ CREATE TABLE IF NOT EXISTS accounts (
   passkeys   JSONB NOT NULL DEFAULT '[]',
   appstore     JSONB,
   devices      JSONB NOT NULL DEFAULT '[]',
-  notifications JSONB NOT NULL DEFAULT '[]'
+  notifications JSONB NOT NULL DEFAULT '[]',
+  paid_short   JSONB
 )`)
 	if err != nil {
 		return err
 	}
 	// Existing deployments predate the passkeys column and the companion
-	// app columns (appstore/devices/notifications).
+	// app columns (appstore/devices/notifications), and - until the IAP
+	// entitlement was found vanishing on the next poll - paid_short (#460).
 	for _, col := range []string{
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS passkeys JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS appstore JSONB`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS devices JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notifications JSONB NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS paid_short JSONB`,
 	} {
 		if _, err := s.pool.Exec(ctx, col); err != nil {
 			return err
@@ -183,7 +187,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 }
 
 func (s *pgAccountStore) loadAll(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]') FROM accounts ORDER BY created`)
+	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb) FROM accounts ORDER BY created`)
 	if err != nil {
 		return err
 	}
@@ -193,8 +197,8 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 	for rows.Next() {
 		a := &Account{Domains: []string{}}
 		var exp, lap *time.Time
-		var pkJSON, asJSON, devJSON, notifJSON []byte
-		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON); err != nil {
+		var pkJSON, asJSON, devJSON, notifJSON, psJSON []byte
+		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON); err != nil {
 			return err
 		}
 		if exp != nil {
@@ -221,6 +225,7 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 			{"appstore", asJSON, &a.AppStore},
 			{"devices", devJSON, &a.Devices},
 			{"notifications", notifJSON, &a.Notifications},
+			{"paid_short", psJSON, &a.PaidShort},
 		} {
 			if len(col.raw) > 0 && string(col.raw) != "null" {
 				if err := json.Unmarshal(col.raw, col.dst); err != nil {
@@ -278,16 +283,27 @@ func (s *pgAccountStore) upsert(ctx context.Context, a *Account) error {
 			appstore = []byte(b)
 		}
 	}
+	// paid_short stays NULL until a short-subdomain purchase is applied. It
+	// must round-trip: the 5s poll replaces the in-memory accounts with the
+	// rows, so an unpropagated PaidShort was dropped within seconds of the
+	// grant (#460).
+	var paidShort any
+	if a.PaidShort != nil {
+		if b, err := json.Marshal(a.PaidShort); err == nil {
+			paidShort = []byte(b)
+		}
+	}
 	_, err = s.pool.Exec(ctx, `
-INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications, paid_short)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 ON CONFLICT (api_key) DO UPDATE SET
   email=EXCLUDED.email, tier=EXCLUDED.tier, provider=EXCLUDED.provider,
   subject=EXCLUDED.subject, name=EXCLUDED.name, domains=EXCLUDED.domains,
   expires_at=EXCLUDED.expires_at, lapsed_at=EXCLUDED.lapsed_at,
   passkeys=EXCLUDED.passkeys, appstore=EXCLUDED.appstore,
-  devices=EXCLUDED.devices, notifications=EXCLUDED.notifications`,
-		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs)
+  devices=EXCLUDED.devices, notifications=EXCLUDED.notifications,
+  paid_short=EXCLUDED.paid_short`,
+		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs, paidShort)
 	return err
 }
 

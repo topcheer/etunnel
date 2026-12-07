@@ -209,31 +209,46 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 
 // applyAppleConsumable applies a one-shot consumable (short subdomain
 // entitlement) at most once per transactionId.
+//
+// The consumed check, the grant and the marker are ONE critical section.
+// Apple's SUBSCRIBED webhook and the app's /verify call carry the same
+// transaction within milliseconds of each other; the old check-then-apply
+// split let both pass the check before either wrote the marker, so the
+// entitlement was granted twice and the transaction id recorded twice
+// (seen live: one sandbox transaction twice in `consumed`).
 func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction) error {
 	if tx.RevocationDate != 0 {
 		return nil
 	}
+	n := shortDomainLen(product)
+	if n == 0 {
+		return fmt.Errorf("invalid short-domain product %q", product)
+	}
 	already := false
-	s.accounts.Mutate(email, func(a *Account) {
-		if l := a.AppStore; l != nil && sliceContains(l.Consumed, tx.TransactionID) {
-			already = true
-		}
-	})
-	if already {
-		s.logf("appstore: consumable tx %s already applied for %s", tx.TransactionID, email)
-		return nil
-	}
-	if _, err := s.activateShortDomain(email, product); err != nil {
-		return err
-	}
-	s.accounts.Mutate(email, func(a *Account) {
+	found, err := s.accounts.mutate(email, func(a *Account) {
 		l := appleLink(a)
+		if sliceContains(l.Consumed, tx.TransactionID) {
+			already = true
+			return
+		}
+		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: time.Now().Add(subscriptionPeriod)}
 		l.Consumed = append(l.Consumed, tx.TransactionID)
 		if len(l.Consumed) > 50 {
 			l.Consumed = l.Consumed[len(l.Consumed)-50:]
 		}
 		l.AppAccountToken, l.OriginalTransactionID, l.Environment = tx.AppAccountToken, tx.OriginalTransactionID, tx.Environment
 	})
+	switch {
+	case !found:
+		// The Apple paths resolved this email from an existing account; one
+		// deleted in between must not be resurrected with a credit.
+		return fmt.Errorf("etunnel: apple: account %q vanished during consumable apply", email)
+	case err != nil:
+		return fmt.Errorf("etunnel: apple: persist consumable for %q: %w", email, err)
+	case already:
+		s.logf("appstore: consumable tx %s already applied for %s", tx.TransactionID, email)
+		return nil
+	}
 	s.logf("billing: apple %s redeemed %s (tx %s)", email, product, tx.TransactionID)
 	s.notifyUserAsync(email, "subscription", "Purchase complete", "Your short subdomain entitlement is active.", nil)
 	return nil
