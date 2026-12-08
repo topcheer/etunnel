@@ -167,7 +167,8 @@ auto-reconnect on, print it again after a successful reconnect (the subdomain
 is reclaimed through the server's `resumeToken`). The one exception is the Go
 CLI, which prints the URL on its own indented line
 (`  https://<sub>.<domain>  ->  http://127.0.0.1:3000`, then
-`plan: Free, expires: <time>`).
+`plan: Free, expires: <time>`, then a two-line sign-off linking the etunnel
+and ggcode repositories).
 
 ## AI agent quick-start (copy this prompt)
 

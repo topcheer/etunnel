@@ -10,6 +10,7 @@ var koDict = map[string]string{
 	"btn.copied":            `복사됨`,
 	"btn.copy":              `복사`,
 	"foot.account":          `계정`,
+	"foot.ggcode":           `터미널에서 동작하는 AI 코딩 에이전트 <a href="https://github.com/topcheer/ggcode">ggcode</a>로 만들었습니다.`,
 	"foot.github":           `github`,
 	"foot.home":             `홈`,
 	"foot.privacy":          `개인정보`,

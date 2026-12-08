@@ -10,6 +10,7 @@ var jaDict = map[string]string{
 	"btn.copied":            `コピーしました`,
 	"btn.copy":              `コピー`,
 	"foot.account":          `アカウント`,
+	"foot.ggcode":           `ターミナルで動く AI コーディングエージェント <a href="https://github.com/topcheer/ggcode">ggcode</a> で開発しています。`,
 	"foot.github":           `github`,
 	"foot.home":             `ホーム`,
 	"foot.privacy":          `プライバシー`,

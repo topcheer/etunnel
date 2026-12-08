@@ -109,6 +109,8 @@ only):
 ```text
   http://flying-beacon-qgwkwp.localhost  ->  http://127.0.0.1:3000
   plan: Free, expires 2026-11-25T03:34:52+08:00
+  ★ etunnel on GitHub: https://github.com/topcheer/etunnel
+    built with ggcode:  https://github.com/topcheer/ggcode
 ```
 
 | Flag | Meaning |

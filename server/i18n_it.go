@@ -10,6 +10,7 @@ var itDict = map[string]string{
 	"btn.copied":            `copiato`,
 	"btn.copy":              `copia`,
 	"foot.account":          `account`,
+	"foot.ggcode":           `Creato con <a href="https://github.com/topcheer/ggcode">ggcode</a>, l'agente di coding IA che gira nel tuo terminale.`,
 	"foot.github":           `github`,
 	"foot.home":             `home`,
 	"foot.privacy":          `privacy`,

@@ -11,6 +11,7 @@ var zhDict = map[string]string{
 	"btn.copied":            "已复制",
 	"btn.copy":              "复制",
 	"foot.account":          "账户",
+	"foot.ggcode":           `由 <a href="https://github.com/topcheer/ggcode">ggcode</a> 构建 —— 运行在终端里的 AI 编程助手。`,
 	"foot.github":           "github",
 	"foot.home":             "首页",
 	"foot.privacy":          "隐私",

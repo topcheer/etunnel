@@ -10,6 +10,7 @@ var frDict = map[string]string{
 	"btn.copied":            `copié`,
 	"btn.copy":              `copier`,
 	"foot.account":          `compte`,
+	"foot.ggcode":           `Conçu avec <a href="https://github.com/topcheer/ggcode">ggcode</a>, l'agent de codage IA qui tourne dans votre terminal.`,
 	"foot.github":           `GitHub`,
 	"foot.home":             `accueil`,
 	"foot.privacy":          `confidentialité`,

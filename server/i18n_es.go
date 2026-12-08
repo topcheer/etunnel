@@ -10,6 +10,7 @@ var esDict = map[string]string{
 	"btn.copied":            `copiado`,
 	"btn.copy":              `copiar`,
 	"foot.account":          `cuenta`,
+	"foot.ggcode":           `Hecho con <a href="https://github.com/topcheer/ggcode">ggcode</a>, el agente de programación con IA que corre en tu terminal.`,
 	"foot.github":           `github`,
 	"foot.home":             `inicio`,
 	"foot.privacy":          `privacidad`,

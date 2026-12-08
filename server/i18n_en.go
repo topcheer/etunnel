@@ -17,6 +17,7 @@ var enDict = map[string]string{
 	"foot.account":   "account",
 	"foot.terms":     "terms",
 	"foot.privacy":   "privacy",
+	"foot.ggcode":    `Built with <a href="https://github.com/topcheer/ggcode">ggcode</a>, the AI coding agent that runs in your terminal.`,
 	"foot.tagline":   "etunnel - one binary, twenty SDKs, your localhost worldwide.",
 	"btn.copy":       "copy",
 	"btn.copied":     "copied",

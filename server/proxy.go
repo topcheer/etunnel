@@ -745,7 +745,7 @@ margin-right:.5em;animation:p 1.2s ease-in-out infinite}
 <div class="tip"><span class="pulse"></span><b>It comes back by itself.</b> If the CLI is running
 with reconnect on, the tunnel keeps retrying the server side; start your local
 service and reload this page - no need to restart anything.</div>
-<footer>powered by <a href="https://github.com/topcheer/etunnel">etunnel</a></footer>
+<footer>powered by <a href="https://github.com/topcheer/etunnel">etunnel</a> &middot; built with <a href="https://github.com/topcheer/ggcode">ggcode</a></footer>
 </main></body></html>`)
 }
 
@@ -1015,6 +1015,7 @@ flowchart LR
 <footer>
   <span>` + cfg.Domain + `</span><span class="sep">&middot;</span><a href="https://github.com/topcheer/etunnel">GitHub</a><span class="sep">&middot;</span><a href="https://github.com/topcheer/etunnel/blob/main/PROTOCOL.md">Protocol</a><span class="sep">&middot;</span><a href="/pricing">Pricing</a><span class="sep">&middot;</span><a href="/terms">Terms</a><span class="sep">&middot;</span><a href="/privacy">Privacy</a>
   <br><span style="opacity:.6">` + t("foot.tagline") + `</span>
+  <br><span style="opacity:.6">` + t("foot.ggcode") + `</span>
   <div class="langrow">` + langSwitchHTML(lang) + `</div>
 <script>
 function showLang(btn){
@@ -1114,6 +1115,7 @@ func notFoundHTML(cfg Config, r *http.Request) string {
 <h1>404 — no tunnel here</h1>
 <p><code>` + host + `</code> does not have an active tunnel right now.<br>The SDK client may be offline, or the tunnel expired.</p>
 <p><small>Redirecting to <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> in 5 seconds...</small></p>
+<p><small>Powered by <a href="https://github.com/topcheer/etunnel">etunnel</a> &middot; built with <a href="https://github.com/topcheer/ggcode">ggcode</a>, the AI coding agent that runs in your terminal.</small></p>
 <script>setTimeout(function(){location.href="https://github.com/topcheer/etunnel"},5000)</script>
 </main></body></html>`
 }

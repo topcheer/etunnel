@@ -10,6 +10,7 @@ var ruDict = map[string]string{
 	"btn.copied":            `скопировано`,
 	"btn.copy":              `копировать`,
 	"foot.account":          `аккаунт`,
+	"foot.ggcode":           `Сделано с помощью <a href="https://github.com/topcheer/ggcode">ggcode</a> — ИИ-агента для программирования в терминале.`,
 	"foot.github":           `github`,
 	"foot.home":             `главная`,
 	"foot.privacy":          `конфиденциальность`,

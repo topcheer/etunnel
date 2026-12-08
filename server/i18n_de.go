@@ -10,6 +10,7 @@ var deDict = map[string]string{
 	"btn.copied":            `kopiert`,
 	"btn.copy":              `kopieren`,
 	"foot.account":          `Konto`,
+	"foot.ggcode":           `Gebaut mit <a href="https://github.com/topcheer/ggcode">ggcode</a>, dem KI-Coding-Agenten in Ihrem Terminal.`,
 	"foot.github":           `GitHub`,
 	"foot.home":             `Startseite`,
 	"foot.privacy":          `Datenschutz`,

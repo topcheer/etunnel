@@ -10,6 +10,7 @@ var ptbrDict = map[string]string{
 	"btn.copied":            `copiado`,
 	"btn.copy":              `copiar`,
 	"foot.account":          `conta`,
+	"foot.ggcode":           `Feito com <a href="https://github.com/topcheer/ggcode">ggcode</a>, o agente de programação com IA que roda no seu terminal.`,
 	"foot.github":           `github`,
 	"foot.home":             `início`,
 	"foot.privacy":          `privacidade`,

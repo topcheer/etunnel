@@ -96,7 +96,7 @@ func main() {
 		}
 		defer rt.Close("client closed")
 		fmt.Printf("\n  %s  ->  http://%s\n", rt.URL(), *local)
-		fmt.Println()
+		fmt.Print(promoLines())
 		<-rt.Done()
 		fmt.Fprintln(os.Stderr, "\netunnel: closed")
 		return
@@ -111,10 +111,19 @@ func main() {
 	if !t.ExpiresAt().IsZero() {
 		fmt.Printf("  plan: %s, expires: %s\n", t.Plan(), t.ExpiresAt().Format(time.RFC3339))
 	}
-	fmt.Println()
+	fmt.Print(promoLines())
 
 	<-t.Done()
 	fmt.Fprintln(os.Stderr, "\netunnel: closed:", t.CloseReason())
+}
+
+// promoLines is the sign-off printed under the public URL: where to star
+// the project, and the agent it is built with. Plain lines, after the URL
+// line, so terminals turn them into clickable links and scripts that scan
+// the output for the URL are unaffected.
+func promoLines() string {
+	return "  \u2605 etunnel on GitHub: https://github.com/topcheer/etunnel\n" +
+		"    built with ggcode:  https://github.com/topcheer/ggcode\n\n"
 }
 
 func allDigits(s string) bool {

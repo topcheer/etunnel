@@ -9,6 +9,7 @@ var arDict = map[string]string{
 	"btn.copied":            "تم النسخ",
 	"btn.copy":              "نسخ",
 	"foot.account":          "الحساب",
+	"foot.ggcode":           `بُني باستخدام <a href="https://github.com/topcheer/ggcode">ggcode</a>، وكيل البرمجة بالذكاء الاصطناعي الذي يعمل في طرفيتك.`,
 	"foot.github":           "github",
 	"foot.home":             "الرئيسية",
 	"foot.privacy":          "الخصوصية",
