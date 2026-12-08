@@ -79,6 +79,8 @@ type Server struct {
 	appleAccts *appleAccountIndex
 	pushMu     sync.Mutex
 	pushLast   map[string]time.Time
+	// inter is the free-tunnel "connecting" page (nil = off).
+	inter *interstitialState
 }
 
 // logf emits a server log line (stdout + journald under systemd).
@@ -133,6 +135,10 @@ func New(cfg Config) (*Server, error) {
 		s.logf("apns: push relay enabled (topic %s)", s.apns.cfg.Topic)
 	}
 	s.clientVersion = newClientVersionPolicy(cfg.ClientVersionLag, cfg.ClientDownloadURL)
+	if cfg.Interstitial.Enabled {
+		s.inter = newInterstitialState(cfg.Interstitial)
+		s.logf("interstitial: enabled for free tunnels (at most once per visitor per tunnel every %s, continues after %ds)", s.inter.every, s.inter.seconds)
+	}
 	// Offline geolocation for Telegram pushes. A configured but unusable xdb
 	// fails startup loudly rather than silently dropping the feature.
 	geo, err := newGeoIP(cfg.GeoIPDB, cfg.GeoIPDB6)

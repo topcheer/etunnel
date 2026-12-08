@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/topcheer/etunnel/server"
 )
@@ -46,6 +48,9 @@ func main() {
 		ledgerStrict = flag.Bool("ledger-strict", func() bool { v := os.Getenv("ETUNNEL_LEDGER_STRICT"); return v == "true" || v == "1" }(), "fail startup when the PG session ledger (ETUNNEL_PG_DSN) cannot connect/migrate; default degrades to journal-only and retries every 30s (#407) (env ETUNNEL_LEDGER_STRICT)")
 		clientLag    = flag.Int("client-version-lag", envInt("ETUNNEL_CLIENT_VERSION_LAG", 10), "hello.version gate: reject SDKs more than this many patches behind the server within the same major.minor (client_outdated); -1 disables. Inactive on dev builds without -X server.Version (env ETUNNEL_CLIENT_VERSION_LAG)")
 		clientURL    = flag.String("client-download-url", os.Getenv("ETUNNEL_CLIENT_DOWNLOAD_URL"), "download URL printed in client_outdated errors (default https://etun.uk) (env ETUNNEL_CLIENT_DOWNLOAD_URL)")
+		interOn      = flag.Bool("interstitial", envOn("ETUNNEL_INTERSTITIAL"), "show a brief 'connecting' page (links to etunnel and ggcode) before a FREE tunnel's page, at most once per visitor per tunnel; never for paid plans, APIs or crawlers (env ETUNNEL_INTERSTITIAL)")
+		interEvery   = flag.Duration("interstitial-every", envDuration("ETUNNEL_INTERSTITIAL_EVERY", 2*time.Hour), "minimum time between two 'connecting' pages for one visitor on one tunnel (env ETUNNEL_INTERSTITIAL_EVERY)")
+		interSecs    = flag.Int("interstitial-seconds", envInt("ETUNNEL_INTERSTITIAL_SECONDS", 2), "how long the 'connecting' page stays before it continues to the tunnel on its own, 1-10 (env ETUNNEL_INTERSTITIAL_SECONDS)")
 		showVersion  = flag.Bool("version", false, "print etunneld's version (server.Version) and exit")
 	)
 	flag.Parse()
@@ -75,6 +80,7 @@ func main() {
 		LedgerStrict:            *ledgerStrict,
 		ClientVersionLag:        *clientLag,
 		ClientDownloadURL:       *clientURL,
+		Interstitial:            server.InterstitialConfig{Enabled: *interOn, Every: *interEvery, Seconds: *interSecs},
 	}
 
 	if *tiersFile != "" {
@@ -108,6 +114,24 @@ func main() {
 		log.Fatalf("run: %v", err)
 	}
 	fmt.Println("etunneld stopped")
+}
+
+// envDuration reads a duration environment variable, falling back to def when
+// it is unset or not a positive duration.
+func envDuration(key string, def time.Duration) time.Duration {
+	if v, err := time.ParseDuration(os.Getenv(key)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+// envOn reads an on/off environment variable (true, 1, yes).
+func envOn(key string) bool {
+	switch strings.ToLower(os.Getenv(key)) {
+	case "true", "1", "yes":
+		return true
+	}
+	return false
 }
 
 // envInt reads an integer environment variable, falling back to def when it

@@ -362,6 +362,15 @@ localized governing-language note.
   Province · Mobily)`). The lookup runs only inside the async push, never on
   the handshake or proxy path, and stays on the box - no third-party API.
   Download the xdb once (see `deploy/RUNBOOK.md` §1b); empty flag = off.
+- Optional "connecting" page (`-interstitial`, off by default): before a
+  **free** tunnel's page, a person's first navigation in a browser gets a
+  short loading page that links etunnel and ggcode, at most once per visitor
+  per tunnel every `-interstitial-every` (default 2h); it continues to the
+  tunnel on its own (`-interstitial-seconds`, default 2) and offers a
+  Continue link. Paid plans, APIs, form posts, WebSocket upgrades, prerender
+  and crawlers never see it (it requires a user-activated browser navigation),
+  and the tunnel's own response is never rewritten. Restarting without the
+  flag restores the previous behaviour at once.
 - Heartbeats both ways (`ping`/`pong` plus WS ping), stalled streams are reset
   instead of freezing the tunnel.
 - Accounts persist to a JSON file with atomic writes.

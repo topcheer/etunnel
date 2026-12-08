@@ -95,6 +95,20 @@ func ParseTiers(b []byte) (map[string]*Tier, error) {
 	return tiers, nil
 }
 
+// InterstitialConfig configures the "connecting" page etunnel answers before
+// a free tunnel's page (see interstitial.go): shown at most once per visitor
+// per tunnel in Every, continuing to the tunnel on its own after Seconds. The
+// zero value is off.
+type InterstitialConfig struct {
+	Enabled bool
+	// Every is the minimum time between two shows for one visitor on one
+	// tunnel. Zero means two hours; one minute is the minimum.
+	Every time.Duration
+	// Seconds is how long the page stays before it continues to the tunnel.
+	// Zero means two seconds; the range is 1 to 10.
+	Seconds int
+}
+
 // Config configures a Server.
 type Config struct {
 	// Domain is the tunnel base domain, e.g. "t.example.com". Tunnels live at
@@ -148,6 +162,10 @@ type Config struct {
 	// ClientDownloadURL is printed in client_outdated errors (default: https://etun.uk,
 	// the product site).
 	ClientDownloadURL string
+
+	// Interstitial enables the "connecting" page before free tunnels (never
+	// paid plans, APIs or crawlers). Off by default.
+	Interstitial InterstitialConfig
 	// MaxTunnelsPerIP24PerMin limits NEW anonymous tunnels per network prefix
 	// (/24 IPv4, /64 IPv6) per minute. Catches burst scans that rotate inside
 	// one NAT pool, which the per-IP limit never sees. 0 = unlimited.

@@ -158,6 +158,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
+	// The free-tunnel "connecting" page answers the request itself; anything
+	// else (and every paid tunnel) goes to the tunnel unchanged.
+	if s.inter != nil && s.inter.serve(w, r, sess) {
+		return
+	}
 	s.serveTunnelRequest(w, r, sess)
 }
 
