@@ -59,6 +59,21 @@ type pgAccountStore struct {
 	// production (execDelete falls through to pool.Exec).
 	deleteExec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 
+	// writeMu serializes every read-modify-write cycle (map read, fn, PG
+	// statement) against the other writers and against the poll's map swap.
+	// writeSeq counts finished write attempts, so a poll whose rows were read
+	// before one of them can recognise its snapshot as stale (see
+	// installSnapshot).
+	writeMu  sync.Mutex
+	writeSeq uint64
+
+	// Optional test seams, nil in production: upsertExec replaces the
+	// write-through, queryExec the SELECT, and loadHook runs after the rows
+	// are in hand and before the swap - the window of the lost-update race.
+	upsertExec func(ctx context.Context, a *Account) error
+	queryExec  func(ctx context.Context) (byKey, byMail map[string]*Account, err error)
+	loadHook   func()
+
 	// #389: tombstones for accounts deleted locally while a loadAll pass is
 	// in flight - the pass's snapshot still contains the deleted row, and
 	// swapping it in would resurrect the account until the next poll.
@@ -186,10 +201,61 @@ CREATE TABLE IF NOT EXISTS accounts (
 	return nil
 }
 
+// loadAll refreshes the in-memory maps from Postgres.
+//
+// A pass reads rows over the network while writers keep running, so its rows
+// can be older than a change that landed after the read. Seen live
+// (2026-12-08): Apple's DID_RENEW moved an account to Starter until the next
+// day; the poll pass that was in flight during that write came back with the
+// ended Pro row and swapped it in, and the next write for the same account
+// (the "Subscription active" history entry) wrote that stale whole row back.
+// The hourly reaper then saw an expired account and downgraded a paying
+// customer to Free. A pass therefore remembers which writers had finished
+// when it started, and drops its rows if one finished since.
 func (s *pgAccountStore) loadAll(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb) FROM accounts ORDER BY created`)
+	s.writeMu.Lock()
+	seq := s.writeSeq
+	s.writeMu.Unlock()
+
+	byKey, byMail, err := s.queryAccounts(ctx)
 	if err != nil {
 		return err
+	}
+	// #389: drop rows deleted while this pass was in flight.
+	s.sweepTombstones(byKey, byMail)
+	if s.loadHook != nil {
+		s.loadHook()
+	}
+	return s.installSnapshot(seq, byKey, byMail)
+}
+
+// errStaleAccounts reports a loadAll pass whose rows were read before a write
+// finished. The rows were dropped; the maps keep the newer state.
+var errStaleAccounts = errors.New("etunnel: account rows predate a finished write - dropped")
+
+// installSnapshot swaps the maps in, and only when no write finished since
+// seq was read. The writer lock is held for both the check and the swap, so
+// a write cannot commit between them.
+func (s *pgAccountStore) installSnapshot(seq uint64, byKey, byMail map[string]*Account) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.writeSeq != seq {
+		return errStaleAccounts
+	}
+	s.mu.Lock()
+	s.byKey, s.byMail = byKey, byMail
+	s.mu.Unlock()
+	return nil
+}
+
+// queryAccounts runs the SELECT and decodes every row into fresh maps.
+func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account, map[string]*Account, error) {
+	if s.queryExec != nil {
+		return s.queryExec(ctx)
+	}
+	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb) FROM accounts ORDER BY created`)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer rows.Close()
 	byKey := map[string]*Account{}
@@ -199,7 +265,7 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 		var exp, lap *time.Time
 		var pkJSON, asJSON, devJSON, notifJSON, psJSON []byte
 		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON); err != nil {
-			return err
+			return nil, nil, err
 		}
 		if exp != nil {
 			a.ExpiresAt = *exp
@@ -236,12 +302,7 @@ func (s *pgAccountStore) loadAll(ctx context.Context) error {
 		byKey[a.APIKey] = a
 		byMail[a.Email] = a
 	}
-	// #389: drop rows deleted while this pass was in flight.
-	s.sweepTombstones(byKey, byMail)
-	s.mu.Lock()
-	s.byKey, s.byMail = byKey, byMail
-	s.mu.Unlock()
-	return rows.Err()
+	return byKey, byMail, rows.Err()
 }
 
 func (s *pgAccountStore) pollLoop(ctx context.Context) {
@@ -252,17 +313,43 @@ func (s *pgAccountStore) pollLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			// #265: a PG outage must not be invisible - the server would
-			// indefinitely serve stale account data with zero signal.
-			if err := s.loadAll(ctx); err != nil {
-				log.Printf("accounts: pg poll loadAll failed (serving stale data): %v", err)
+			s.pollOnce(ctx)
+		}
+	}
+}
+
+// pollOnce runs one refresh pass. A pass whose rows were dropped because a
+// write finished meanwhile retries right away instead of serving the older
+// rows for a whole period. A real failure is logged: a PG outage must not be
+// invisible - the server would otherwise indefinitely serve stale account
+// data with zero signal (#265).
+func (s *pgAccountStore) pollOnce(ctx context.Context) {
+	for attempt := 1; ; attempt++ {
+		err := s.loadAll(ctx)
+		switch {
+		case err == nil:
+			return
+		case errors.Is(err, errStaleAccounts):
+			if attempt >= 3 {
+				return // a writer is active; the next tick refreshes
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		default:
+			log.Printf("accounts: pg poll loadAll failed (serving stale data): %v", err)
+			return
 		}
 	}
 }
 
 // upsert writes one account row.
 func (s *pgAccountStore) upsert(ctx context.Context, a *Account) error {
+	if s.upsertExec != nil {
+		return s.upsertExec(ctx, a)
+	}
 	var exp, lap any
 	if !a.ExpiresAt.IsZero() {
 		exp = a.ExpiresAt
@@ -317,8 +404,27 @@ func jsonOrEmpty(v any, empty string) []byte {
 	return b
 }
 
+// beginWrite takes the writer lock. Every method that changes an account and
+// writes it through holds it from before it reads the maps until its PG
+// statement has returned, so two writers can never interleave and the poll
+// can never swap the maps in the middle of one (a writer handed the
+// pre-swap object would write that whole stale row back - see loadAll).
+func (s *pgAccountStore) beginWrite() {
+	s.writeMu.Lock()
+}
+
+// endWrite releases the writer lock and records that a write attempt
+// finished, successful or not. A poll that read its rows before this moment
+// drops them.
+func (s *pgAccountStore) endWrite() {
+	s.writeSeq++
+	s.writeMu.Unlock()
+}
+
 // Create implements the AccountStore surface used by the server.
 func (s *pgAccountStore) Create(email, tier string) (*Account, error) {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	if _, ok := s.byMail[email]; ok {
 		s.mu.Unlock()
@@ -380,6 +486,8 @@ func (s *pgAccountStore) Delete(key string) bool {
 // staleness. On Exec failure the tombstone is retracted: the row is still
 // live in PG and must not be hidden from loadAll for the TTL.
 func (s *pgAccountStore) DeleteWithError(key string) error {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	a, ok := s.byKey[key]
 	if !ok {
@@ -410,6 +518,8 @@ func (s *pgAccountStore) execDelete(ctx context.Context, sql string, args ...any
 }
 
 func (s *pgAccountStore) ResetKey(email string) (string, bool) {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	a, ok := s.byMail[email]
 	if !ok {
@@ -479,7 +589,14 @@ func (s *pgAccountStore) Mutate(email string, fn func(*Account)) bool {
 // #199 logged the swallowed upsert error; #218 showed why logging is not enough
 // on the payment path — the caller told the provider 200 while the tier lived
 // only in memory, and the next loadAll poll overwrote it.
+//
+// The whole cycle holds the writer lock (see beginWrite): the old unlock
+// before the upsert let a poll swap land between the two and hand the next
+// writer for the same account the pre-write object, which it then wrote back
+// over the renewal (see loadAll).
 func (s *pgAccountStore) mutate(email string, fn func(*Account)) (bool, error) {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	a, ok := s.byMail[email]
 	if !ok {
@@ -498,6 +615,8 @@ func (s *pgAccountStore) mutate(email string, fn func(*Account)) (bool, error) {
 // TryClaimDomain mirrors the JSON store's atomic claim (#101): uniqueness
 // check, gate and append under one lock, then async-ish persist.
 func (s *pgAccountStore) TryClaimDomain(email, dom string, mayClaim func(*Account) bool) bool {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	a, ok := s.byMail[email]
 	if !ok {
@@ -537,6 +656,8 @@ func (s *pgAccountStore) ShortStock(now time.Time) map[int]int {
 // MutateShortStock mirrors the JSON store: the stock count and fn run under
 // one lock; the write-through to Postgres follows, with its error reported.
 func (s *pgAccountStore) MutateShortStock(email string, n int, fn func(a *Account, remaining int) bool) (bool, error) {
+	s.beginWrite()
+	defer s.endWrite()
 	s.mu.Lock()
 	a, ok := s.byMail[email]
 	if !ok {
@@ -619,5 +740,4 @@ var _ interface {
 	Close() error
 } = (*pgAccountStore)(nil)
 
-var _ = errors.New // keep errors import if unused later
 var _ = pgx.ErrNoRows

@@ -1,11 +1,18 @@
 package server
 
-// Live test against the Postgres on host 13 (audiobook-postgres, database
-// "etunnel" reserved for this project). Skipped when unreachable.
+// Live tests against a real Postgres. Skipped when ET_PG_TEST_DSN is unset.
+//
+// WARNING: these tests DROP AND RECREATE the accounts table. ET_PG_TEST_DSN
+// must point at a throwaway database (a local cluster, a scratch database -
+// never the one a server is serving from: on 2026-12-08 the application
+// role could not even create a scratch database, so the only safe targets are
+// one you created yourself).
 
 import (
 	"context"
+	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -238,4 +245,78 @@ VALUES ('pgtest-old-key', 'pgtest-old@x.com', 'starter', now(), '{dev}', '{"cons
 		t.Fatalf("entitlement not durable after migration: %+v", got.PaidShort)
 	}
 	pool.Exec(ctx, `DROP TABLE IF EXISTS accounts`)
+}
+
+// TestPgRenewalSurvivesAnInFlightPollLive replays the 2026-12-08 production
+// sequence against the real Postgres (account_pg_race_test.go has the
+// database-free version): a poll pass frozen between its read and its swap,
+// a renewal committed meanwhile, then the next write for the same account.
+// Before the writer lock and the stale-snapshot check, the pass swapped the
+// ended Pro row in and that next write stored it back over the renewal.
+func TestPgRenewalSurvivesAnInFlightPollLive(t *testing.T) {
+	dsn := os.Getenv("ET_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("ET_PG_TEST_DSN not set")
+	}
+	s, err := newPgAccountStore(dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	ctx := context.Background()
+	t.Cleanup(func() {
+		s.pool.Exec(ctx, `DELETE FROM accounts WHERE email LIKE 'pgtest-%'`)
+		s.Close()
+	})
+	s.pool.Exec(ctx, `DELETE FROM accounts WHERE email LIKE 'pgtest-%'`)
+
+	const email = "pgtest-renewal@x.com"
+	ended := time.Now().Add(-time.Minute).UTC().Truncate(time.Microsecond)
+	until := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Microsecond)
+	if _, err := s.Create(email, "free"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !s.Mutate(email, func(a *Account) { a.Tier, a.ExpiresAt = "pro", ended }) {
+		t.Fatal("seed the ended Pro period")
+	}
+
+	// One pass frozen after its rows (the ended Pro period) are in hand and
+	// before the swap.
+	rowsRead, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.loadHook = func() { once.Do(func() { close(rowsRead); <-release }) }
+	pass := make(chan error, 1)
+	go func() { pass <- s.loadAll(ctx) }()
+	<-rowsRead
+
+	// The renewal commits while the pass is in flight.
+	if found, err := s.mutate(email, func(a *Account) { a.Tier, a.ExpiresAt = "starter", until }); err != nil || !found {
+		t.Fatalf("renewal: found=%v err=%v", found, err)
+	}
+	close(release)
+	if err := <-pass; !errors.Is(err, errStaleAccounts) {
+		t.Fatalf("in-flight pass returned %v, want errStaleAccounts", err)
+	}
+	s.loadHook = nil
+
+	// The next write for the account, then a regular poll pass.
+	if !s.Mutate(email, func(a *Account) {
+		a.Notifications = append(a.Notifications, UserNotification{ID: "n1", Kind: "subscription"})
+	}) {
+		t.Fatal("history write")
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("next pass: %v", err)
+	}
+	a, ok := s.LookupEmail(email)
+	if !ok || a.Tier != "starter" || !a.ExpiresAt.Equal(until) || len(a.Notifications) != 1 {
+		t.Fatalf("renewal lost after the poll: ok=%v tier=%q until=%s notifications=%d", ok, a.Tier, a.ExpiresAt, len(a.Notifications))
+	}
+	var tier string
+	var exp time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT tier, expires_at FROM accounts WHERE email=$1`, email).Scan(&tier, &exp); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if tier != "starter" || !exp.Equal(until) {
+		t.Fatalf("postgres holds %s until %s, want starter until %s", tier, exp, until)
+	}
 }
