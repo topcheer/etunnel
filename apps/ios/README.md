@@ -39,6 +39,13 @@ open etunnel.xcodeproj
 ./scripts/release-testflight.sh <build-number>
 ```
 
+The marketing version is `MARKETING_VERSION` in `project.yml` (override for
+one run with `VERSION=`). Bump it there before the first build of a release:
+App Store Connect closes a version train once it is approved (`Invalid
+Pre-Release Train`), and a build only attaches to an App Store version that
+carries the same string. Current release: 1.0.1 (build 9, 2026-12-09) - short
+subdomains kept as records with restore and renew.
+
 Signing is manual: team `EGZFS7M525`, distribution certificate "Apple
 Distribution: Junjun Zhang", profile "etunnel AppStore 2026-12" (App Store,
 bundle `dev.ggcode.etunnel`, push + Sign in with Apple enabled). Recreate the

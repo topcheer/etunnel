@@ -21,6 +21,10 @@ OUT=/tmp/etunnel-ios
 ARCHIVE=$OUT/etunnel.xcarchive
 
 cd "$(dirname "$0")/.."
+# The marketing version lives in project.yml (one source of truth); the 1.0
+# train closes for new builds once 1.0 is approved, so bump it there first.
+APP_VERSION=$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)" *$/\1/p' project.yml)
+[ -n "$APP_VERSION" ] || { echo "MARKETING_VERSION not found in project.yml" >&2; exit 1; }
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
@@ -35,7 +39,7 @@ xcodebuild archive \
     CODE_SIGN_IDENTITY="Apple Distribution: Junjun Zhang ($TEAM)" \
     PROVISIONING_PROFILE_SPECIFIER="$PROFILE" \
     CURRENT_PROJECT_VERSION="$BUILD" \
-    MARKETING_VERSION="${VERSION:-1.0}" \
+    MARKETING_VERSION="${VERSION:-$APP_VERSION}" \
     -quiet
 
 # Fail fast if the archive did not pick up the build number: App Store

@@ -1,8 +1,8 @@
-# App Store listing (version 1.0, en-US)
+# App Store listing (version 1.0.1, en-US)
 
 Source of truth for the store copy of the iOS app. App Store Connect is the
 live copy: change the text here, then apply it in App Store Connect
-(version 1.0 -> App Information / Version Information / App Review
+(version 1.0.1 -> App Information / Version Information / App Review
 Information).
 
 | Field | Value |
@@ -71,6 +71,17 @@ of the current period in Settings > Apple Account > Subscriptions.
 Terms of Service: https://t.etun.uk/terms
 Privacy Policy: https://t.etun.uk/privacy
 
+## What's New (1.0.1, 4000)
+
+Applied through the App Store Connect API on 2026-12-09 (build 9). The rest of
+the listing is 1.0's copy, carried over unchanged.
+
+SHORT SUBDOMAINS STAY YOURS
+A short subdomain you bought now stays reserved when you remove it: restore it
+any time before it expires, or renew it in the last 5 days to extend the same
+name for another 30 days. The Tunnels screen shows every short name you own
+and when it expires.
+
 ## Keywords (100)
 
 tunnel,localhost,webhook,https,port forwarding,reverse proxy,developer,subdomain,devtools,preview
@@ -86,6 +97,13 @@ Starter and Pro monthly auto-renewable subscriptions and 1-3 character
 subdomains (consumables). Account - the account's API key.
 
 Purchases run in the sandbox and are free of charge.
+
+What's new in 1.0.1: a purchased short subdomain is kept as a record of the
+account. Removing the name (Tunnels > Custom subdomains) keeps it reserved
+until it expires - the row then offers Restore - and during the last 5 days
+before expiry the row offers Renew, which starts the same in-app purchase
+again and extends that name for another 30 days instead of adding a second
+one.
 
 About tunnels: the app is the companion of the etunnel tunnel service
 (https://t.etun.uk). It does not open tunnels itself, because iOS suspends
@@ -119,23 +137,26 @@ shorthand for one record - a subscription) plus `POST /api/me/domain api`.
 
 ## Submission checklist
 
-Set through the App Store Connect API on 2026-12-07: age rating 4+, name,
-subtitle, description, keywords, promotional text, support and marketing URL,
-privacy policy URL, categories, copyright, price (Free), availability (175
-territories), review notes, five screenshots (re-shot 2026-12-07 after the
-home redesign), build 6 selected (home redesign + short-subdomain entitlement
-UI; supersedes build 5).
+Version 1.0 is on the App Store: build 8, approved, released automatically
+after approval (`releaseType` `AFTER_APPROVAL`).
 
-Left for the account holder in App Store Connect (no public API for them):
+Version 1.0.1 (build 9, uploaded and processed `VALID` on 2026-12-09),
+created through the App Store Connect API on 2026-12-09:
 
-- [ ] App Review contact: first name, last name, phone, email
-      (App Review Information).
-- [ ] App Privacy: the data-collection labels
-      (App Privacy). Follow https://t.etun.uk/privacy: account email and
-      sign-in identifier, plan and subscription state, custom subdomains,
-      visitor IPs for the tunnel policy and region lookups.
-- [ ] Real-device pass: TestFlight build 5 - Sign in with Apple, a sandbox
-      purchase, a push (`deploy/RUNBOOK.md` section 7).
-- [ ] Add for Review. The five in-app purchases are READY_TO_SUBMIT and go
-      with this first version. Keep `APPLE_IAP_SANDBOX_EMAILS=*` until the
-      review is over.
+- [x] Build 9 (1.0.1 train) attached. The 1.0 train is closed for new builds
+      (`Invalid Pre-Release Train`), so `MARKETING_VERSION` in `project.yml`
+      was bumped first.
+- [x] en-US description, keywords, promotional text, URLs and the five
+      screenshots (the `-b7` shots) carried over from 1.0; What's New filled in.
+- [x] App Review notes carry the 1.0.1 paragraph (restore / renew).
+- [x] Review contact, demo account "not needed", age rating, price and
+      availability are unchanged from 1.0.
+- [ ] Real-device pass on TestFlight build 9: remove a short name, restore it,
+      a sandbox renewal purchase (`deploy/RUNBOOK.md` section 7).
+- [ ] Add for Review (review submission). Release: automatically after
+      approval, as with 1.0. Keep `APPLE_IAP_SANDBOX_EMAILS=*` while a build is
+      in review.
+
+The screenshots still show the 1.0 entitlement card; re-shoot them for the
+next version (`StoreScreenshotTests.swift`, the demo state is now a record
+list).
