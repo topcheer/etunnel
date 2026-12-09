@@ -152,3 +152,18 @@ Commands as actually used by Makefile and CI
   retired because regeneration dropped sections). `make verify` requires
   `## Install`, `## CLI`, `## Embed` and `## AI agent quick-start` in every
   `sdks/*/README.md` and `sdk/README.md`.
+
+## Process hygiene (shared dev machine and servers)
+
+- Never choose a process to kill by port, name or command-line pattern: no
+  `lsof` without `-a` (`lsof -ti -iTCP:<port> -sTCP:LISTEN` ORs its two
+  conditions and selects every listener on the machine), no `pkill -f`, no
+  `pgrep | xargs kill`, no `fuser -k`, no `killall`. Such a cleanup script
+  killed every listening process on the dev box on 2026-12-10.
+- Kill only a PID you started, and only after `ps -p PID -o command=` still
+  matches the command line you launched (a dead PID can be reused).
+- A busy port is an error to report, never something to free: fail with the
+  port number and leave its owner alone.
+- Prefer whatever owns the lifecycle: `stop_command <job_id>` for a background
+  job, `systemctl stop|restart <unit>` for a service, `cmd.Process.Kill()` or
+  `t.Cleanup` for a child a test spawned.
