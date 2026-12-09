@@ -1,0 +1,42 @@
+# etunneld on a single server, as it runs in production (t.etun.uk). The full
+# procedure lives in deploy/RUNBOOK.md (section 0 has the layout, the sections
+# after it the deploy steps and the log of every change).
+#
+# etunneld is a host process. Its two stores are docker containers on the same
+# host, defined in deploy/docker-compose.prod.yml: Postgres on 127.0.0.1:5432
+# (accounts + session ledger, ETUNNEL_PG_DSN) and Redis on 127.0.0.1:6379
+# (exact global limits, ETUNNEL_REDIS_URL).
+#
+#   install -m 644 deploy/systemd/etunneld.service /etc/systemd/system/etunneld.service
+#   systemctl daemon-reload && systemctl enable --now etunneld
+#
+# This file holds no secret. They come from root-only files (mode 600) that
+# systemd reads before every start, so changing one needs only a restart:
+#   /etc/etunnel/cf-token      the Cloudflare credential lego reads for DNS-01
+#                              (one KEY=value line)
+#   /etc/etunnel/billing.env   OAuth, payments, App Store / APNs, admin bot,
+#                              ADMIN_TOKEN, ETUNNEL_INTERSTITIAL
+#   /etc/etunnel/storage.env   ETUNNEL_REDIS_URL
+#   /etc/etunnel/session.env   SESSION_SECRET, ETUNNEL_PG_DSN
+# On the live server session.env is attached through a drop-in instead
+# (etunneld.service.d/session-secret.conf) - same effect as the line below.
+#
+# The only difference from the live unit is the ACME contact address: the
+# server carries the operations e-mail, this file a placeholder.
+
+[Unit]
+Description=etunnel reverse tunnel server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/etunnel/cf-token
+EnvironmentFile=/etc/etunnel/billing.env
+EnvironmentFile=/etc/etunnel/storage.env
+EnvironmentFile=/etc/etunnel/session.env
+ExecStart=/opt/etunnel/etunneld --domain t.etun.uk --addr :443 --http-addr :80 --admin-addr 127.0.0.1:9090 --tls-mode dns --dns-provider cloudflare --acme-dir /var/lib/etunnel/acme --acme-email ops@example.com --acme-ca prod --accounts /var/lib/etunnel/accounts.json --max-tunnels-per-ip 5 --geoip-db /var/lib/etunnel/ip2region_v4.xdb
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

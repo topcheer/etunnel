@@ -7,6 +7,7 @@
 - 生产服务器：`root@104.168.30.122`，服务目录 `/opt/etunnel/`，systemd 单元 `etunneld`。
 - 对外入口：`https://t.etun.uk/`（443），本机同时监听 80/443。
 - 账号库与会话账本：**服务器本机的 Postgres 容器 `etunnel-postgres`**（postgres:16-alpine；数据目录是 bind 挂载 `/var/lib/etunnel/pgdata`；只监听 127.0.0.1:5432；`max_connections=20`，服务端两个连接池合计最多 8 条）。`etunneld` 只读 `/etc/etunnel/session.env` 里的 `ETUNNEL_PG_DSN`——**不是** `storage.env` 的 `ET_PG_DSN`（那个名字从来没被读过，2026-12-09 已改成注释）。局域网 192.168.31.13 上的原库自 2026-12-09 起不再使用（见记录，冻结副本）。备份是手工的：`docker exec -e PGCONN=<DSN> etunnel-postgres pg_dump "$PGCONN" -Fc -f /tmp/x.dump` 再 `docker cp` 到 `/var/lib/etunnel/backups/`，目前没有定时任务。
+- 仓库里的参考定义：`deploy/systemd/etunneld.service`（线上 unit 原样，只有 ACME 邮箱换成占位符；线上的 `session.env` 是用 drop-in 挂的）和 `deploy/docker-compose.prod.yml`（Postgres + Redis 两个状态容器）。线上这两个容器是 2026-11 手工 `docker run` 起的，不受该 compose 文件管理——**不要在生产机上对它 `docker compose up`**（容器名和端口都已被占用）。
 - 值班纪律（不可违反）：
   1. 一切生产改动**先备份、可回滚**，再动真实文件；
   2. 变更后必须完成**四件验证 + 60s 错误观测**（见 §4/§5）；

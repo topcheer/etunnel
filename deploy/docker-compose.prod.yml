@@ -1,0 +1,53 @@
+# The two state stores of the single-server production deployment (t.etun.uk):
+#
+#   etunnel-postgres   accounts + session audit ledger (ETUNNEL_PG_DSN)
+#   etunnel-redis      exact global limits (ETUNNEL_REDIS_URL)
+#
+# etunneld itself is a systemd service on the host (deploy/systemd/etunneld.service)
+# and reaches both through 127.0.0.1. This file is the reference definition of
+# what runs there.
+#
+# The live containers were started by hand in November 2026 and are NOT managed
+# by this file. Do not run `docker compose up` with it on the production host:
+# the container names and the ports are already taken. Use it to recreate the
+# stores on a new server:
+#
+#   docker network create etunnel-net                       # once
+#   POSTGRES_PASSWORD=... REDIS_PASSWORD=... \
+#     docker compose -f deploy/docker-compose.prod.yml up -d
+#
+# Data lives on the host (bind mounts), so it survives a container restart and
+# a host reboot. A brand-new container starts with an empty database; etunneld
+# creates and migrates the schema on its first start. To move an existing
+# database, restore a dump of it instead (pg_dump / pg_restore through the
+# container) - see RUNBOOK section 0. There is no scheduled backup yet.
+#
+# max_connections=20 is deliberate (small memory footprint): etunneld opens at
+# most 8 connections (account store 4 + session ledger 4).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: etunnel-postgres
+    command: ["-c", "shared_buffers=64MB", "-c", "max_connections=20", "-c", "effective_cache_size=128MB"]
+    environment:
+      POSTGRES_USER: etunnel
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set}
+      POSTGRES_DB: etunnel
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["/var/lib/etunnel/pgdata:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    networks: [etunnel-net]
+
+  redis:
+    image: redis:7-alpine
+    container_name: etunnel-redis
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is not set}", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "yes"]
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: ["/var/lib/etunnel/redisdata:/data"]
+    restart: unless-stopped
+    networks: [etunnel-net]
+
+networks:
+  etunnel-net:
+    external: true

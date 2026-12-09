@@ -404,7 +404,9 @@ One binary, three modes - `ETUNNEL_CLUSTER=single` (default, today's node),
 sessions close, and SDKs re-land on any peer with the same URL.
 
 Full guide: [deploy/CLUSTER.md](deploy/CLUSTER.md) - modes, verified
-deployments (Docker Compose / k3s Helm / bare-metal systemd), scaling.
+deployments (Docker Compose / k3s Helm / bare-metal systemd), scaling. The
+single-server production reference (systemd unit, Postgres and Redis containers,
+step-by-step deploys) is in [deploy/RUNBOOK.md](deploy/RUNBOOK.md).
 
 ## Operations: sessions and reconnect
 
@@ -557,6 +559,7 @@ cmd/etunnel   client CLI
 sdks/         21 SDK directories (19 language ports, Android, HarmonyOS) + testtools/ (see sdks/README.md)
 examples/     runnable examples (see examples/README.md)
 scripts/      release, packaging and doc generation helpers
+deploy/       production runbook, cluster guide, systemd unit + store containers, dev compose, Helm chart
 ```
 
 ## Development
