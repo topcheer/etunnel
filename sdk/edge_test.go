@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,7 +86,29 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 	return f
 }
 
-func (f *fakeEdge) connect(t *testing.T, interval time.Duration, logs *[]string) *Tunnel {
+// logCapture is what a test saw through OnLog. The edge probe logs from its
+// own goroutine while the test goroutine reads, so both sides take the lock:
+// a plain slice here is a data race in the test, and the race detector fails
+// TestEdgeProbeRejectsUnmarkedAnswer with it under load.
+type logCapture struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *logCapture) add(line string) {
+	c.mu.Lock()
+	c.lines = append(c.lines, line)
+	c.mu.Unlock()
+}
+
+// snapshot is a copy the test may read while the probe keeps logging.
+func (c *logCapture) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.lines...)
+}
+
+func (f *fakeEdge) connect(t *testing.T, interval time.Duration, logs *logCapture) *Tunnel {
 	t.Helper()
 	ws := startWelcomeAndStay(t)
 	opts := Options{
@@ -95,7 +118,7 @@ func (f *fakeEdge) connect(t *testing.T, interval time.Duration, logs *[]string)
 		EdgeProbeURL:      f.base,
 		OnLog: func(format string, args ...any) {
 			if logs != nil {
-				*logs = append(*logs, strings.TrimSpace(fmt.Sprintf(format, args...)))
+				logs.add(strings.TrimSpace(fmt.Sprintf(format, args...)))
 			}
 		},
 	}
@@ -126,7 +149,7 @@ func TestEdgeProbeClosesWhenEdgeLostTunnel(t *testing.T) {
 	edge := newFakeEdge(t)
 	edge.status.Store(http.StatusNotFound)
 	edge.marked.Store(true)
-	var logs []string
+	var logs logCapture
 	tun := edge.connect(t, 40*time.Millisecond, &logs)
 
 	select {
@@ -140,8 +163,8 @@ func TestEdgeProbeClosesWhenEdgeLostTunnel(t *testing.T) {
 	if edge.hits.Load() < int32(edgeLostThreshold) {
 		t.Fatalf("probe ran %d times, threshold not honoured", edge.hits.Load())
 	}
-	if !containsLog(logs, "edge does not know this tunnel") {
-		t.Fatalf("missing explanation in log: %v", logs)
+	if !containsLog(&logs, "edge does not know this tunnel") {
+		t.Fatalf("missing explanation in log: %v", logs.snapshot())
 	}
 }
 
@@ -154,10 +177,10 @@ func TestEdgeProbeUnreachableKeepsTunnelAndRecovers(t *testing.T) {
 	edge.marked.Store(true)
 	// Phase 1: point the probe at a closed port.
 	edge.ts.Close()
-	var logs []string
+	var logs logCapture
 	tun := edge.connect(t, 40*time.Millisecond, &logs)
 	if !waitState(t, tun, EdgeUnreachable, 3*time.Second) {
-		t.Fatalf("state = %s, want unreachable; logs=%v", tun.EdgeState(), logs)
+		t.Fatalf("state = %s, want unreachable; logs=%v", tun.EdgeState(), logs.snapshot())
 	}
 	// Phase 2: the real edge comes back (new server, same base override).
 	edge2 := newFakeEdge(t)
@@ -165,15 +188,15 @@ func TestEdgeProbeUnreachableKeepsTunnelAndRecovers(t *testing.T) {
 	edge2.marked.Store(true)
 	tun.edgeProbeBase.Store(edge2.base)
 	if !waitState(t, tun, EdgeOK, 3*time.Second) {
-		t.Fatalf("state = %s, want ok after recovery; logs=%v", tun.EdgeState(), logs)
+		t.Fatalf("state = %s, want ok after recovery; logs=%v", tun.EdgeState(), logs.snapshot())
 	}
 	select {
 	case <-tun.Done():
 		t.Fatal("tunnel must stay open across an unreachable edge")
 	case <-time.After(300 * time.Millisecond):
 	}
-	if !containsLog(logs, "edge unreachable") || !containsLog(logs, "edge reachable") {
-		t.Fatalf("want both transition lines in log: %v", logs)
+	if !containsLog(&logs, "edge unreachable") || !containsLog(&logs, "edge reachable") {
+		t.Fatalf("want both transition lines in log: %v", logs.snapshot())
 	}
 }
 
@@ -182,18 +205,18 @@ func TestEdgeProbeUnreachableKeepsTunnelAndRecovers(t *testing.T) {
 func TestEdgeProbeRejectsUnmarkedAnswer(t *testing.T) {
 	edge := newFakeEdge(t)
 	edge.status.Store(http.StatusOK) // marked = false
-	var logs []string
+	var logs logCapture
 	tun := edge.connect(t, 40*time.Millisecond, &logs)
 	if !waitState(t, tun, EdgeUnreachable, 3*time.Second) {
-		t.Fatalf("state = %s, want unreachable; logs=%v", tun.EdgeState(), logs)
+		t.Fatalf("state = %s, want unreachable; logs=%v", tun.EdgeState(), logs.snapshot())
 	}
 	select {
 	case <-tun.Done():
 		t.Fatal("unmarked answers must not close the tunnel")
 	case <-time.After(400 * time.Millisecond):
 	}
-	if !containsLog(logs, "not an etunnel edge") {
-		t.Fatalf("want the middlebox explained in log: %v", logs)
+	if !containsLog(&logs, "not an etunnel edge") {
+		t.Fatalf("want the middlebox explained in log: %v", logs.snapshot())
 	}
 }
 
@@ -223,8 +246,8 @@ func TestEdgeProbeOK(t *testing.T) {
 	}
 }
 
-func containsLog(logs []string, sub string) bool {
-	for _, l := range logs {
+func containsLog(logs *logCapture, sub string) bool {
+	for _, l := range logs.snapshot() {
 		if strings.Contains(l, sub) {
 			return true
 		}
