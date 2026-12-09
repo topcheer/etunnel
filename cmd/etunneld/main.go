@@ -58,11 +58,6 @@ func main() {
 		fmt.Println("etunneld " + server.Version)
 		os.Exit(0)
 	}
-	if *interOn {
-		// Said once at startup, so a deploy can show the page is on and with
-		// which timing (it is not visible in any other log line).
-		log.Printf("interstitial: enabled (free tunnels only, at most once per visitor per tunnel every %s, continues after %ds)", *interEvery, *interSecs)
-	}
 
 	cfg := server.Config{
 		Domain:                  *domain,
