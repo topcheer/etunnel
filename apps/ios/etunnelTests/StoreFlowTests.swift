@@ -74,12 +74,15 @@ final class StoreFlowTests: XCTestCase {
         let two = try XCTUnwrap(store.product("etunnel.shortdomain.2"))
         await store.purchase(two)
         XCTAssertEqual(store.notice, "2-Character Subdomain unlocked.")
-        XCTAssertEqual(api.me?.paidShort?.len, 2)
+        XCTAssertEqual(api.me?.shortDomainRecords.count, 1)
+        XCTAssertEqual(api.me?.shortDomainRecords.first?.len, 2)
+        XCTAssertEqual(api.me?.shortDomainRecords.first?.lengthText, "2 characters")
+        XCTAssertNil(api.me?.shortDomainRecords.first?.registeredName, "the purchase has no name until it is picked")
 
         try await api.addDomain("ab")
         XCTAssertEqual(api.lastAction, "domain ab added")
         XCTAssertTrue(api.me?.domains.contains { $0.name == "ab" } ?? false)
-        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "ab", "the purchase is spent on the name it registered")
+        XCTAssertEqual(api.me?.shortDomainRecord(named: "ab")?.registeredName, "ab", "the purchase is spent on the name it registered")
 
         // Everything the server accepted is finished; nothing waits for a retry.
         // finish() settles asynchronously in the StoreKit daemon, so poll briefly.
@@ -195,17 +198,17 @@ final class StoreFlowTests: XCTestCase {
         XCTAssertEqual(entitlements, ["etunnel.starter.monthly"])
     }
 
-    /// The entitlement follows the server's PaidShort: a name it covers
-    /// bypasses the plan quota (the server's TryClaimDomain rule, mirrored by
-    /// the mock), other names hit the quota 403, and a lapsed entitlement is
-    /// not offered any more.
-    func testShortDomainEntitlementAndPlanQuota() async throws {
+    /// The records follow the server's list: a name a record holds bypasses
+    /// the plan quota (the server's TryClaimDomain rule, mirrored by the
+    /// mock), other names hit the quota 403, a removed name stays reserved
+    /// for its record (restore) and a lapsed record is not offered any more.
+    func testShortDomainRecordsAndPlanQuota() async throws {
         try await configure(#"{"reset": true}"#)
         let api = APIClient(baseURL: mock)
         await api.signIn("test-key")
-        XCTAssertNil(api.me?.activePaidShort)
+        XCTAssertTrue(api.me?.shortDomainRecords.isEmpty ?? false)
 
-        // Free plan: one slot, no entitlement - the second long name is 403.
+        // Free plan: one slot, no record - the second long name is 403.
         try await api.addDomain("webhook")
         do {
             try await api.addDomain("api2")
@@ -216,16 +219,19 @@ final class StoreFlowTests: XCTestCase {
 
         // A bought 3-character name bypasses the quota.
         let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(10 * 86400))
-        try await configure(#"{"paidShort": {"len": 3, "expiresAt": "\#(future)"}}"#)
+        try await configure(#"{"shortDomains": [{"len": 3, "expiresAt": "\#(future)"}]}"#)
         try await api.refreshMe()
-        XCTAssertEqual(api.me?.activePaidShort?.len, 3)
-        XCTAssertEqual(api.me?.activePaidShort?.lengthText, "3 characters")
+        XCTAssertEqual(api.me?.shortDomainRecords.count, 1)
+        XCTAssertEqual(api.me?.shortDomainRecords.first?.len, 3)
+        XCTAssertEqual(api.me?.shortDomainRecords.first?.lengthText, "3 characters")
+        XCTAssertFalse(api.me?.shortDomainRecords.first?.isRenewable ?? true, "ten days ahead is outside the renewal window")
         try await api.addDomain("dev")
         XCTAssertTrue(api.me?.domains.contains { $0.name == "dev" } ?? false)
-        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "dev")
+        XCTAssertEqual(api.me?.shortDomainRecord(named: "dev")?.registeredName, "dev")
+        XCTAssertTrue(api.me?.shortDomainRecord(named: "dev")?.summary().hasPrefix("dev · until ") == true, api.me?.shortDomainRecord(named: "dev")?.summary() ?? "nil")
 
         // One purchase is one name: a second 3-character name is another
-        // purchase; removing the first frees it for a replacement.
+        // purchase, also once the first was removed.
         XCTAssertEqual(api.me?.shortDomainStock(len: 3)?.total, 47_952)
         do {
             try await api.addDomain("api")
@@ -235,17 +241,83 @@ final class StoreFlowTests: XCTestCase {
             XCTAssertEqual(error.product, "short-domain-3")
         }
         try await api.removeDomain("dev")
-        XCTAssertNil(api.me?.activePaidShort?.registeredName)
-        try await api.addDomain("api")
-        XCTAssertEqual(api.me?.activePaidShort?.registeredName, "api")
+        XCTAssertFalse(api.me?.domains.contains { $0.name == "dev" } ?? true)
+        XCTAssertTrue(api.me?.shortDomainRecord(named: "dev")?.isReleased ?? false, "the removal keeps the record and reserves the name")
+        XCTAssertTrue(api.me?.shortDomainRecord(named: "dev")?.summary().hasPrefix("dev · removed · until ") == true)
+        do {
+            try await api.addDomain("api")
+            XCTFail("a released record only covers its own name")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 402)
+        }
+        // Restore: the record still covers its own name.
+        try await api.addDomain("dev")
+        XCTAssertTrue(api.me?.domains.contains { $0.name == "dev" } ?? false)
+        XCTAssertFalse(api.me?.shortDomainRecord(named: "dev")?.isReleased ?? true)
 
-        // Lapsed: the server released the name, the UI must not offer it.
-        try await configure(#"{"paidShort": {"len": 3, "expiresAt": "2020-01-01T00:00:00Z"}}"#)
+        // Lapsed: the server released the name and lists no record, the UI
+        // must not offer it either.
+        try await configure(#"{"shortDomains": [{"len": 3, "name": "dev", "expiresAt": "2020-01-01T00:00:00Z"}]}"#)
         try await api.refreshMe()
-        XCTAssertNotNil(api.me?.paidShort)
-        XCTAssertNil(api.me?.activePaidShort)
+        XCTAssertTrue(api.me?.shortDomainRecords.isEmpty ?? false, "a lapsed record is not listed")
         XCTAssertTrue(Me.needsShortDomainEntitlement("ab"))
         XCTAssertFalse(Me.needsShortDomainEntitlement("abcd"))
+    }
+
+    /// A renewal: the record reports its window, the app starts the renewal
+    /// on the server, the purchase of the length extends the SAME record, and
+    /// a cancelled sheet takes the renewal back.
+    func testShortDomainRenewalExtendsTheRecord() async throws {
+        try await configure(#"{"reset": true}"#)
+        let api = APIClient(baseURL: mock)
+        await api.signIn("test-key")
+        let soon = ISO8601DateFormatter().string(from: Date().addingTimeInterval(2 * 86400))
+        try await configure(#"{"shortDomains": [{"len": 2, "name": "ab", "expiresAt": "\#(soon)"}]}"#)
+        try await api.refreshMe()
+        let record = try XCTUnwrap(api.me?.shortDomainRecord(named: "ab"))
+        XCTAssertTrue(record.isRenewable, "the last five days open the renewal window")
+        XCTAssertNil(record.renewalOpensAt)
+        XCTAssertEqual(record.storeKitProductID, "etunnel.shortdomain.2")
+        XCTAssertTrue(record.summary().hasPrefix("ab · until "))
+
+        // Outside the window: the record names the date, the server's 409 too.
+        let later = ISO8601DateFormatter().string(from: Date().addingTimeInterval(20 * 86400))
+        try await configure(#"{"shortDomains": [{"len": 2, "name": "ab", "expiresAt": "\#(later)"}]}"#)
+        try await api.refreshMe()
+        XCTAssertFalse(api.me?.shortDomainRecord(named: "ab")?.isRenewable ?? true)
+        XCTAssertNotNil(api.me?.shortDomainRecord(named: "ab")?.renewalOpensAt)
+        do {
+            try await api.requestDomainRenew("ab")
+            XCTFail("expected the renewal-window 409")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertNotNil(error.renewalOpensAt, "the 409 names when the window opens")
+        }
+
+        // Inside the window: start the renewal, buy the length, the record moves.
+        try await configure(#"{"shortDomains": [{"len": 2, "name": "ab", "expiresAt": "\#(soon)"}]}"#)
+        try await api.requestDomainRenew("ab")
+        try await api.refreshMe()
+        XCTAssertTrue(api.me?.shortDomainRecord(named: "ab")?.isRenewing ?? false)
+        let store = StoreManager(api: api)
+        await store.load()
+        await store.purchase(try XCTUnwrap(store.product("etunnel.shortdomain.2")), renewing: "ab")
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.notice?.hasPrefix("ab renewed until ") == true, store.notice ?? "nil")
+        let renewed = try XCTUnwrap(api.me?.shortDomainRecord(named: "ab"))
+        XCTAssertEqual(api.me?.shortDomainRecords.count, 1, "the renewal extends the record instead of adding one")
+        XCTAssertEqual(renewed.registeredName, "ab")
+        XCTAssertFalse(renewed.isRenewing)
+        XCTAssertFalse(renewed.isRenewable, "the new expiry is outside the window")
+        let unfinished = await unfinishedCount(settlesTo: 0)
+        XCTAssertEqual(unfinished, 0)
+
+        // A backed-out renewal: the intent is taken back, nothing waits for a purchase.
+        try await configure(#"{"shortDomains": [{"len": 2, "name": "ab", "expiresAt": "\#(soon)"}]}"#)
+        try await api.requestDomainRenew("ab")
+        try await api.cancelDomainRenew("ab")
+        try await api.refreshMe()
+        XCTAssertFalse(api.me?.shortDomainRecord(named: "ab")?.isRenewing ?? true)
     }
 
     /// Finite supply: a sold-out length is refused before StoreKit opens a
@@ -263,19 +335,19 @@ final class StoreFlowTests: XCTestCase {
         await store.purchase(try XCTUnwrap(store.product("etunnel.shortdomain.2")))
         XCTAssertEqual(store.errorMessage, "Sold out: every 2-character name is taken. Names return to the store when a purchase expires.")
         XCTAssertNil(store.notice)
-        XCTAssertNil(api.me?.paidShort)
+        XCTAssertTrue(api.me?.shortDomainRecords.isEmpty ?? false)
 
         try await configure(#"{"reset": true, "soldOutOnVerify": [2]}"#)
         await store.purchase(try XCTUnwrap(store.product("etunnel.shortdomain.2")))
         XCTAssertTrue(store.errorMessage?.hasPrefix("sold out") == true, "\(store.errorMessage ?? "nil")")
-        XCTAssertNil(api.me?.paidShort, "a sold-out purchase grants nothing yet")
+        XCTAssertTrue(api.me?.shortDomainRecords.isEmpty ?? false, "a sold-out purchase grants nothing yet")
         let waiting = await unfinishedCount(settlesTo: 1)
         XCTAssertEqual(waiting, 1, "the purchase waits for a name instead of being finished")
 
         try await configure(#"{"soldOutOnVerify": []}"#)
         await store.syncEntitlements(force: true)
         XCTAssertEqual(store.notice, "Purchase restored.")
-        XCTAssertEqual(api.me?.activePaidShort?.len, 2)
+        XCTAssertEqual(api.me?.shortDomainRecords.first?.len, 2)
         let settled = await unfinishedCount(settlesTo: 0)
         XCTAssertEqual(settled, 0)
     }

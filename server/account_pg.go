@@ -18,7 +18,8 @@ package server
 //	  expires_at TIMESTAMPTZ,   -- NULL = no expiry
 //	  lapsed_at  TIMESTAMPTZ,   -- NULL = never paid
 //	  last_seen  TIMESTAMPTZ,   -- NULL = never seen
-//	  paid_short JSONB          -- NULL = no premium short-subdomain entitlement
+//	  paid_short JSONB          -- legacy single short-subdomain entitlement (a mirror of the first record, for rollbacks)
+//	  short_domains JSONB      -- premium short-subdomain records: [{len, expiresAt, name, released, ...}]
 //	);
 //
 // The store keeps the same in-memory maps as the JSON store (hot path stays
@@ -179,20 +180,23 @@ CREATE TABLE IF NOT EXISTS accounts (
   appstore     JSONB,
   devices      JSONB NOT NULL DEFAULT '[]',
   notifications JSONB NOT NULL DEFAULT '[]',
-  paid_short   JSONB
+  paid_short   JSONB,
+  short_domains JSONB NOT NULL DEFAULT '[]'
 )`)
 	if err != nil {
 		return err
 	}
 	// Existing deployments predate the passkeys column and the companion
-	// app columns (appstore/devices/notifications), and - until the IAP
-	// entitlement was found vanishing on the next poll - paid_short (#460).
+	// app columns (appstore/devices/notifications), - until the IAP
+	// entitlement was found vanishing on the next poll - paid_short (#460),
+	// and the short-subdomain record list that replaced it.
 	for _, col := range []string{
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS passkeys JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS appstore JSONB`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS devices JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notifications JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS paid_short JSONB`,
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS short_domains JSONB NOT NULL DEFAULT '[]'`,
 	} {
 		if _, err := s.pool.Exec(ctx, col); err != nil {
 			return err
@@ -253,7 +257,7 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 	if s.queryExec != nil {
 		return s.queryExec(ctx)
 	}
-	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb) FROM accounts ORDER BY created`)
+	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb), COALESCE(short_domains, '[]'::jsonb) FROM accounts ORDER BY created`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -263,8 +267,8 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 	for rows.Next() {
 		a := &Account{Domains: []string{}}
 		var exp, lap *time.Time
-		var pkJSON, asJSON, devJSON, notifJSON, psJSON []byte
-		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON); err != nil {
+		var pkJSON, asJSON, devJSON, notifJSON, psJSON, sdJSON []byte
+		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON, &sdJSON); err != nil {
 			return nil, nil, err
 		}
 		if exp != nil {
@@ -291,7 +295,7 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 			{"appstore", asJSON, &a.AppStore},
 			{"devices", devJSON, &a.Devices},
 			{"notifications", notifJSON, &a.Notifications},
-			{"paid_short", psJSON, &a.PaidShort},
+			{"short_domains", sdJSON, &a.ShortDomains},
 		} {
 			if len(col.raw) > 0 && string(col.raw) != "null" {
 				if err := json.Unmarshal(col.raw, col.dst); err != nil {
@@ -299,6 +303,17 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 				}
 			}
 		}
+		// A row not written since the record list replaced the single
+		// entitlement still carries it in paid_short.
+		if len(psJSON) > 0 && string(psJSON) != "null" {
+			var legacy *ShortDomain
+			if err := json.Unmarshal(psJSON, &legacy); err != nil {
+				log.Printf("accounts: pg row %s: corrupt paid_short JSON dropped (%v)", a.Email, err)
+			} else {
+				a.adoptLegacyShortDomain(legacy)
+			}
+		}
+		a.normalizeShortDomains()
 		byKey[a.APIKey] = a
 		byMail[a.Email] = a
 	}
@@ -370,27 +385,29 @@ func (s *pgAccountStore) upsert(ctx context.Context, a *Account) error {
 			appstore = []byte(b)
 		}
 	}
-	// paid_short stays NULL until a short-subdomain purchase is applied. It
-	// must round-trip: the 5s poll replaces the in-memory accounts with the
-	// rows, so an unpropagated PaidShort was dropped within seconds of the
-	// grant (#460).
+	// paid_short is the legacy single-entitlement view of the record list
+	// (short_domains). Both must round-trip: the 5s poll replaces the
+	// in-memory accounts with the rows, so anything not written here is
+	// dropped within seconds of the grant (#460) - and a rollback to a
+	// binary that only knows paid_short must still find the purchase.
 	var paidShort any
-	if a.PaidShort != nil {
-		if b, err := json.Marshal(a.PaidShort); err == nil {
+	if ps := a.legacyShortDomain(); ps != nil {
+		if b, err := json.Marshal(ps); err == nil {
 			paidShort = []byte(b)
 		}
 	}
+	shortDomains := jsonOrEmpty(a.ShortDomains, "[]")
 	_, err = s.pool.Exec(ctx, `
-INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications, paid_short)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications, paid_short, short_domains)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 ON CONFLICT (api_key) DO UPDATE SET
   email=EXCLUDED.email, tier=EXCLUDED.tier, provider=EXCLUDED.provider,
   subject=EXCLUDED.subject, name=EXCLUDED.name, domains=EXCLUDED.domains,
   expires_at=EXCLUDED.expires_at, lapsed_at=EXCLUDED.lapsed_at,
   passkeys=EXCLUDED.passkeys, appstore=EXCLUDED.appstore,
   devices=EXCLUDED.devices, notifications=EXCLUDED.notifications,
-  paid_short=EXCLUDED.paid_short`,
-		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs, paidShort)
+  paid_short=EXCLUDED.paid_short, short_domains=EXCLUDED.short_domains`,
+		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs, paidShort, shortDomains)
 	return err
 }
 
@@ -574,6 +591,9 @@ func (s *pgAccountStore) Snapshot(key string) (Account, bool) {
 	if len(a.Domains) > 0 {
 		cp.Domains = append([]string(nil), a.Domains...)
 	}
+	if len(a.ShortDomains) > 0 {
+		cp.ShortDomains = append([]ShortDomain(nil), a.ShortDomains...)
+	}
 	return cp, true
 }
 
@@ -628,7 +648,9 @@ func (s *pgAccountStore) TryClaimDomain(email, dom string, mayClaim func(*Accoun
 		return true // idempotent re-add
 	}
 	for _, other := range s.byKey {
-		if other.Email != email && containsStr(other.Domains, dom) {
+		// A name a live short-domain record of another account binds is
+		// nobody else's - in use or released (reserved until its expiry).
+		if other.Email != email && (containsStr(other.Domains, dom) || other.holdsShortDomain(dom, time.Now())) {
 			s.mu.Unlock()
 			return false
 		}
@@ -694,7 +716,7 @@ func (s *pgAccountStore) PruneInactive(olderThan time.Duration, now time.Time) i
 	s.mu.RLock()
 	var doomed []string
 	for _, a := range s.byKey {
-		if a.EverPaid() || len(a.Domains) > 0 {
+		if a.EverPaid() || len(a.Domains) > 0 || a.hasLiveShortDomain(now) {
 			continue
 		}
 		if now.Sub(a.Created) > olderThan {

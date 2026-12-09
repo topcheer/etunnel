@@ -43,27 +43,14 @@ type accountBackend interface {
 	List() []Account
 	PruneInactive(olderThan time.Duration, now time.Time) int
 	// ShortStock counts, under the store lock, the short-domain units already
-	// taken per name length (1-3): registered names plus live entitlements
-	// whose name is not picked yet (a paid reservation).
+	// taken per name length (1-3): registered names plus live records whose
+	// name is not picked yet (a paid reservation).
 	ShortStock(now time.Time) map[int]int
 	// MutateShortStock is mutate for a short-domain grant of length n: fn
 	// runs under the same lock as the stock count, with the units of that
 	// length still free, so it can refuse atomically when n is sold out. fn
 	// returns false to leave the account unchanged (found stays true).
 	MutateShortStock(email string, n int, fn func(a *Account, remaining int) bool) (bool, error)
-}
-
-// ShortDomain is the purchased entitlement to register premium short
-// subdomains (1-3 characters). Len is the name length covered.
-type ShortDomain struct {
-	Len       int       `json:"len"`
-	ExpiresAt time.Time `json:"expiresAt"`
-	// Name is the subdomain registered under this purchase; empty until the
-	// buyer picks one. One purchase covers exactly ONE name of Len
-	// characters - the supply is finite (short_domain_stock.go) - so a used
-	// entitlement does not unlock a second name. Removing the name frees the
-	// entitlement for a replacement.
-	Name string `json:"name,omitempty"`
 }
 
 // Account is a registered (paid-plan) identity identified by API key.
@@ -87,10 +74,11 @@ type Account struct {
 	// created before the field existed carry 0, so the rollout does not
 	// force a global re-login.
 	SessionEpoch int64 `json:"sessionEpoch,omitempty"`
-	// PaidShort is the purchased entitlement to register 1-3 character
-	// subdomains (one-time purchase per subscription period; Free accounts
-	// can hold one without a paid tier).
-	PaidShort *ShortDomain `json:"paidShort,omitempty"`
+	// ShortDomains are the purchased premium short-subdomain units (1-3
+	// characters), each bound to one name until it expires: bought, picked,
+	// released (kept until the expiry) and renewed - see short_domain.go.
+	// Free accounts can hold them without a paid tier.
+	ShortDomains []ShortDomain `json:"shortDomains,omitempty"`
 	// LapsedAt records when a paid subscription expired (zero = never paid).
 	// It survives the downgrade to free so retention logic can keep the
 	// account: a lapsed customer must never be garbage-collected like an
@@ -193,8 +181,8 @@ func NewAccountStore(path string) (*AccountStore, error) {
 	if len(b) == 0 {
 		return s, nil
 	}
-	var accounts []*Account
-	if err := json.Unmarshal(b, &accounts); err != nil {
+	var rows []*accountFile
+	if err := json.Unmarshal(b, &rows); err != nil {
 		backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
 		if renameErr := os.Rename(path, backup); renameErr != nil {
 			return nil, fmt.Errorf("etunnel: parse accounts file: %w (and preserving it as %s failed: %v)", err, backup, renameErr)
@@ -202,20 +190,32 @@ func NewAccountStore(path string) (*AccountStore, error) {
 		s.recoveryNote = fmt.Sprintf("accounts file was corrupt (%v); preserved as %s and started EMPTY - accounts must be re-registered or restored from the backup", err, backup)
 		return s, nil
 	}
-	for _, a := range accounts {
+	for _, row := range rows {
+		a := &row.Account
+		a.adoptLegacyShortDomain(row.PaidShort)
+		a.normalizeShortDomains()
 		s.byKey[a.APIKey] = a
 		s.byMail[a.Email] = a
 	}
 	return s, nil
 }
 
+// accountFile is one row of the JSON store: the account next to the
+// single-entitlement shape earlier versions wrote (`paidShort`). On load it
+// seeds the record list; on save the first live record is mirrored back so
+// a rollback to such a binary still finds the purchase.
+type accountFile struct {
+	Account
+	PaidShort *ShortDomain `json:"paidShort,omitempty"`
+}
+
 func (s *AccountStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	accounts := make([]*Account, 0, len(s.byKey))
+	accounts := make([]*accountFile, 0, len(s.byKey))
 	for _, a := range s.byKey {
-		accounts = append(accounts, a)
+		accounts = append(accounts, &accountFile{Account: *a, PaidShort: a.legacyShortDomain()})
 	}
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Created.Before(accounts[j].Created) })
 	b, err := json.MarshalIndent(accounts, "", "  ")
@@ -304,6 +304,9 @@ func (s *AccountStore) Snapshot(key string) (Account, bool) {
 	if len(a.Domains) > 0 { // copy the slice: a shared header can tear
 		cp.Domains = append([]string(nil), a.Domains...)
 	}
+	if len(a.ShortDomains) > 0 {
+		cp.ShortDomains = append([]ShortDomain(nil), a.ShortDomains...)
+	}
 	return cp, true
 }
 
@@ -382,8 +385,8 @@ func (s *AccountStore) TryClaimDomain(email, dom string, mayClaim func(*Account)
 		return true // idempotent re-add on the same account
 	}
 	for _, other := range s.byKey {
-		if other.Email != email && containsStr(other.Domains, dom) {
-			return false
+		if other.Email != email && (containsStr(other.Domains, dom) || other.holdsShortDomain(dom, time.Now())) {
+			return false // registered, or reserved by a short-domain record
 		}
 	}
 	if mayClaim != nil && !mayClaim(a) {
@@ -530,7 +533,7 @@ func (s *AccountStore) PruneInactive(olderThan time.Duration, now time.Time) int
 	s.mu.Lock()
 	var doomed []string
 	for _, a := range s.byKey {
-		if a.EverPaid() || len(a.Domains) > 0 {
+		if a.EverPaid() || len(a.Domains) > 0 || a.hasLiveShortDomain(now) {
 			continue
 		}
 		if now.Sub(a.Created) > olderThan {

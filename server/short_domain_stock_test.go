@@ -89,7 +89,7 @@ func TestShortDomainStockInAPIMe(t *testing.T) {
 	if stock = read(); stock["1"].Remaining != 35 {
 		t.Fatalf("stock after picking the name: %+v", stock)
 	}
-	if got := accountOf(t, s, "stock@x.com").PaidShort; got == nil || got.Name != "a" {
+	if got := shortRecord(t, s, "stock@x.com"); got.Name != "a" || got.Released {
 		t.Fatalf("the purchase did not record its name: %+v", got)
 	}
 }
@@ -112,10 +112,12 @@ func TestShortDomainOnePurchaseOneName(t *testing.T) {
 	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), `"product":"short-domain-2"`) {
 		t.Fatalf("second name on one purchase: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := accountOf(t, s, "u@x.com").PaidShort; got == nil || got.Name != "ab" {
+	if got := shortRecord(t, s, "u@x.com"); got.Name != "ab" {
 		t.Fatalf("refused claim changed the purchase: %+v", got)
 	}
-	// Removing the name frees the purchase for a replacement.
+
+	// Removing the name releases it: the record - and with it the
+	// reservation of the name for its owner - stays until the expiry.
 	body := `{"email":"u@x.com","domain":"ab","remove":true}`
 	r := httptest.NewRequest(http.MethodPost, "/me/domain", bytes.NewBufferString(body))
 	r.AddCookie(s.sessionCookie("u@x.com"))
@@ -123,17 +125,32 @@ func TestShortDomainOnePurchaseOneName(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	s.handleMeAction(rec, r, "domain")
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"reservedUntil"`) {
 		t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := accountOf(t, s, "u@x.com").PaidShort; got == nil || got.Name != "" {
-		t.Fatalf("remove did not free the purchase: %+v", got)
+	got := shortRecord(t, s, "u@x.com")
+	if got.Name != "ab" || !got.Released || containsStr(accountOf(t, s, "u@x.com").Domains, "ab") {
+		t.Fatalf("remove must release the name and keep the record: %+v", got)
 	}
-	if rec := shortDomainPost(s, "u@x.com", "cd"); rec.Code != http.StatusOK {
-		t.Fatalf("replacement name: %d %s", rec.Code, rec.Body.String())
+
+	// One purchase, one name: the record is still bound to "ab", so a
+	// different name is still another purchase.
+	if rec := shortDomainPost(s, "u@x.com", "cd"); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("replacement name on the same purchase: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := accountOf(t, s, "u@x.com").PaidShort; got == nil || got.Name != "cd" {
-		t.Fatalf("replacement not recorded: %+v", got)
+	// Nobody else can take the released name while the record lives.
+	if _, err := s.activate("other@x.com", "short-domain-2"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := shortDomainPost(s, "other@x.com", "ab"); rec.Code != http.StatusConflict {
+		t.Fatalf("released name taken by another account: %d %s", rec.Code, rec.Body.String())
+	}
+	// The owner restores it for free.
+	if rec := shortDomainPost(s, "u@x.com", "ab"); rec.Code != http.StatusOK {
+		t.Fatalf("restore: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := shortRecord(t, s, "u@x.com"); got.Released || !containsStr(accountOf(t, s, "u@x.com").Domains, "ab") {
+		t.Fatalf("restore not recorded: %+v", got)
 	}
 }
 
@@ -169,9 +186,9 @@ func TestShortDomainConcurrentClaimsSpendOnePurchase(t *testing.T) {
 			t.Fatalf("%s: unexpected %d", names[i], code)
 		}
 	}
-	paid := accountOf(t, s, "u@x.com").PaidShort
-	if ok != 1 || paid == nil || paid.Name == "" {
-		t.Fatalf("one purchase landed %d names (purchase %+v)", ok, paid)
+	paid := shortRecord(t, s, "u@x.com")
+	if ok != 1 || paid.Name == "" {
+		t.Fatalf("one purchase landed %d names (record %+v)", ok, paid)
 	}
 }
 
@@ -215,20 +232,21 @@ func TestShortDomainSoldOutStopsSelling(t *testing.T) {
 		t.Fatal("a sold-out purchase created an account")
 	}
 	// A refund frees one unit; the same purchase then goes through.
-	s.revokeShortDomainEntitlement("one00@x.com")
+	s.revokeShortDomainEntitlement("one00@x.com", "")
 	if got := s.shortDomainRemaining(1); got != 1 {
 		t.Fatalf("refund did not free a unit: %d left", got)
 	}
 	if _, err := s.activate("later@x.com", "short-domain-1"); err != nil {
 		t.Fatalf("purchase after a release: %v", err)
 	}
-	// Buying again with an unused reservation of the same length merely
-	// replaces it - no new stock needed.
-	if _, err := s.activate("one01@x.com", "short-domain-1"); err != nil {
+	// A second unit is sold out like anyone else's: the reservation an
+	// account already holds is its first name to pick, not a credit for
+	// another.
+	if _, err := s.activate("one01@x.com", "short-domain-1"); !errors.Is(err, errShortDomainSoldOut) {
 		t.Fatalf("re-purchase at zero stock with own reservation: %v", err)
 	}
 	if got := s.shortDomainRemaining(1); got != 0 {
-		t.Fatalf("replacing a reservation must not consume stock: %d left", got)
+		t.Fatalf("a refused purchase must not consume stock: %d left", got)
 	}
 }
 
@@ -284,8 +302,8 @@ func TestAppleConsumableSoldOutIsNotConsumed(t *testing.T) {
 		t.Fatalf("sold-out webhook must ask Apple to retry: %d %s", w.Code, w.Body.String())
 	}
 	got := accountOf(t, s, cp.Email)
-	if got.PaidShort != nil || len(got.AppStore.Consumed) != 0 {
-		t.Fatalf("sold-out purchase was applied or consumed: %+v %+v", got.PaidShort, got.AppStore)
+	if len(got.ShortDomains) != 0 || len(got.AppStore.Consumed) != 0 {
+		t.Fatalf("sold-out purchase was applied or consumed: %+v %+v", got.ShortDomains, got.AppStore)
 	}
 
 	call := func() *httptest.ResponseRecorder {
@@ -300,18 +318,18 @@ func TestAppleConsumableSoldOutIsNotConsumed(t *testing.T) {
 	if w := call(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "short_domain_sold_out") {
 		t.Fatalf("sold-out verify: %d %s", w.Code, w.Body.String())
 	}
-	if got = accountOf(t, s, cp.Email); got.PaidShort != nil || len(got.AppStore.Consumed) != 0 {
-		t.Fatalf("sold-out verify consumed the purchase: %+v %+v", got.PaidShort, got.AppStore)
+	if got = accountOf(t, s, cp.Email); len(got.ShortDomains) != 0 || len(got.AppStore.Consumed) != 0 {
+		t.Fatalf("sold-out verify consumed the purchase: %+v %+v", got.ShortDomains, got.AppStore)
 	}
 
 	// A name is released: the app's next sync re-sends the transaction.
-	s.revokeShortDomainEntitlement("one00@x.com")
+	s.revokeShortDomainEntitlement("one00@x.com", "")
 	if w := call(); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"active"`) {
 		t.Fatalf("verify after a release: %d %s", w.Code, w.Body.String())
 	}
 	got = accountOf(t, s, cp.Email)
-	if got.PaidShort == nil || got.PaidShort.Len != 1 || len(got.AppStore.Consumed) != 1 {
-		t.Fatalf("purchase not applied once: %+v %+v", got.PaidShort, got.AppStore)
+	if len(got.ShortDomains) == 0 || got.ShortDomains[0].Len != 1 || len(got.AppStore.Consumed) != 1 {
+		t.Fatalf("purchase not applied once: %+v %+v", got.ShortDomains, got.AppStore)
 	}
 }
 
@@ -330,14 +348,14 @@ func TestShortDomainNameReleasedAtExpiry(t *testing.T) {
 		t.Fatalf("stock with one registered name: %d left", got)
 	}
 	s.accounts.Mutate("named@x.com", func(a *Account) {
-		if a.PaidShort == nil {
-			t.Fatal("no entitlement")
+		if len(a.ShortDomains) == 0 {
+			t.Fatal("no record")
 		}
-		a.PaidShort.ExpiresAt = time.Now().Add(-time.Minute)
+		a.ShortDomains[0].ExpiresAt = time.Now().Add(-time.Minute)
 	})
 	s.reapExpiredShortDomains(time.Now())
-	if got := accountOf(t, s, "named@x.com"); got.PaidShort != nil || len(got.Domains) != 0 {
-		t.Fatalf("expired purchase kept its name: %+v %v", got.PaidShort, got.Domains)
+	if got := accountOf(t, s, "named@x.com"); len(got.ShortDomains) != 0 || len(got.Domains) != 0 {
+		t.Fatalf("expired purchase kept its name: %+v %v", got.ShortDomains, got.Domains)
 	}
 	if got := s.shortDomainRemaining(3); got != shortDomainSupply(3) {
 		t.Fatalf("stock not restored after expiry: %d left", got)

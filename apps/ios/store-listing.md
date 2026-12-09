@@ -114,7 +114,8 @@ the signed-in email is the demo account and not a personal address:
 5. Account - plan, entitlement, limits, API key.
 
 The mock sets the demo state through `POST /__mock/config` (tier starter,
-`paidShort` {len 3}, a subscription) plus `POST /api/me/domain api`.
+`shortDomains` with one record `{len 3}` - `paidShort` is accepted as a
+shorthand for one record - a subscription) plus `POST /api/me/domain api`.
 
 ## Submission checklist
 

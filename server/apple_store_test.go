@@ -365,23 +365,50 @@ func TestAppleConsumableAppliedOnce(t *testing.T) {
 		t.Fatalf("consumable: %d %s", w.Code, w.Body.String())
 	}
 	got := accountOf(t, s, cp.Email)
-	if got.PaidShort == nil {
-		t.Fatal("short-domain entitlement not granted")
+	if len(got.ShortDomains) != 1 {
+		t.Fatal("short-domain record not granted")
 	}
-	first := got.PaidShort.ExpiresAt
+	first := got.ShortDomains[0].ExpiresAt
+	// The record is bound to the purchase that paid for it.
+	if r := got.ShortDomains[0].Receipts; len(r) != 1 || r[0] != "c-1" {
+		t.Fatalf("receipt not bound to the record: %v", r)
+	}
 	if w := postApple(t, s, ca.notify(t, "SUBSCRIBED", "n-c2", tx)); w.Code != http.StatusOK {
 		t.Fatalf("replayed consumable: %d", w.Code)
 	}
 	got = accountOf(t, s, cp.Email)
-	if len(got.AppStore.Consumed) != 1 || !got.PaidShort.ExpiresAt.Equal(first) {
-		t.Fatalf("consumable applied twice: consumed=%v expires=%v", got.AppStore.Consumed, got.PaidShort.ExpiresAt)
+	if len(got.AppStore.Consumed) != 1 || !got.ShortDomains[0].ExpiresAt.Equal(first) {
+		t.Fatalf("consumable applied twice: consumed=%v expires=%v", got.AppStore.Consumed, got.ShortDomains[0].ExpiresAt)
 	}
 	// Refund releases the names (same path as the other channels).
 	if w := postApple(t, s, ca.notify(t, "REFUND", "n-c3", tx)); w.Code != http.StatusOK {
 		t.Fatalf("consumable refund: %d", w.Code)
 	}
-	if got = accountOf(t, s, cp.Email); got.PaidShort != nil {
-		t.Fatal("refund did not revoke the short-domain entitlement")
+	if got = accountOf(t, s, cp.Email); len(got.ShortDomains) != 0 {
+		t.Fatal("refund did not revoke the short-domain record")
+	}
+	// A refund only takes the record its transaction paid for: another
+	// purchase of the account survives it.
+	tx2 := tx
+	tx2.TransactionID, tx2.OriginalTransactionID = "c-9", "c-9"
+	if w := postApple(t, s, ca.notify(t, "ONE_TIME_CHARGE", "n-c9", tx2)); w.Code != http.StatusOK {
+		t.Fatalf("second consumable: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); len(got.ShortDomains) != 1 {
+		t.Fatalf("second purchase not granted: %+v", got.ShortDomains)
+	}
+	// (c-1 was consumed already, so refunding it again finds nothing.)
+	if w := postApple(t, s, ca.notify(t, "REFUND", "n-c10", tx)); w.Code != http.StatusOK {
+		t.Fatalf("refund of the old transaction: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); len(got.ShortDomains) != 1 {
+		t.Fatalf("a refund took a record its receipt did not pay for: %+v", got.ShortDomains)
+	}
+	if w := postApple(t, s, ca.notify(t, "REFUND", "n-c11", tx2)); w.Code != http.StatusOK {
+		t.Fatalf("refund of the second purchase: %d", w.Code)
+	}
+	if got = accountOf(t, s, cp.Email); len(got.ShortDomains) != 0 {
+		t.Fatalf("refund of its own transaction did not revoke the record: %+v", got.ShortDomains)
 	}
 }
 
@@ -399,8 +426,8 @@ func TestAppleConsumableWebhookIsONE_TIME_CHARGE(t *testing.T) {
 		t.Fatalf("ONE_TIME_CHARGE: %d %s", w.Code, w.Body.String())
 	}
 	got := accountOf(t, s, cp.Email)
-	if got.PaidShort == nil || len(got.AppStore.Consumed) != 1 {
-		t.Fatalf("webhook-only consumable not credited: paidShort=%+v consumed=%v", got.PaidShort, got.AppStore.Consumed)
+	if len(got.ShortDomains) == 0 || len(got.AppStore.Consumed) != 1 {
+		t.Fatalf("webhook-only consumable not credited: records=%+v consumed=%v", got.ShortDomains, got.AppStore.Consumed)
 	}
 }
 
@@ -423,7 +450,7 @@ func TestAppleConsumableConcurrentApplyGrantsOnce(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			errs[i] = s.applyAppleConsumable(cp.Email, target, tx)
+			_, errs[i] = s.applyAppleConsumable(cp.Email, target, tx)
 		}(i)
 	}
 	close(start)
@@ -434,11 +461,60 @@ func TestAppleConsumableConcurrentApplyGrantsOnce(t *testing.T) {
 		}
 	}
 	got := accountOf(t, s, cp.Email)
-	if got.PaidShort == nil || got.PaidShort.Len != shortDomainLen(target) {
-		t.Fatalf("entitlement not granted: %+v", got.PaidShort)
+	if len(got.ShortDomains) == 0 || got.ShortDomains[0].Len != shortDomainLen(target) {
+		t.Fatalf("record not granted: %+v", got.ShortDomains)
 	}
 	if len(got.AppStore.Consumed) != 1 {
 		t.Fatalf("transaction applied %d times: %v", len(got.AppStore.Consumed), got.AppStore.Consumed)
+	}
+}
+
+// A renewal that lands through the app's /verify carries the record's new
+// expiry back, so the app can say "renewed until" without a second round
+// trip - and a first purchase reports the expiry it started with.
+func TestAppleVerifyReportsShortDomainExpiry(t *testing.T) {
+	s, ca := appleTestServer(t)
+	cp := appleTestAccount(t, s, "renew@t.test")
+	linkApple(t, s, cp.Email, appleTestAppToken)
+	tx := appleTransaction{TransactionID: "c-renew-1", OriginalTransactionID: "c-renew-1", BundleID: appleTestBundle,
+		ProductID: appleTestShort, ProductType: "Consumable", AppAccountToken: appleTestAppToken, Environment: "Production"}
+	call := func(tx appleTransaction) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/billing/apple/verify", strings.NewReader(`{"signedTransaction":`+jsonStr(ca.jws(t, tx, "ES256"))+`}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+cp.APIKey)
+		w := httptest.NewRecorder()
+		s.handleAppleVerify(w, r)
+		return w
+	}
+	w := call(tx)
+	first := shortRecord(t, s, cp.Email).ExpiresAt
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"expiresAt":"`+first.UTC().Format(time.RFC3339)+`"`) {
+		t.Fatalf("first purchase must report its expiry: %d %s", w.Code, w.Body.String())
+	}
+	// Into the renewal window; the owner starts the renewal on the server.
+	// Only a held name is renewable, so the unit gets its name first.
+	if w := apiDomain(t, s, cp.APIKey, http.MethodPost, "k"); w.Code != http.StatusOK {
+		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+	shortExpiry(t, s, cp.Email, time.Now().Add(48*time.Hour))
+	if w := apiRenew(t, s, cp.APIKey, http.MethodPost, "k"); w.Code != http.StatusOK {
+		t.Fatalf("renew intent: %d %s", w.Code, w.Body.String())
+	}
+	if !shortRecord(t, s, cp.Email).RenewUntil.After(time.Now()) {
+		t.Fatal("renew intent not recorded")
+	}
+	renewed := tx
+	renewed.TransactionID, renewed.OriginalTransactionID = "c-renew-2", "c-renew-2"
+	w = call(renewed)
+	want := shortRecord(t, s, cp.Email).ExpiresAt
+	if len(accountOf(t, s, cp.Email).ShortDomains) != 1 {
+		t.Fatal("the renewal must extend the record, not add one")
+	}
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"expiresAt":"`+want.UTC().Format(time.RFC3339)+`"`) {
+		t.Fatalf("renewal must report the new expiry: %d %s", w.Code, w.Body.String())
+	}
+	if !want.After(first) {
+		t.Fatalf("expiry not moved: %s -> %s", first, want)
 	}
 }
 

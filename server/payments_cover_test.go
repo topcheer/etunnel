@@ -198,13 +198,13 @@ func TestActivateValidatesTierAndProduct(t *testing.T) {
 		t.Fatalf("grant: %v", err)
 	}
 	a, _ := s.accounts.LookupEmail("n@x.com")
-	if a.PaidShort == nil || a.PaidShort.Len != 2 || a.APIKey != key {
-		t.Fatalf("grant state wrong: %+v", a.PaidShort)
+	if len(a.ShortDomains) == 0 || a.ShortDomains[0].Len != 2 || a.APIKey != key {
+		t.Fatalf("grant state wrong: %+v", a.ShortDomains)
 	}
 }
 
-// Short-domain reclaim: expired entitlements lose PaidShort and the 1-3
-// char names they covered; longer custom domains stay.
+// Short-domain reclaim: an expired record goes together with the name it
+// covered; longer custom domains stay.
 func TestReapExpiredShortDomainsReclaims(t *testing.T) {
 	s := newBillingTestServer(t)
 	now := time.Now()
@@ -213,11 +213,11 @@ func TestReapExpiredShortDomainsReclaims(t *testing.T) {
 	}
 	s.accounts.Mutate("ab@x.com", func(a *Account) {
 		a.Domains = []string{"ab", "longername"}
-		a.PaidShort = &ShortDomain{Len: 2, ExpiresAt: now.Add(-time.Hour)}
+		a.ShortDomains = []ShortDomain{{Len: 2, ExpiresAt: now.Add(-time.Hour), Name: "ab"}}
 	})
 	s.reapExpiredShortDomains(now)
 	a, _ := s.accounts.LookupEmail("ab@x.com")
-	if a.PaidShort != nil {
+	if len(a.ShortDomains) != 0 {
 		t.Fatal("expired entitlement not reclaimed (#240)")
 	}
 	for _, d := range a.Domains {

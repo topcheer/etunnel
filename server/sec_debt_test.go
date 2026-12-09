@@ -92,7 +92,7 @@ func TestStripeRefundRollsBackTier(t *testing.T) {
 	}
 	buyerKey := snap0.APIKey
 	s.accounts.Mutate("rf@x.com", func(a *Account) {
-		a.PaidShort = &ShortDomain{Len: 3, ExpiresAt: time.Now().Add(30 * 24 * time.Hour)}
+		a.ShortDomains = []ShortDomain{{Len: 3, ExpiresAt: time.Now().Add(30 * 24 * time.Hour)}}
 	})
 
 	body := `{"id":"evt_ref1","type":"charge.refunded","data":{"object":{"metadata":{"email":"rf@x.com"}}}}`
@@ -108,7 +108,7 @@ func TestStripeRefundRollsBackTier(t *testing.T) {
 	if snap.Tier != "free" {
 		t.Fatalf("refund did not roll back tier: %q (#295 item 2)", snap.Tier)
 	}
-	if snap.PaidShort != nil {
+	if len(snap.ShortDomains) != 0 {
 		t.Fatal("refund did not revoke the short-domain entitlement (#295 item 2)")
 	}
 	// Disputes roll back the same way; the event id dedupes separately.

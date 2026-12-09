@@ -112,7 +112,11 @@ final class StoreManager: ObservableObject {
         }
     }
 
-    func purchase(_ product: Product) async {
+    /// Buys a product. With `renewing`, the purchase extends the named short
+    /// subdomain instead of adding one: the renewal was started on the server
+    /// before the sheet opened, so it needs no free name of that length, and
+    /// a cancelled sheet takes the renewal back.
+    func purchase(_ product: Product, renewing name: String? = nil) async {
         startUpdates()
         guard purchasingID == nil else { return }
         guard api.isSignedIn else {
@@ -123,8 +127,9 @@ final class StoreManager: ObservableObject {
         defer { purchasingID = nil }
         do {
             // A short-domain length can sell out: ask the server right before
-            // the sheet, so the last unit is not promised twice.
-            if let n = Self.nameLength(product.id) {
+            // the sheet, so the last unit is not promised twice. A renewal
+            // only extends a name that is already sold, so it cannot sell out.
+            if let n = Self.nameLength(product.id), name == nil {
                 _ = try? await api.refreshMe()
                 if api.me?.shortDomainStock(len: n)?.soldOut == true {
                     errorMessage = "Sold out: every \(n)-character name is taken. Names return to the store when a purchase expires."
@@ -138,14 +143,23 @@ final class StoreManager: ObservableObject {
                 switch verification {
                 case .verified(let transaction):
                     let outcome = try await redeem(verification)
-                    notice = successMessage(productID: transaction.productID, outcome: outcome)
+                    if let name {
+                        notice = renewedMessage(name, outcome: outcome)
+                    } else {
+                        notice = successMessage(productID: transaction.productID, outcome: outcome)
+                    }
                 case .unverified(_, let error):
                     errorMessage = "StoreKit could not verify the transaction: \(error.localizedDescription)"
+                    if let name { try? await api.cancelDomainRenew(name) }
                 }
             case .userCancelled:
-                break
+                // Nobody paid: the renewal must not wait for a purchase that
+                // never comes.
+                if let name { try? await api.cancelDomainRenew(name) }
             case .pending:
-                notice = "Purchase waiting for approval (Ask to Buy)."
+                notice = name == nil
+                    ? "Purchase waiting for approval (Ask to Buy)."
+                    : "Renewal waiting for approval (Ask to Buy)."
             @unknown default:
                 break
             }
@@ -155,7 +169,19 @@ final class StoreManager: ObservableObject {
             // transaction stays unfinished and the next sync applies it once
             // a name is free.
             errorMessage = (error as? APIError)?.message ?? error.localizedDescription
+            if let name { try? await api.cancelDomainRenew(name) }
         }
+    }
+
+    /// The renewal's outcome: the new expiry when the server reported it,
+    /// else the record's, else that it went through.
+    private func renewedMessage(_ name: String, outcome: AppleVerifyResult) -> String {
+        let until = GoDate.meaningful(outcome.expiresAt)
+            ?? api.me?.shortDomainRecord(named: name)?.expiry
+        if let until {
+            return "\(name) renewed until \(until.formatted(date: .abbreviated, time: .omitted))."
+        }
+        return "\(name) renewed."
     }
 
     func restore() async {

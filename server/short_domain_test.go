@@ -74,7 +74,7 @@ func TestShortDomainGateAndEntitlement(t *testing.T) {
 		t.Fatalf("1-char needs the bigger entitlement: %d", rec.Code)
 	}
 	// expired entitlement re-gates
-	s.accounts.Mutate("u@x.com", func(a *Account) { a.PaidShort.ExpiresAt = time.Now().Add(-time.Hour) })
+	s.accounts.Mutate("u@x.com", func(a *Account) { a.ShortDomains[0].ExpiresAt = time.Now().Add(-time.Hour) })
 	if rec := post("cd"); rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expired: %d", rec.Code)
 	}
@@ -89,7 +89,7 @@ func TestShortDomainFreeAccountEntitlement(t *testing.T) {
 		t.Fatalf("free purchase: %v", err)
 	}
 	acct, ok := s.accounts.LookupEmail("f@x.com")
-	if !ok || acct.Tier != "free" || acct.PaidShort == nil || acct.PaidShort.Len != 3 {
+	if !ok || acct.Tier != "free" || len(acct.ShortDomains) == 0 || acct.ShortDomains[0].Len != 3 {
 		t.Fatalf("entitlement wrong: %+v", acct)
 	}
 	// free tier has 0 custom domains, but the entitlement lifts the cap for one

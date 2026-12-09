@@ -14,7 +14,9 @@ import (
 // instead of taking money for a name that can never be registered.
 //
 //	taken(len)     = names of that length registered on any account
-//	                 + live entitlements of that length whose name is not
+//	                 + names a live short-domain record still binds after
+//	                   its owner removed them (reserved until the expiry)
+//	                 + live records of that length whose name is not
 //	                   picked yet (a paid reservation: whoever paid must
 //	                   always find a free name)
 //	remaining(len) = supply(len) - taken(len)
@@ -43,27 +45,39 @@ func shortDomainSupply(n int) int {
 func shortStockTaken(accounts map[string]*Account, now time.Time) map[int]int {
 	taken := map[int]int{}
 	for _, a := range accounts {
+		// Names the account holds, in use or reserved: counted once each.
+		names := map[string]struct{}{}
 		for _, d := range a.Domains {
 			if n := len(d); n >= 1 && n <= 3 {
-				taken[n]++
+				names[d] = struct{}{}
 			}
 		}
-		if ps := a.PaidShort; ps != nil && ps.Name == "" && ps.Len >= 1 && ps.Len <= 3 && now.Before(ps.ExpiresAt) {
-			taken[ps.Len]++ // bought, name not picked yet
+		unpicked := map[int]int{}
+		for i := range a.ShortDomains {
+			r := &a.ShortDomains[i]
+			if !r.live(now) {
+				continue // expired: back in the pool
+			}
+			if r.Name != "" {
+				names[r.Name] = struct{}{}
+			} else if !r.Released {
+				unpicked[r.Len]++ // bought, name not picked yet
+			}
+		}
+		for name := range names {
+			taken[len(name)]++
+		}
+		for n, c := range unpicked {
+			taken[n] += c
 		}
 	}
 	return taken
 }
 
-// shortStockFits reports whether a new entitlement of length n fits in the
-// remaining units. An account that already holds an unused entitlement of
-// that length merely replaces its own reservation, so it always fits.
+// shortStockFits reports whether a new unit of length n fits in the
+// remaining units of that length.
 func shortStockFits(a *Account, n, remaining int, now time.Time) bool {
-	if remaining > 0 {
-		return true
-	}
-	ps := a.PaidShort
-	return ps != nil && ps.Len == n && ps.Name == "" && now.Before(ps.ExpiresAt)
+	return remaining > 0
 }
 
 // shortDomainStockView is one length's inventory as /api/me reports it to

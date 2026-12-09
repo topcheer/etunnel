@@ -121,8 +121,9 @@ than 3" reads as reversed otherwise.
 
 **Inventory.** The supply is finite by construction - 36 one-, 1,296 two-
 and 47,952 three-character names (`[a-z0-9-]`, no edge hyphen) - and each
-purchase takes one unit: a registered name, or an entitlement whose name is
-not picked yet. `/api/me` reports it as `shortDomainStock`
+purchase takes one unit: a registered name, a removed name that is still
+reserved, or a purchase whose name is not picked yet. `/api/me` reports it as
+`shortDomainStock`
 (`{"1": {total, remaining}, ...}`); the Store caption shows what is left
 and a sold-out length has no buy button. The server enforces it on every
 channel: checkout answers 409, the payment webhook 5xx (the provider
@@ -130,26 +131,41 @@ retries), and Apple's notification / the app's `/verify` leave the purchase
 **unconsumed** - the app keeps the transaction unfinished and its next sync
 applies it once a name is released (expiry and refund put units back).
 
-Server side the entitlement is `Account.PaidShort` (`paidShort` in
-`/api/me`: `{len, expiresAt, name}`), released at expiry or on refund. It is
-persisted in Postgres as the `paid_short` column - a grant that is not
-written is dropped by the store's 5s poll, which is exactly what happened to
-the first sandbox purchase (consumed marker written, entitlement gone).
-`applyAppleConsumable` applies check + grant + marker in one critical
-section: the webhook and the app's `/verify` carry the same transaction
-within milliseconds.
+Server side each purchase is a **record** on the account
+(`Account.ShortDomains`, `shortDomains` in `/api/me`:
+`{len, expiresAt, name?, released?, renewable?, renewalOpensAt?, renewing?}` -
+live records only, soonest expiry first). They are persisted in Postgres as
+the `short_domains` column; `paid_short` (`paidShort` in `/api/me`) stays
+as the single-record mirror of the first record for rollbacks and is not
+read for decisions. A grant that is not written is dropped by the store's
+5s poll, which is exactly what happened to the first sandbox purchase
+(consumed marker written, entitlement gone). `applyAppleConsumable` applies
+check + grant + marker in one critical section: the webhook and the app's
+`/verify` carry the same transaction within milliseconds.
 
-**One purchase, one name.** The claim records the chosen name on the
-entitlement (`name`) in the same critical section as the append, so a
-second name of that length is another purchase (the 402 again); removing
-the name frees it for a replacement.
+**One purchase, one name.** The claim records the chosen name on its record
+in the same critical section as the append, so a second name of that length
+is another purchase (the 402 again).
 
-In the app: Home and Account show the entitlement while it runs
-(`Me.activePaidShort`, nil once lapsed); Tunnels → Custom subdomains has the
-add field. A 1-3 character name without a matching entitlement answers 402
-and the row offers the matching product; buying it re-runs the add, so the
-user does not type the name twice. A full plan quota answers 403 and the row
-offers the Store instead.
+**Removal, renewal, expiry.** Removing a short name keeps its record: the
+name stays reserved for its owner until the expiry. The owner restores it
+under Tunnels, or renews it - `POST /api/me/domain/renew {domain}` - in the
+last five days: the purchase of its length that follows extends the same
+record instead of adding one (a cancelled sheet: `DELETE
+/api/me/domain/renew`), and `/verify` answers the record's new `expiresAt`
+so the app shows the date. Only a held name is renewable; an unpicked
+purchase just runs out. At the expiry the reaper drops record and name (a
+renewal that was started but never paid keeps the record alive for 30
+minutes only).
+
+In the app: Home and Account list the live records (`Me.shortDomainRecords`,
+one line each); Tunnels → Custom subdomains has one row per record - its
+name or "Pick a N-character name", until when, Restore / Renew when they
+apply - plus the add field, and every registered name has its own remove
+(swipe, long-press menu, or the Edit button). A 1-3 character name without
+a matching record answers 402 and the row offers the matching product;
+buying it re-runs the add, so the user does not type the name twice. A full
+plan quota answers 403 and the row offers the Store instead.
 
 ## Store screenshots
 

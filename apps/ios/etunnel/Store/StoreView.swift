@@ -119,7 +119,7 @@ struct StoreView: View {
         }.joined(separator: " · ")
         return Text("The number is the name's length, not a quantity: shorter names are rarer, so they cost more."
                     + (prices.isEmpty ? "" : " Prices: " + prices + ".")
-                    + " The supply is finite - " + supplyText + " exist - and one purchase registers one name of that length for 30 days, under Tunnels → Custom subdomains.")
+                    + " The supply is finite - " + supplyText + " exist - and one purchase registers one name of that length for 30 days, under Tunnels → Custom subdomains. Renew it there in the last 5 days to keep the name.")
     }
 
     /// "36 one-, 1,296 two- and 47,952 three-character names", from the

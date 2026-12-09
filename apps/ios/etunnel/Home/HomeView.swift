@@ -58,9 +58,8 @@ struct HomeView: View {
                     LabeledContent("Bandwidth", value: "\(limits.bandwidthMbps) Mbps")
                     // The short-subdomain purchase sits outside the plan quota.
                     LabeledContent("Custom subdomains", value: "\(me.planDomains.count) of \(limits.customDomains)")
-                    if let short = me.activePaidShort {
-                        // One purchase is one name: show it once it is picked.
-                        LabeledContent("Short subdomain", value: shortValue(short))
+                    ForEach(me.shortDomainRecords) { record in
+                        LabeledContent("Short subdomain", value: record.summary())
                     }
                 }
             }
@@ -81,15 +80,6 @@ struct HomeView: View {
             return "Renews \(expiry.formatted(date: .abbreviated, time: .shortened))"
         }
         return "Active until \(expiry.formatted(date: .abbreviated, time: .shortened))"
-    }
-
-    private func shortValue(_ short: Me.PaidShort) -> String {
-        if let name = short.registeredName { return "\(name) · until \(shortDate(short))" }
-        return "\(short.lengthText) · until \(shortDate(short))"
-    }
-
-    private func shortDate(_ short: Me.PaidShort) -> String {
-        (GoDate.meaningful(short.expiresAt) ?? Date()).formatted(date: .abbreviated, time: .omitted)
     }
 
     private func ttlText(_ seconds: Int) -> String {

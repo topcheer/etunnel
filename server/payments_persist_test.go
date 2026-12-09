@@ -68,8 +68,8 @@ func TestActivateIsDurableAcrossStoreReload(t *testing.T) {
 	if !ok {
 		t.Fatal("short-domain account vanished after reload")
 	}
-	if a2.PaidShort == nil || a2.PaidShort.Len != 1 {
-		t.Fatalf("PaidShort not persisted: %+v", a2.PaidShort)
+	if len(a2.ShortDomains) == 0 || a2.ShortDomains[0].Len != 1 {
+		t.Fatalf("short-domain record not persisted: %+v", a2.ShortDomains)
 	}
 }
 

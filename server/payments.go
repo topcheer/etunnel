@@ -281,7 +281,10 @@ func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email    string `json:"email"`
 		Tier     string `json:"tier"`
-		Provider string `json:"provider"` // "stripe" | "paypal"
+		Provider string `json:"provider"` // "stripe" | "paypal" | "crypto"
+		// Renew names the short subdomain a `short-domain-<n>` checkout
+		// extends (the portal's Renew buttons); empty = a new purchase.
+		Renew string `json:"renew"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -293,6 +296,12 @@ func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
 	if !isTier && !isShort {
 		http.Error(w, `{"error":"unknown tier"}`, http.StatusBadRequest)
 		return
+	}
+	if isShort {
+		if err := s.armShortDomainRenewal(r, req.Email, req.Renew, shortDomainLen(req.Tier)); err != nil {
+			s.writeShortDomainRenewError(w, err)
+			return
+		}
 	}
 	if isTier {
 		if _, buyable := s.tierPriceCents(req.Tier); !buyable {
@@ -561,18 +570,20 @@ func shortDomainLen(product string) int {
 	return n
 }
 
-// activateShortDomain grants the premium short-subdomain entitlement for
-// one subscription period - exactly one name of that length (ShortDomain.Name).
-// A Free account can buy one without a tier, so the account is created on
-// demand. The grant is stock-gated: it fails with errShortDomainSoldOut when
-// every name of the length is taken, which the payment webhook answers 5xx so
-// the provider retries once a name is released.
+// activateShortDomain applies a paid premium short-subdomain purchase
+// (product short-domain-<n>): a new unit - one name of that length, to pick
+// before it expires - or, when the buyer started a renewal, another period
+// on the record they renewed (short_domain.go). A Free account can buy one
+// without a tier, so the account is created on demand. A new unit is
+// stock-gated: it fails with errShortDomainSoldOut when every name of the
+// length is taken, which the payment webhook answers 5xx so the provider
+// retries once a name is released.
 func (s *Server) activateShortDomain(email, product string) (string, error) {
 	n := shortDomainLen(product)
 	if n == 0 {
 		return "", fmt.Errorf("invalid short-domain product %q", product)
 	}
-	expires := time.Now().Add(subscriptionPeriod)
+	now := time.Now()
 	acct, ok := s.accounts.LookupEmail(email)
 	if !ok {
 		// Sold out before there is an account: do not create an empty one for
@@ -586,23 +597,99 @@ func (s *Server) activateShortDomain(email, product string) (string, error) {
 			return "", err
 		}
 	}
-	now, soldOut := time.Now(), false
+	grant, expires := shortGrantNone, time.Time{}
 	_, perr := s.accounts.MutateShortStock(email, n, func(a *Account, remaining int) bool {
-		if !shortStockFits(a, n, remaining, now) {
-			soldOut = true
-			return false
-		}
-		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: expires}
-		return true
+		grant, expires = a.grantShortDomain(n, "", now, remaining)
+		return grant != shortGrantSoldOut
 	})
 	if perr != nil {
 		return "", fmt.Errorf("persist short domain for %q: %w", email, perr)
 	}
-	if soldOut {
+	if grant == shortGrantSoldOut {
 		return "", fmt.Errorf("%w: %s (%s)", errShortDomainSoldOut, email, product)
+	}
+	if grant == shortGrantRenewal {
+		s.logf("billing: short subdomain of %s (%d characters) renewed until %s", email, n, expires.Format(time.RFC3339))
 	}
 	s.notifyPayment(email, product)
 	return acct.APIKey, nil
+}
+
+var (
+	// errShortDomainRenewMismatch: the name to renew is not of the product's
+	// length.
+	errShortDomainRenewMismatch = errors.New("etunnel: the name does not match the short-domain product")
+	// errShortDomainRenewForbidden: a renewal may only be started by the
+	// signed-in owner of the record.
+	errShortDomainRenewForbidden = errors.New("etunnel: a short subdomain can only be renewed by its owner")
+)
+
+// armShortDomainRenewal records what a checkout of a short-domain product
+// is for. With renew set, the purchase extends the named record once it is
+// paid - the renewal window must be open, the name must be of the product's
+// length, and only the signed-in owner may start it. Without it the purchase
+// is a new unit, which drops an intent an earlier abandoned checkout left.
+func (s *Server) armShortDomainRenewal(r *http.Request, email, renew string, n int) error {
+	if renew == "" {
+		if _, ok := s.accounts.LookupEmail(email); ok {
+			s.accounts.Mutate(email, func(a *Account) { a.clearShortDomainRenewals(n) })
+		}
+		return nil
+	}
+	renew = normalizeSubdomainInput(renew, s.cfg.Domain)
+	if len(renew) != n || !validSubdomain(renew) {
+		return fmt.Errorf("%w: %q is not a %d-character subdomain", errShortDomainRenewMismatch, renew, n)
+	}
+	// The signed-in owner is the buyer: the page's checkout sends no email,
+	// and a body that names another one is refused.
+	session := s.sessionEmail(r)
+	if session == "" || (email != "" && email != session) {
+		return errShortDomainRenewForbidden
+	}
+	acct, ok := s.accounts.LookupEmail(session)
+	if !ok {
+		return errShortDomainUnknown
+	}
+	// Checked before the write: the window and the record are read under
+	// the lock again in markShortDomainRenew.
+	snap, _ := s.accounts.Snapshot(acct.APIKey)
+	if idx, opensAt := snap.shortDomainRenewable(renew, time.Now()); idx < 0 {
+		return errShortDomainUnknown
+	} else if time.Now().Before(opensAt) {
+		return errShortDomainRenewEarly
+	}
+	var merr error
+	found, perr := s.accounts.mutate(session, func(a *Account) {
+		merr = a.markShortDomainRenew(renew, time.Now(), shortDomainRenewIntentWeb)
+	})
+	switch {
+	case !found:
+		return errShortDomainUnknown
+	case perr != nil:
+		return perr
+	}
+	return merr
+}
+
+// writeShortDomainRenewError answers a refused renewal intent with the
+// status and the fact the page needs (when the window opens).
+func (s *Server) writeShortDomainRenewError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errShortDomainRenewMismatch):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "the name to renew does not match the product"})
+	case errors.Is(err, errShortDomainRenewForbidden):
+		http.Error(w, `{"error":"sign in as the owner to renew this subdomain"}`, http.StatusForbidden)
+	case errors.Is(err, errShortDomainRenewEarly):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "the renewal window is not open yet: a short subdomain renews in the last 5 days before it expires",
+			"code":  "short_domain_renew_early",
+		})
+	case errors.Is(err, errShortDomainUnknown):
+		http.Error(w, `{"error":"short subdomain not found"}`, http.StatusNotFound)
+	default:
+		s.logf("billing: short-domain renewal intent failed: %v", err)
+		http.Error(w, `{"error":"renewal could not be started"}`, http.StatusInternalServerError)
+	}
 }
 
 // writeSuccessKeyPage renders the post-payment page. The freshly-activated
@@ -945,7 +1032,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
 		default:
 			s.rollbackWebPayment(email)
-			s.revokeShortDomainEntitlement(email)
+			s.revokeShortDomainEntitlement(email, "")
 			markPaymentEvent("stripe:" + ev.ID)
 			s.logf("billing: stripe %s - %s rolled back to free", ev.Type, email)
 		}
@@ -1258,7 +1345,7 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		s.rollbackWebPayment(email)
-		s.revokeShortDomainEntitlement(email)
+		s.revokeShortDomainEntitlement(email, "")
 		markPaymentEvent("paypal:" + ev.ID)
 		s.logf("billing: paypal %s - %s rolled back to free", ev.EventType, email)
 	}
@@ -1507,7 +1594,7 @@ func (s *Server) handleNowPaymentsIPN(w http.ResponseWriter, r *http.Request) {
 		// task-46 (#350/#351) session-kick cascade lands separately; this
 		// base aligns with the Stripe rollback path (store + entitlement).
 		s.rollbackWebPayment(email)
-		s.revokeShortDomainEntitlement(email)
+		s.revokeShortDomainEntitlement(email, "")
 		markPaymentEvent("now:" + nowPaymentID(ev))
 		s.logf("billing: nowpayments %s - %s rolled back to free", status, email)
 	}
@@ -1645,8 +1732,8 @@ func (s *Server) startTierReaper(ctx context.Context) {
 }
 
 // reapExpiredTiers performs one pass and reports how many accounts lapsed.
-// The same pass reclaims expired premium short-subdomain entitlements (#95):
-// without it a dead PaidShort kept its 1-3 char name registered (blocking
+// The same pass reclaims expired premium short-subdomain records (#95):
+// without it an expired record kept its 1-3 char name registered (blocking
 // buyers for up to 30 days) and /me kept listing it as if owned.
 func (s *Server) reapExpiredTiers(now time.Time) int {
 	expired := s.accounts.ExpiredPaid(now)
@@ -1674,54 +1761,6 @@ func (s *Server) reapExpiredTiers(now time.Time) int {
 	}
 	s.reapExpiredShortDomains(now)
 	return len(expired)
-}
-
-// reapExpiredShortDomains clears PaidShort entitlements past their expiry
-// and drops the 1-3 character names they covered (longer custom domains
-// stay: they belong to the tier quota, not the entitlement).
-func (s *Server) reapExpiredShortDomains(now time.Time) {
-	for _, a := range s.accounts.List() {
-		if a.PaidShort == nil || now.Before(a.PaidShort.ExpiresAt) {
-			continue
-		}
-		email := a.Email
-		s.accounts.Mutate(email, func(a *Account) {
-			// #203: build a fresh slice, never compact a.Domains in place -
-			// Lookup hands out the live *Account, and an in-place [:0] rewrite
-			// lets concurrent readers observe a torn, shifted domain list.
-			kept := make([]string, 0, len(a.Domains))
-			for _, d := range a.Domains {
-				if len(d) > 3 {
-					kept = append(kept, d)
-				}
-			}
-			a.Domains = kept
-			a.PaidShort = nil
-		})
-		s.logf("billing: short-domain entitlement expired for %s (names released)", email)
-	}
-}
-
-// revokeShortDomainEntitlement clears one account's paid short-subdomain
-// entitlement immediately (#295): refunds/chargebacks revoke it before its
-// natural expiry, mirroring the reaper's reclaim (names >3 chars stay - they
-// belong to the tier quota, not the entitlement).
-func (s *Server) revokeShortDomainEntitlement(email string) {
-	a, ok := s.accounts.LookupEmail(email)
-	if !ok || a.PaidShort == nil {
-		return
-	}
-	s.accounts.Mutate(email, func(a *Account) {
-		kept := make([]string, 0, len(a.Domains))
-		for _, d := range a.Domains {
-			if len(d) > 3 {
-				kept = append(kept, d)
-			}
-		}
-		a.Domains = kept
-		a.PaidShort = nil
-	})
-	s.logf("billing: short-domain entitlement revoked for %s (names released)", email)
 }
 
 // humanTTL renders a tier lifetime compactly: 720h0m0s reads as "30d".

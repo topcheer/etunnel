@@ -10,6 +10,8 @@ struct APIError: LocalizedError {
     let message: String
     /// Server product id on a 402 "premium subdomain: purchase required".
     var product: String?
+    /// RFC3339 date on a 409 "the renewal window is not open yet".
+    var renewalOpensAt: String?
     var errorDescription: String? { message }
 }
 
@@ -23,7 +25,10 @@ struct Me: Codable {
     let tierName: String
     let expiresAt: Date?
     let domains: [DomainView]
-    let paidShort: PaidShort?
+    /// Every short-subdomain purchase record (`shortDomains` in /api/me):
+    /// one purchase is ONE 1-3 character name until `expiresAt`. The server
+    /// lists the live ones only.
+    let shortDomains: [ShortDomainRecord]?
     /// Inventory per name length ("1", "2", "3"): the supply of 1-3
     /// character names is finite, a sold-out length cannot be bought.
     let shortDomainStock: [String: ShortDomainStock]?
@@ -36,20 +41,52 @@ struct Me: Codable {
         let url: String
         var id: String { name }
     }
-    struct PaidShort: Codable {
+    /// One short-subdomain purchase: a record bound to one name until it
+    /// expires. Removing the name keeps the record (the name stays reserved
+    /// for its owner until the expiry: restore it, or renew it in the last
+    /// five days before the expiry).
+    struct ShortDomainRecord: Codable, Identifiable, Hashable {
         let len: Int
         let expiresAt: Date?
-        /// The name registered under this purchase; nil until it is picked.
-        /// One purchase covers exactly ONE name of that length.
+        /// The registered name; nil while the purchase has no name yet.
         let name: String?
+        /// The owner removed the name: reserved until the expiry, restorable.
+        let released: Bool?
+        /// The renewal window is open (the last five days).
+        let renewable: Bool?
+        /// When the renewal window opens (only while it is still shut).
+        let renewalOpensAt: Date?
+        /// A renewal is being paid for.
+        let renewing: Bool?
 
-        /// "1 character" / "3 characters": the name length this purchase unlocks.
-        var lengthText: String { "\(len) character\(len == 1 ? "" : "s")" }
+        var id: String { registeredName ?? "pick-\(len)" }
 
-        /// The purchase's registered name, once picked.
         var registeredName: String? {
             guard let name, !name.isEmpty else { return nil }
             return name
+        }
+        var isReleased: Bool { released == true }
+        var isRenewable: Bool { renewable == true }
+        var isRenewing: Bool { renewing == true }
+        /// The expiry while it is still ahead; nil once it lapsed.
+        var expiry: Date? {
+            guard let date = GoDate.meaningful(expiresAt), date > Date() else { return nil }
+            return date
+        }
+        /// "1 character" / "3 characters": the name length this purchase unlocks.
+        var lengthText: String { "\(len) character\(len == 1 ? "" : "s")" }
+        /// The StoreKit product that buys or renews this length.
+        var storeKitProductID: String { "etunnel.shortdomain.\(len)" }
+
+        /// One line for the Account and Home tabs: "ab · until Jan 8, 2027",
+        /// "ab · removed · until …", "1 name of 2 characters · until …".
+        func summary() -> String {
+            let who = registeredName ?? "1 name of \(lengthText)"
+            let state = isReleased ? "removed · " : ""
+            if let until = expiry?.formatted(date: .abbreviated, time: .omitted) {
+                return "\(who) · \(state)until \(until)"
+            }
+            return "\(who) · \(state)\(isRenewing ? "renewal in progress" : "expired")"
         }
     }
     struct ShortDomainStock: Codable {
@@ -85,12 +122,19 @@ struct Me: Codable {
         return e
     }
 
-    /// The purchased short-subdomain entitlement while it still runs; nil
-    /// when none was bought or it has lapsed (the server releases the names
-    /// at expiry, so the UI must not offer it either).
-    var activePaidShort: PaidShort? {
-        guard let paid = paidShort, let until = GoDate.meaningful(paid.expiresAt), until > Date() else { return nil }
-        return paid
+    /// The account's live short-subdomain records (nil-safe: an older
+    /// server lists none).
+    var shortDomainRecords: [ShortDomainRecord] { shortDomains ?? [] }
+
+    /// The records whose name is in use (a removed one is reserved, not in
+    /// use, until its expiry).
+    var activeShortDomainRecords: [ShortDomainRecord] {
+        shortDomainRecords.filter { $0.registeredName != nil && !$0.isReleased }
+    }
+
+    /// The record behind one of the account's short names, if any.
+    func shortDomainRecord(named name: String) -> ShortDomainRecord? {
+        shortDomainRecords.first { $0.registeredName == name }
     }
 
     /// Short enough to need the paid entitlement (1-3 characters).
@@ -410,6 +454,21 @@ final class APIClient: ObservableObject {
         try await refreshMe()
     }
 
+    /// Starts the renewal of a short subdomain (`POST /api/me/domain/renew`):
+    /// the purchase of its length that follows extends the record by a
+    /// period. Before the window opens the server answers 409 with the date.
+    func requestDomainRenew(_ name: String) async throws {
+        let response: ActionResponse = try await post("api/me/domain/renew", body: ["domain": name])
+        lastAction = response.text
+    }
+
+    /// Takes a renewal back (`DELETE /api/me/domain/renew`) when the user
+    /// backed out of the purchase.
+    func cancelDomainRenew(_ name: String) async throws {
+        let response: ActionResponse = try await send("DELETE", "api/me/domain/renew", body: ["domain": name])
+        lastAction = response.text
+    }
+
     // MARK: Transport
 
     private func fail(_ error: Error) {
@@ -444,7 +503,8 @@ final class APIClient: ObservableObject {
         guard (200..<300).contains(status) else {
             throw APIError(status: status,
                            message: Self.field(data, "error") ?? "HTTP \(status)",
-                           product: Self.field(data, "product"))
+                           product: Self.field(data, "product"),
+                           renewalOpensAt: Self.field(data, "renewalOpensAt"))
         }
         return data
     }

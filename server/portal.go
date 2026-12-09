@@ -307,13 +307,27 @@ body{padding-bottom:4rem}
   <section class="card wide">
     <h2>{{T "me.dom.h"}}</h2>
     <p class="hint" style="margin-bottom:.9rem">{{T "me.dom.hint"}}</p>
-    <div class="chips">{{range .DomainList}}<span class="chip">{{.}}</span>{{else}}<span class="empty">{{T "me.dom.none"}}</span>{{end}}</div>
+    <div class="chips">{{range .DomainList}}<span class="chip">{{.}} <a href="#" onclick="domRemove('{{.}}');return false" style="color:var(--red)" title="{{T "me.dom.remove"}}">&times;</a></span>{{else}}<span class="empty">{{T "me.dom.none"}}</span>{{end}}</div>
     <div class="row"><input id="dom" placeholder="my-sub" style="flex:1 1 12rem" oninput="domTyped()"><button class="btn" id="domAdd" onclick="addDom()">{{T "me.dom.add"}}</button><button class="btn ghost" onclick="delDom()">{{T "me.dom.remove"}}</button></div>
     <p class="hint" id="domStatus" style="margin-top:.5rem;min-height:1.1rem"></p>
     <div class="row" id="domBuyWrap" style="display:none;margin-top:.3rem">
       <button class="btn" style="font-size:.78rem;padding:.4rem .8rem" onclick="domBuy('crypto')">{{T "me.dom.buy"}} &middot; crypto</button>
       <button class="btn ghost" style="font-size:.78rem;padding:.4rem .8rem" onclick="domBuy('paypal')">{{T "me.dom.buy"}} &middot; PayPal</button>
     </div>
+    {{if .ShortDomains}}
+    <div style="margin-top:1.1rem">
+      <p class="hint" style="margin-bottom:.5rem">{{T "me.dom.short.h"}}</p>
+      {{range .ShortDomains}}
+      <div class="row" style="justify-content:space-between;align-items:center;gap:.6rem;flex-wrap:wrap;margin-bottom:.4rem">
+        <span>{{if .Name}}<span class="chip">{{.Name}}</span>{{else}}<span class="chip empty">{{.Len}}</span>{{end}} <small class="hint">{{.State}}</small></span>
+        <span class="row" style="gap:.4rem;flex-wrap:nowrap">
+          {{if .Released}}<button class="btn ghost" style="font-size:.78rem;padding:.3rem .7rem" onclick="domRestore('{{.Name}}')">{{T "me.dom.short.restore"}}</button>{{end}}
+          {{if .Renewable}}<button class="btn" style="font-size:.78rem;padding:.3rem .7rem" onclick="domRenew('crypto','{{.Name}}')">{{T "me.dom.short.renew"}} &middot; crypto</button><button class="btn ghost" style="font-size:.78rem;padding:.3rem .7rem" onclick="domRenew('paypal','{{.Name}}')">{{T "me.dom.short.renew"}} &middot; PayPal</button>{{end}}
+        </span>
+      </div>
+      {{end}}
+    </div>
+    {{end}}
   </section>
   <section class="card wide zone">
     <h2>{{T "me.zone.h"}}</h2>
@@ -348,6 +362,27 @@ async function act(a, body){
 }
 function addDom(){ act('domain', {email, domain: document.getElementById('dom').value, remove:false}); }
 function delDom(){ act('domain', {email, domain: document.getElementById('dom').value, remove:true}); }
+// A chip's own remove. A 1-3 character name is only released: it stays
+// reserved for this account until its purchase expires (restore or renew it
+// below meanwhile).
+function domRemove(name){
+  if (!confirm(({{.DomRemoveConfirmJS}}).replace('%name%', name))) return;
+  act('domain', {email, domain: name, remove: true});
+}
+// Put a released short name back in use: the record still covers it.
+function domRestore(name){ act('domain', {email, domain: name, remove: false}); }
+// Renew a short subdomain: the checkout names the record, so the payment
+// extends it by a period instead of adding a new purchase.
+async function domRenew(provider, name){
+  try {
+    const res = await fetch('/api/billing/checkout', {method:'POST',
+      headers:{'content-type':'application/json'},
+      body: JSON.stringify({tier: 'short-domain-' + name.length, provider, renew: name})});
+    const data = await res.json();
+    if (res.ok && data.url) { location.href = data.url; return; }
+    toast(data.error || ({{.MsgFailedJS}}), 'err');
+  } catch (e) { toast(String(e.message || e), 'err'); }
+}
 // Debounced availability check: 2s after typing stops, ask the server
 // whether the subdomain is taken and block Add when it is (#79 follow-up:
 // report conflicts inline instead of failing the submit).
@@ -365,6 +400,8 @@ function domTyped(){
       const res = await fetch('/me/domain-check?d=' + encodeURIComponent(v));
       const j = await res.json();
       if (res.status === 400) { domSt().textContent = j.reason === 'invalid' ? '{{.DomInvalid}}' : ''; document.getElementById('domAdd').disabled = j.reason === 'invalid'; return; }
+      // This account's own released short name: it is restorable, not for sale.
+      if (j.reservedUntil) { domSt().textContent = j.domain + ': ' + ({{.DomReservedJS}}).replace('%date%', new Date(j.reservedUntil).toLocaleDateString('{{.Lang}}')); document.getElementById('domBuyWrap').style.display = 'none'; document.getElementById('domAdd').disabled = false; return; }
       if (j.premium) { domSt().textContent = j.domain + ': ' + j.price_cents/100 + ' USD ' + '{{.DomPremium}}'; document.getElementById('domBuyWrap').style.display = 'flex'; window.domProduct = j.product; document.getElementById('domAdd').disabled = false; return; }
       document.getElementById('domBuyWrap').style.display = 'none'; window.domProduct = null;
       if (j.ok) { domSt().textContent = j.domain + ': {{.DomFree}}'; document.getElementById('domAdd').disabled = false; }
@@ -444,33 +481,60 @@ pkRender();
 	if lbl := expiresLabel(acct.ExpiresAt); lbl != "" {
 		expiresLine = strings.ReplaceAll(tr("me.plan.expires"), "{date}", lbl)
 	}
+	// Short subdomains: each purchase is one name until it expires. The row
+	// states what the record is (in use / released / name to pick) and the
+	// buttons offer what may be done with it now.
+	now := time.Now()
+	snap, _ := s.accounts.Snapshot(acct.APIKey)
+	shorts := make([]shortDomainRow, 0, len(snap.ShortDomains))
+	for _, v := range shortDomainViews(snap, now) {
+		row := shortDomainRow{Name: v.Name, Len: v.Len, Released: v.Released, Renewable: v.Renewable}
+		key, args := "me.dom.short.until", strings.NewReplacer("{date}", v.ExpiresAt.Format("2006-01-02"))
+		if v.Name == "" {
+			key, args = "me.dom.short.unpicked", strings.NewReplacer("{n}", strconv.Itoa(v.Len), "{date}", v.ExpiresAt.Format("2006-01-02"))
+		} else if v.Released {
+			key = "me.dom.short.released"
+		}
+		state := args.Replace(tr(key))
+		if v.Renewing {
+			state += " \u00b7 " + tr("me.dom.short.renewing")
+		}
+		row.State = template.HTML(html.EscapeString(state))
+		shorts = append(shorts, row)
+	}
 	tpl := template.Must(template.New("m").Funcs(template.FuncMap{
 		"T": func(key string) template.HTML { return template.HTML(T(lang, key)) },
 	}).Parse(meHTML))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = tpl.Execute(w, map[string]any{
-		"Email":          acct.Email,
-		"SubLine":        template.HTML(subLine),
-		"Provider":       acct.Provider,
-		"Name":           acct.Name,
-		"EmailJS":        emailJSValue(acct.Email), // #195: json.Marshal escapes <,>,& - no </script> breakout
-		"Tier":           acct.Tier,
-		"Key":            acct.APIKey,
-		"MaxDomains":     maxDomains,
-		"MaxDomainsLine": template.HTML(maxDomainsLine),
-		"ExpiresLine":    template.HTML(expiresLine),
-		"DomainList":     acct.Domains,
-		"Expires":        expiresLabel(acct.ExpiresAt),
-		"ZoneConfirm":    tr("me.zone.confirm"),
-		"MsgDone":        tr("me.msg.done"),
-		"MsgFailed":      tr("me.msg.failed"),
-		"MsgCopied":      tr("btn.copied"),
-		"DomChecking":    tr("me.dom.checking"),
-		"DomTaken":       tr("me.dom.taken"),
-		"DomFree":        tr("me.dom.free"),
-		"DomInvalid":     tr("me.dom.invalid"),
-		"DomPremium":     tr("me.dom.premium"),
-		"Lang":           lang, "Dir": langDir(lang),
+		"Email":              acct.Email,
+		"SubLine":            template.HTML(subLine),
+		"Provider":           acct.Provider,
+		"Name":               acct.Name,
+		"EmailJS":            emailJSValue(acct.Email), // #195: json.Marshal escapes <,>,& - no </script> breakout
+		"Tier":               acct.Tier,
+		"Key":                acct.APIKey,
+		"MaxDomains":         maxDomains,
+		"MaxDomainsLine":     template.HTML(maxDomainsLine),
+		"ExpiresLine":        template.HTML(expiresLine),
+		"DomainList":         acct.Domains,
+		"ShortDomains":       shorts,
+		"DomRemoveConfirmJS": jsQuote(strings.ReplaceAll(tr("me.dom.remove.confirm"), "{name}", "%name%")),
+		// The page substitutes these client-side, with tokens that are not
+		// the translation placeholders (TestMeSubPlaceholders guards those).
+		"DomReservedJS": jsQuote(strings.ReplaceAll(tr("me.dom.reserved"), "{date}", "%date%")),
+		"MsgFailedJS":   jsQuote(tr("me.msg.failed")),
+		"Expires":       expiresLabel(acct.ExpiresAt),
+		"ZoneConfirm":   tr("me.zone.confirm"),
+		"MsgDone":       tr("me.msg.done"),
+		"MsgFailed":     tr("me.msg.failed"),
+		"MsgCopied":     tr("btn.copied"),
+		"DomChecking":   tr("me.dom.checking"),
+		"DomTaken":      tr("me.dom.taken"),
+		"DomFree":       tr("me.dom.free"),
+		"DomInvalid":    tr("me.dom.invalid"),
+		"DomPremium":    tr("me.dom.premium"),
+		"Lang":          lang, "Dir": langDir(lang),
 		"LangSwitch": template.HTML(langSwitchHTML(lang)),
 	})
 }
@@ -587,26 +651,33 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 		http.Error(w, `{"error":"unknown tier"}`, http.StatusInternalServerError)
 		return
 	}
+	_, isShort := shortDomainPriceCents(dom, false)
 	if remove {
+		var reservedUntil time.Time
 		s.accounts.Mutate(acct.Email, func(a *Account) {
 			a.Domains = removeStr(a.Domains, dom)
-			// The purchase covered exactly that name: removing it frees the
-			// entitlement for a replacement (a fresh struct - snapshots may
-			// still hold the old pointer).
-			if ps := a.PaidShort; ps != nil && ps.Name == dom {
-				a.PaidShort = &ShortDomain{Len: ps.Len, ExpiresAt: ps.ExpiresAt}
+			// A short name's record outlives the removal until its expiry:
+			// the name stays reserved for its owner, who can restore or renew
+			// it (short_domain.go). It takes no new unit of stock.
+			if isShort {
+				reservedUntil, _ = a.releaseShortDomain(dom, time.Now())
 			}
 		})
-		writeJSON(w, http.StatusOK, map[string]string{"message": "removed " + dom})
+		resp := map[string]string{"message": "removed " + dom}
+		if !reservedUntil.IsZero() {
+			resp["reservedUntil"] = reservedUntil.UTC().Format(time.RFC3339)
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if s.subdomainTakenBy(acct.Email, dom) {
 		http.Error(w, `{"error":"subdomain already taken by another account"}`, http.StatusConflict)
 		return
 	}
-	// Premium short subdomains (1-3 chars) need a purchased entitlement;
+	// Premium short subdomains (1-3 chars) need a purchased record - one
+	// still to pick a name, or the released one that keeps this very name;
 	// Free accounts can buy one without a paid tier.
-	if _, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
+	if isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
 		writePremiumRequired(w, dom)
 		return
 	}
@@ -615,17 +686,16 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	// concurrent Mutates and let two accounts register the same name.
 	now := time.Now()
 	claimed := s.accounts.TryClaimDomain(acct.Email, dom, func(a *Account) bool {
-		if _, isShort := shortDomainPriceCents(dom, false); isShort {
-			if !accountMayUseShortDomain(a, dom, now) {
-				return false // premium short name without a live, unused entitlement
+		if isShort {
+			idx := a.shortDomainSlot(dom, now)
+			if idx < 0 {
+				return false // no live record covers this name (lost the race)
 			}
 			// One purchase, one name: the claim records the name on the
-			// entitlement in the SAME critical section as the append, so a
-			// concurrent second claim cannot reuse it (a fresh struct -
-			// snapshots may still hold the old pointer).
-			if ps := a.PaidShort; ps.Name == "" {
-				a.PaidShort = &ShortDomain{Len: ps.Len, ExpiresAt: ps.ExpiresAt, Name: dom}
-			}
+			// record in the SAME critical section as the append, so a
+			// concurrent second claim cannot reuse it (a fresh slice -
+			// snapshots may still hold the old one).
+			a.claimShortDomain(dom, idx)
 			return true
 		}
 		return len(a.Domains) < tier.CustomDomains
@@ -635,9 +705,9 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 			http.Error(w, `{"error":"subdomain already taken by another account"}`, http.StatusConflict)
 			return
 		}
-		// A claim that lost the race for the entitlement's one name (another
-		// add registered it first) is a purchase question, not a quota one.
-		if _, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, now) {
+		// A claim that lost the race for a record's one name (another add
+		// registered it first) is a purchase question, not a quota one.
+		if isShort && !accountMayUseShortDomain(acct, dom, now) {
 			writePremiumRequired(w, dom)
 			return
 		}
@@ -700,28 +770,24 @@ func shortDomainSKUCents(product string, crypto bool) (int64, bool) {
 }
 
 // accountMayUseShortDomain reports whether the account may register the
-// premium short subdomain dom: it holds a PaidShort entitlement of that
-// exact length, still running, whose one name is not spent yet. (PaidShort
+// premium short subdomain dom without a new purchase: it already holds the
+// name, or a live record of that exact length covers it - one whose name is
+// not picked yet, or the released one that keeps this very name. (A record
 // outlives a paid tier to the end of its period; a Free account can buy a
 // short domain without a subscription.)
 func accountMayUseShortDomain(a *Account, dom string, now time.Time) bool {
-	ps := a.PaidShort
-	// exact length: buying "short-domain-2" unlocks 2-char names only -
-	// a $2 entitlement must not grant the $3 single-character tier.
-	if ps == nil || len(dom) != ps.Len || !now.Before(ps.ExpiresAt) {
-		return false
-	}
-	// One purchase, one name: an entitlement that already registered its
-	// name does not unlock a second (remove the name to free it).
-	return ps.Name == "" || ps.Name == dom
+	return a.mayUseShortDomain(dom, now)
 }
 
 // subdomainTakenBy reports whether dom is registered on an account other
 // than owner (the cross-account uniqueness rule shared by the add path and
 // the availability check).
 func (s *Server) subdomainTakenBy(owner, dom string) bool {
+	now := time.Now()
 	for _, a := range s.accounts.List() {
-		if a.Email != owner && containsStr(a.Domains, dom) {
+		// A name a live short-domain record of another account binds is
+		// taken too: in use, or released and reserved until its expiry.
+		if a.Email != owner && (containsStr(a.Domains, dom) || a.holdsShortDomain(dom, now)) {
 			return true
 		}
 	}
@@ -751,13 +817,21 @@ func (s *Server) handleDomainCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": "taken", "domain": dom})
 		return
 	}
-	acct, _ := s.accounts.LookupEmail(session)
-	if price, isShort := shortDomainPriceCents(dom, false); isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": dom,
-			"premium": true, "price_cents": price, "product": shortDomainProductID(dom)})
-		return
+	acct := Account{}
+	if a, ok := s.accounts.LookupEmail(session); ok {
+		acct, _ = s.accounts.Snapshot(a.APIKey)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": dom})
+	resp := map[string]any{"ok": true, "domain": dom}
+	if price, isShort := shortDomainPriceCents(dom, false); isShort {
+		if !accountMayUseShortDomain(&acct, dom, time.Now()) {
+			resp["premium"], resp["price_cents"], resp["product"] = true, price, shortDomainProductID(dom)
+		} else if idx := acct.shortDomainSlot(dom, time.Now()); idx >= 0 && acct.ShortDomains[idx].Released {
+			// The owner's own released record keeps the name for them: say
+			// until when, so the page calls it a restore and not a purchase.
+			resp["reservedUntil"] = acct.ShortDomains[idx].ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func jsonDecodeBody(r *http.Request, v any) error {
@@ -843,6 +917,25 @@ func removeStr(xs []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// shortDomainRow is one short-subdomain record on the /me page.
+type shortDomainRow struct {
+	Name      string
+	Len       int
+	State     template.HTML
+	Released  bool
+	Renewable bool
+}
+
+// jsQuote renders s as a JavaScript string literal for the page's scripts:
+// translations carry quotes and apostrophes a raw '{{...}}' would break on.
+func jsQuote(s string) template.JS {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return template.JS(`""`)
+	}
+	return template.JS(b)
 }
 
 // expiresLabel renders the subscription end date (empty for no-expiry).

@@ -326,7 +326,7 @@ rules: [PROTOCOL.md](PROTOCOL.md#1-handshake).
 | any other base-domain path | 404 (noindex) - the landing is no longer served for unknown paths |
 | `GET /me/domain-check?d=<sub>` | subdomain availability probe for the `/me` page (session); custom subdomains are 1-63 chars, cross-account duplicates rejected |
 | `POST /me/<action>`, `POST /auth/passkey/remove` | account state changes (`reset`/`close`/`cancel`/`domain`, passkey removal; session). Same-origin enforced (#293): the browser `Origin` or `Referer` must be the portal base domain (tunnel-subdomain origins are rejected), the body must be `application/json`, and a request with neither header is refused |
-| `POST /api/billing/checkout` | tier checkout, or premium short subdomains (`tier: "short-domain-1/2/3"`, one-time $3/$2/$1 per 30-day period; crypto floors at $2; Free accounts may buy). The supply is finite - 36 one-, 1,296 two- and 47,952 three-character names exist - and one purchase registers exactly one name; a sold-out length answers 409 `sold out` here and at activation |
+| `POST /api/billing/checkout` | tier checkout, or premium short subdomains (`tier: "short-domain-1/2/3"`, one-time $3/$2/$1 per 30-day period; crypto floors at $2; Free accounts may buy). The supply is finite - 36 one-, 1,296 two- and 47,952 three-character names exist - and one purchase is exactly one name until it expires; a sold-out length answers 409 `sold out` here and at activation. Removing the name keeps it reserved for its owner until the expiry (restore it, or renew it in the last 5 days - the renewal purchase extends the same name instead of adding one); at the expiry the server releases record and name |
 | `/webhooks/stripe`, `/webhooks/paypal`, `/webhooks/nowpayments` | payment provider callbacks (crypto IPN) |
 | `127.0.0.1:9090/stats` | live tunnels, uptime, byte counters, billing status |
 | `127.0.0.1:9090/admin/accounts` | account management (`X-Admin-Token`) |
@@ -520,7 +520,8 @@ portal. It authenticates with the account's API key
 | `GET /api/me/stats?days=30` | totals over the window, per-subdomain summary |
 | `GET /api/me/notifications` | in-app notification history |
 | `POST /api/me/devices` / `DELETE /api/me/devices/{token}` | APNs device registration |
-| `POST /api/me/domain` / `DELETE /api/me/domain/{name}` | custom subdomains |
+| `POST /api/me/domain` / `DELETE /api/me/domain/{name}` | custom subdomains (removing a short name keeps it reserved for the account until its purchase expires) |
+| `POST /api/me/domain/renew` / `DELETE /api/me/domain/renew` | start / take back the renewal of a held short subdomain (`{domain}`; 409 `renewalOpensAt` outside the last 5 days) - the next purchase of its length extends that name |
 | `POST /api/me/key/reset` | rotate the API key (kicks tunnels on the old key) |
 | `POST /api/me/close` | close the account's running tunnels |
 

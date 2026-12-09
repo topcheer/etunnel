@@ -34,10 +34,9 @@ struct SignedInView: View {
                     if let sub = me.subscription, sub.source == "apple", sub.environment == "Sandbox" {
                         LabeledContent("Environment", value: "Sandbox")
                     }
-                    if let short = me.activePaidShort {
-                        // One purchase is one name: show it once it is picked.
-                        let until = short.expiresAt?.formatted(date: .abbreviated, time: .omitted) ?? ""
-                        LabeledContent("Short subdomain", value: short.registeredName.map { "\($0) · until \(until)" } ?? "1 name of \(short.lengthText) · until \(until)")
+                    // Every live short-subdomain purchase, one line each.
+                    ForEach(me.shortDomainRecords) { record in
+                        LabeledContent("Short subdomain", value: record.summary())
                     }
                 }
                 if let limits = me.limits {

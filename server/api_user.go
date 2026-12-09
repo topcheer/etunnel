@@ -66,6 +66,8 @@ func (s *Server) handleAPIMe(w http.ResponseWriter, r *http.Request) {
 		s.apiKeyReset(w, r, acct)
 	case rest == "close":
 		s.apiCloseTunnels(w, r, acct)
+	case rest == "domain/renew":
+		s.apiDomainRenew(w, r, acct)
 	case rest == "domain":
 		s.apiDomain(w, r, acct, "")
 	case strings.HasPrefix(rest, "domain/"):
@@ -132,7 +134,11 @@ func (s *Server) apiMe(w http.ResponseWriter, r *http.Request, acct Account) {
 		"expiresAt": acct.ExpiresAt,
 		"lapsedAt":  acct.LapsedAt,
 		"domains":   s.domainViews(acct.Domains),
-		"paidShort": acct.PaidShort,
+		// The record list is what the app and the portal show (expiry,
+		// released names, renewal window); paidShort is the single-record
+		// shape that app builds predating the list still read.
+		"shortDomains": shortDomainViews(acct, time.Now()),
+		"paidShort":    acct.legacyShortDomain(),
 		// Inventory of the 1-3 character names: the Store page shows what is
 		// left and stops selling a length at zero (short_domain_stock.go).
 		"shortDomainStock": s.shortDomainStockViews(),
@@ -462,6 +468,74 @@ func (s *Server) apiCloseTunnels(w http.ResponseWriter, r *http.Request, acct Ac
 	}
 	n := s.kickSessionsByAccount(acct.APIKey, "closed from the mobile app")
 	writeJSON(w, http.StatusOK, map[string]int{"closed": n})
+}
+
+// apiDomainRenew is POST /api/me/domain/renew {domain} and its DELETE.
+// POST starts the renewal of a short subdomain the account holds: the
+// purchase that follows (the StoreKit product of its length) then extends
+// the record by a period instead of adding a unit. The window opens
+// shortDomainRenewWindow before the expiry - earlier answers 409 with the
+// date - and DELETE takes the intent back when the purchase is cancelled.
+func (s *Server) apiDomainRenew(w http.ResponseWriter, r *http.Request, acct Account) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "POST or DELETE only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Domain string `json:"domain"`
+	}
+	if err := jsonDecodeBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	dom := normalizeSubdomainInput(req.Domain, s.cfg.Domain)
+	if dom == "" || len(dom) > 3 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a 1-3 character subdomain is required"})
+		return
+	}
+	now := time.Now()
+	snap, ok := s.accounts.Snapshot(acct.APIKey)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no account"})
+		return
+	}
+	idx, opensAt := snap.shortDomainRenewable(dom, now)
+	if idx < 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "short subdomain not found"})
+		return
+	}
+	if r.Method == http.MethodDelete {
+		s.accounts.Mutate(acct.Email, func(a *Account) { a.clearShortDomainRenew(dom) })
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": dom})
+		return
+	}
+	if now.Before(opensAt) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":          "the renewal window is not open yet",
+			"code":           "short_domain_renew_early",
+			"renewalOpensAt": opensAt.UTC().Format(time.RFC3339),
+		})
+		return
+	}
+	found, perr := s.accounts.mutate(acct.Email, func(a *Account) {
+		// Re-checked under the lock: the record may have changed since the
+		// snapshot (renewed, refunded, reaped).
+		if i, _ := a.shortDomainRenewable(dom, now); i >= 0 {
+			_ = a.markShortDomainRenew(dom, now, shortDomainRenewIntentApp)
+		}
+	})
+	if !found || perr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "renewal could not be started"})
+		return
+	}
+	s.logf("billing: %s started a renewal of the short subdomain %s", acct.Email, dom)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"domain":  dom,
+		"product": shortDomainProductID(dom),
+		"message": "renewal started for " + dom,
+	})
 }
 
 // apiDomain manages custom subdomains: POST /api/me/domain {domain}

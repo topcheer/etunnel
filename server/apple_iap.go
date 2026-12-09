@@ -153,7 +153,8 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		// products); it was unhandled, so a purchase only ever landed through the
 		// app's /verify call and a webhook-only delivery was dropped on the floor.
 		if strings.HasPrefix(target, "short-domain-") {
-			return s.applyAppleConsumable(email, target, tx)
+			_, err := s.applyAppleConsumable(email, target, tx)
+			return err
 		}
 		_, err := s.applyAppleSubscription(email, target, tx, ren)
 		return err
@@ -184,7 +185,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		return nil
 	case "REFUND", "REVOKE":
 		if strings.HasPrefix(target, "short-domain-") {
-			s.revokeShortDomainEntitlement(email)
+			s.revokeShortDomainEntitlement(email, tx.TransactionID)
 			s.notifyUserAsync(email, "billing", "Purchase refunded", "Your short subdomain entitlement was refunded and released.", nil)
 		} else {
 			s.refundApple(email, tx)
@@ -302,15 +303,19 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 // and errShortDomainSoldOut is returned: the webhook answers 5xx so Apple
 // re-sends the notification, and the app keeps the transaction unfinished
 // and re-sends it - it is applied as soon as a name is released.
-func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction) error {
+// The returned time is the purchase record's expiry (zero when the
+// transaction was already applied), so the app can show the new date after
+// a renewal.
+func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction) (time.Time, error) {
 	if tx.RevocationDate != 0 {
-		return nil
+		return time.Time{}, nil
 	}
 	n := shortDomainLen(product)
 	if n == 0 {
-		return fmt.Errorf("invalid short-domain product %q", product)
+		return time.Time{}, fmt.Errorf("invalid short-domain product %q", product)
 	}
 	already, soldOut := false, false
+	grant, expires := shortGrantNone, time.Time{}
 	now := time.Now()
 	found, err := s.accounts.MutateShortStock(email, n, func(a *Account, remaining int) bool {
 		l := appleLink(a)
@@ -318,11 +323,13 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 			already = true
 			return false
 		}
-		if !shortStockFits(a, n, remaining, now) {
+		// A renewal the owner started extends its record and takes no new
+		// unit; any other purchase is a new unit, which needs a free name.
+		grant, expires = a.grantShortDomain(n, tx.TransactionID, now, remaining)
+		if grant == shortGrantSoldOut {
 			soldOut = true
 			return false
 		}
-		a.PaidShort = &ShortDomain{Len: n, ExpiresAt: now.Add(subscriptionPeriod)}
 		l.Consumed = append(l.Consumed, tx.TransactionID)
 		if len(l.Consumed) > 50 {
 			l.Consumed = l.Consumed[len(l.Consumed)-50:]
@@ -334,18 +341,23 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 	case !found:
 		// The Apple paths resolved this email from an existing account; one
 		// deleted in between must not be resurrected with a credit.
-		return fmt.Errorf("etunnel: apple: account %q vanished during consumable apply", email)
+		return time.Time{}, fmt.Errorf("etunnel: apple: account %q vanished during consumable apply", email)
 	case err != nil:
-		return fmt.Errorf("etunnel: apple: persist consumable for %q: %w", email, err)
+		return time.Time{}, fmt.Errorf("etunnel: apple: persist consumable for %q: %w", email, err)
 	case already:
 		s.logf("appstore: consumable tx %s already applied for %s", tx.TransactionID, email)
-		return nil
+		return time.Time{}, nil
 	case soldOut:
-		return fmt.Errorf("%w: tx %s (%d characters) for %s", errShortDomainSoldOut, tx.TransactionID, n, email)
+		return time.Time{}, fmt.Errorf("%w: tx %s (%d characters) for %s", errShortDomainSoldOut, tx.TransactionID, n, email)
+	}
+	if grant == shortGrantRenewal {
+		s.logf("billing: apple %s renewed the %d-character subdomain of %s (tx %s) until %s", email, n, product, tx.TransactionID, expires.Format(time.RFC3339))
+		s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %d-character subdomain is renewed until %s.", n, expires.Format("Jan 2, 2006")), nil)
+		return expires, nil
 	}
 	s.logf("billing: apple %s redeemed %s (tx %s)", email, product, tx.TransactionID)
 	s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %d-character subdomain purchase is active. Pick the name under Tunnels.", n), nil)
-	return nil
+	return expires, nil
 }
 
 // recordAppleRenewal keeps the auto-renew flag current and tells the user
@@ -594,13 +606,14 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case tx.RevocationDate != 0:
 		if strings.HasPrefix(target, "short-domain-") {
-			s.revokeShortDomainEntitlement(acct.Email)
+			s.revokeShortDomainEntitlement(acct.Email, tx.TransactionID)
 		} else {
 			s.refundApple(acct.Email, tx)
 		}
 		resp["status"] = "revoked"
 	case strings.HasPrefix(target, "short-domain-"):
-		if err := s.applyAppleConsumable(acct.Email, target, tx); err != nil {
+		expires, err := s.applyAppleConsumable(acct.Email, target, tx)
+		if err != nil {
 			if errors.Is(err, errShortDomainSoldOut) {
 				// Not consumed: the app keeps the transaction unfinished and the
 				// next sync re-sends it, so it lands once a name is released.
@@ -616,6 +629,10 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp["status"], resp["entitlement"] = "active", target
+		// The record's expiry: after a renewal the app shows the new date.
+		if !expires.IsZero() {
+			resp["expiresAt"] = expires.UTC().Format(time.RFC3339)
+		}
 	case tx.ExpiresDate != 0 && appleTime(tx.ExpiresDate).Before(time.Now()):
 		resp["status"] = "expired"
 	default:

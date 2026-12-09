@@ -64,14 +64,20 @@ func TestPgAccountStoreLive(t *testing.T) {
 	// the next 5s poll (customer paid, got nothing), and a revoke that is not
 	// written resurrects a refunded entitlement.
 	shortExp := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Microsecond)
-	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: shortExp, Name: "dev"} }) {
-		t.Fatal("mutate paid_short")
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.ShortDomains = []ShortDomain{{Len: 3, ExpiresAt: shortExp, Name: "dev"}} }) {
+		t.Fatal("mutate short_domains")
 	}
 	if err := s.loadAll(ctx); err != nil {
 		t.Fatalf("loadAll: %v", err)
 	}
-	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 || !got.PaidShort.ExpiresAt.Equal(shortExp) || got.PaidShort.Name != "dev" {
-		t.Fatalf("PaidShort not reloaded from pg: %+v", got.PaidShort)
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); len(got.ShortDomains) != 1 || got.ShortDomains[0].Len != 3 || !got.ShortDomains[0].ExpiresAt.Equal(shortExp) || got.ShortDomains[0].Name != "dev" || got.ShortDomains[0].Released {
+		t.Fatalf("short-domain record not reloaded from pg: %+v", got.ShortDomains)
+	}
+	// The legacy column is a mirror of the first live record: a rollback to
+	// a binary that only knows paid_short must still find the purchase.
+	var mirror []byte
+	if err := s.pool.QueryRow(ctx, `SELECT paid_short::text FROM accounts WHERE email = 'pgtest-a@x.com'`).Scan(&mirror); err != nil || len(mirror) == 0 {
+		t.Fatalf("paid_short mirror not written: %v %s", err, mirror)
 	}
 	// The plan parked behind a running one lives in the same JSONB link: it
 	// must survive the poll's reload too, or the downgrade is forgotten on
@@ -93,7 +99,7 @@ func TestPgAccountStoreLive(t *testing.T) {
 	// same upsert and counts its reservation under the store lock.
 	takenBefore := s.ShortStock(time.Now())[2]
 	found, err := s.MutateShortStock("pgtest-a@x.com", 2, func(x *Account, remaining int) bool {
-		x.PaidShort = &ShortDomain{Len: 2, ExpiresAt: shortExp}
+		x.ShortDomains = append(x.ShortDomains, ShortDomain{Len: 2, ExpiresAt: shortExp})
 		return true
 	})
 	if !found || err != nil {
@@ -105,8 +111,8 @@ func TestPgAccountStoreLive(t *testing.T) {
 	if err := s.loadAll(ctx); err != nil {
 		t.Fatalf("loadAll grant: %v", err)
 	}
-	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort == nil || got.PaidShort.Len != 2 {
-		t.Fatalf("stock-gated grant not reloaded from pg: %+v", got.PaidShort)
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); len(got.ShortDomains) != 2 || got.ShortDomains[1].Len != 2 {
+		t.Fatalf("stock-gated grant not reloaded from pg: %+v", got.ShortDomains)
 	}
 	// The inventory must be read from the FINAL store: applyCluster swaps the
 	// JSON store for Postgres after NewServer already ran.
@@ -115,14 +121,14 @@ func TestPgAccountStoreLive(t *testing.T) {
 	if got := srv.shortDomainStockViews()["2"]; got.Total != shortDomainSupply(2) || got.Remaining != shortDomainSupply(2)-1 {
 		t.Fatalf("inventory after applyCluster = %+v, want %d/%d", got, shortDomainSupply(2)-1, shortDomainSupply(2))
 	}
-	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.PaidShort = nil }) {
-		t.Fatal("mutate paid_short nil")
+	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.ShortDomains = nil }) {
+		t.Fatal("mutate short_domains nil")
 	}
 	if err := s.loadAll(ctx); err != nil {
 		t.Fatalf("loadAll 2: %v", err)
 	}
-	if got, _ := s.LookupEmail("pgtest-a@x.com"); got.PaidShort != nil {
-		t.Fatalf("cleared PaidShort resurrected from pg: %+v", got.PaidShort)
+	if got, _ := s.LookupEmail("pgtest-a@x.com"); len(got.ShortDomains) != 0 {
+		t.Fatalf("cleared short-domain records resurrected from pg: %+v", got.ShortDomains)
 	}
 	// snapshot is a copy (key changed above; re-resolve)
 	cur, _ := s.LookupEmail("pgtest-a@x.com")
@@ -184,8 +190,9 @@ func TestPgAccountStoreLive(t *testing.T) {
 
 // The production upgrade path for #460: a table created before paid_short
 // existed (the exact pre-#460 schema, row included) must come through
-// migrate() with the column added, the row intact and its entitlement
-// readable/writable on the next loadAll.
+// migrate() with the columns added, the row intact and its entitlement
+// readable/writable on the next loadAll. A row written by a binary that
+// only knew paid_short is adopted into the record list.
 func TestPgPaidShortMigratesFromPre460Schema(t *testing.T) {
 	dsn := os.Getenv("ET_PG_TEST_DSN")
 	if dsn == "" {
@@ -223,7 +230,7 @@ CREATE TABLE accounts (
 VALUES ('pgtest-old-key', 'pgtest-old@x.com', 'starter', now(), '{dev}', '{"consumed":["tx-paid"],"autoRenew":false}')`); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	s, err := newPgAccountStore(dsn) // runs migrate(): ALTER TABLE ... ADD COLUMN paid_short
+	s, err := newPgAccountStore(dsn) // runs migrate(): ALTER TABLE ... ADD COLUMN paid_short / short_domains
 	if err != nil {
 		t.Fatalf("store over pre-#460 schema: %v", err)
 	}
@@ -232,17 +239,49 @@ VALUES ('pgtest-old-key', 'pgtest-old@x.com', 'starter', now(), '{dev}', '{"cons
 	if !ok || got.Tier != "starter" || len(got.Domains) != 1 || got.Domains[0] != "dev" || got.AppStore == nil || len(got.AppStore.Consumed) != 1 {
 		t.Fatalf("row did not survive the migration: %+v ok=%v", got, ok)
 	}
-	if got.PaidShort != nil {
-		t.Fatalf("pre-existing row must load without an entitlement: %+v", got.PaidShort)
+	if len(got.ShortDomains) != 0 {
+		t.Fatalf("pre-existing row must load without a record: %+v", got.ShortDomains)
 	}
-	if !s.Mutate("pgtest-old@x.com", func(x *Account) { x.PaidShort = &ShortDomain{Len: 3, ExpiresAt: time.Now().Add(72 * time.Hour)} }) {
+	// A row last written by the single-entitlement binary: its paid_short
+	// is the record (the name it registered, the expiry), adopted on load.
+	legacyExp := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Microsecond)
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET paid_short = jsonb_build_object('len', 3, 'expiresAt', $1::timestamptz, 'name', 'dev') WHERE email = 'pgtest-old@x.com'`, legacyExp); err != nil {
+		t.Fatalf("legacy row: %v", err)
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll legacy: %v", err)
+	}
+	got, _ = s.LookupEmail("pgtest-old@x.com")
+	if len(got.ShortDomains) != 1 || got.ShortDomains[0].Len != 3 || got.ShortDomains[0].Name != "dev" || got.ShortDomains[0].Released || got.ShortDomains[0].ExpiresAt.Sub(legacyExp).Abs() > time.Second {
+		t.Fatalf("legacy paid_short not adopted into the record list: %+v", got.ShortDomains)
+	}
+	if !s.Mutate("pgtest-old@x.com", func(x *Account) {
+		x.ShortDomains = append(x.ShortDomains, ShortDomain{Len: 2, ExpiresAt: time.Now().Add(72 * time.Hour)})
+	}) {
 		t.Fatal("mutate")
 	}
 	if err := s.loadAll(ctx); err != nil {
 		t.Fatalf("loadAll: %v", err)
 	}
-	if got, _ := s.LookupEmail("pgtest-old@x.com"); got.PaidShort == nil || got.PaidShort.Len != 3 {
-		t.Fatalf("entitlement not durable after migration: %+v", got.PaidShort)
+	if got, _ := s.LookupEmail("pgtest-old@x.com"); len(got.ShortDomains) != 2 || got.ShortDomains[1].Len != 2 {
+		t.Fatalf("records not durable after migration: %+v", got.ShortDomains)
+	}
+	// Cleared on the list: the legacy mirror must go NULL with it, or a
+	// rollback would resurrect a refunded purchase.
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET short_domains = '[]'::jsonb WHERE email = 'pgtest-old@x.com'`); err != nil {
+		t.Fatalf("clear list: %v", err)
+	}
+	if err := s.loadAll(ctx); err != nil {
+		t.Fatalf("loadAll cleared: %v", err)
+	}
+	// (paid_short still holds the mirror until the next write: the list is
+	// the truth once a row has it.)
+	if !s.Mutate("pgtest-old@x.com", func(x *Account) { x.ShortDomains = nil }) {
+		t.Fatal("mutate clear")
+	}
+	var mirror []byte
+	if err := s.pool.QueryRow(ctx, `SELECT paid_short::text FROM accounts WHERE email = 'pgtest-old@x.com'`).Scan(&mirror); err != nil || len(mirror) > 0 {
+		t.Fatalf("cleared records left a paid_short mirror: %v %q", err, mirror)
 	}
 	pool.Exec(ctx, `DROP TABLE IF EXISTS accounts`)
 }

@@ -103,7 +103,13 @@ func TestReapExpiredShortDomainsKeepsReaderSnapshotsIntact(t *testing.T) {
 	}
 	s.accounts.Mutate("d@x.com", func(a *Account) {
 		a.Domains = []string{"ab", "xyz", "long-one.example.org", "cd"}
-		a.PaidShort = &ShortDomain{Len: 2, ExpiresAt: time.Now().Add(-time.Hour)}
+		// Every short name is bound to its own expired record (one purchase,
+		// one name): all three go, the tier-quota name stays.
+		a.ShortDomains = []ShortDomain{
+			{Len: 2, ExpiresAt: time.Now().Add(-time.Hour), Name: "ab"},
+			{Len: 3, ExpiresAt: time.Now().Add(-time.Hour), Name: "xyz"},
+			{Len: 2, ExpiresAt: time.Now().Add(-time.Hour), Name: "cd"},
+		}
 	})
 	acct, _ := s.accounts.LookupEmail("d@x.com")
 	readerSnapshot := acct.Domains // what a concurrent reader holds
