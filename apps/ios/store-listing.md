@@ -152,10 +152,12 @@ created through the App Store Connect API on 2026-12-09:
 - [x] Review contact, demo account "not needed", age rating, price and
       availability are unchanged from 1.0.
 - [ ] Real-device pass on TestFlight build 9: remove a short name, restore it,
-      a sandbox renewal purchase (`deploy/RUNBOOK.md` section 7).
-- [ ] Add for Review (review submission). Release: automatically after
-      approval, as with 1.0. Keep `APPLE_IAP_SANDBOX_EMAILS=*` while a build is
-      in review.
+      a sandbox renewal purchase (`deploy/RUNBOOK.md` section 7). Submitted
+      before this pass, at the account holder's request.
+- [x] Submitted for review on 2026-12-09 14:42 CST through the API
+      (`reviewSubmissions` `50fd2a62-…`: `WAITING_FOR_REVIEW`). Release:
+      automatically after approval, as with 1.0. Keep
+      `APPLE_IAP_SANDBOX_EMAILS=*` while the build is in review.
 
 The screenshots still show the 1.0 entitlement card; re-shoot them for the
 next version (`StoreScreenshotTests.swift`, the demo state is now a record
