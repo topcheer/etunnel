@@ -676,19 +676,21 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	}
 	// Premium short subdomains (1-3 chars) need a purchased record - one
 	// still to pick a name, or the released one that keeps this very name;
-	// Free accounts can buy one without a paid tier.
-	if isShort && !accountMayUseShortDomain(acct, dom, time.Now()) {
-		writePremiumRequired(w, dom)
-		return
-	}
+	// Free accounts can buy one without a paid tier. acct is the LIVE
+	// account (Lookup hands out the pointer), so the question is answered
+	// under the store lock, inside the claim - a read out here raced the
+	// claim that binds the record (race detector: claimShortDomain write vs
+	// shortDomainSlot read in TestShortDomainConcurrentClaimsSpendOnePurchase).
 	// Atomic claim (#101): uniqueness + tier/entitlement gate + append in
 	// one critical section - the lock-free takenBy precheck above raced
 	// concurrent Mutates and let two accounts register the same name.
 	now := time.Now()
+	noRecord := false // set under the lock: no live record covers the name
 	claimed := s.accounts.TryClaimDomain(acct.Email, dom, func(a *Account) bool {
 		if isShort {
 			idx := a.shortDomainSlot(dom, now)
 			if idx < 0 {
+				noRecord = true
 				return false // no live record covers this name (lost the race)
 			}
 			// One purchase, one name: the claim records the name on the
@@ -707,7 +709,7 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 		}
 		// A claim that lost the race for a record's one name (another add
 		// registered it first) is a purchase question, not a quota one.
-		if isShort && !accountMayUseShortDomain(acct, dom, now) {
+		if noRecord {
 			writePremiumRequired(w, dom)
 			return
 		}
