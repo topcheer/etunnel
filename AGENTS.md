@@ -156,14 +156,19 @@ Commands as actually used by Makefile and CI
 ## Process hygiene (shared dev machine and servers)
 
 - Never choose a process to kill by port, name or command-line pattern: no
-  `lsof` without `-a` (`lsof -ti -iTCP:<port> -sTCP:LISTEN` ORs its two
-  conditions and selects every listener on the machine), no `pkill -f`, no
-  `pgrep | xargs kill`, no `fuser -k`, no `killall`. Such a cleanup script
-  killed every listening process on the dev box on 2026-12-10.
+  `pkill`/`pkill -f`, no `pgrep | xargs kill`, no `fuser -k`, no `killall`,
+  and never pipe `lsof` output into `kill`. The 2026-12-10 incident came from
+  bundling `-t` with `-i`: lsof reads `lsof -ti -iTCP:<port> -sTCP:LISTEN` as
+  `-t` plus a bare `-i` (every network socket on the machine), which returned
+  45 PIDs where the port had one listener, and that cleanup killed every
+  listening process on the dev box. To look at a port use
+  `nc -z 127.0.0.1 <port>` or `lsof -a -nP -iTCP:<port> -sTCP:LISTEN -t`
+  (keep `-t` separate, always `-a`), and never pass the result to `kill`.
 - Kill only a PID you started, and only after `ps -p PID -o command=` still
   matches the command line you launched (a dead PID can be reused).
 - A busy port is an error to report, never something to free: fail with the
   port number and leave its owner alone.
 - Prefer whatever owns the lifecycle: `stop_command <job_id>` for a background
   job, `systemctl stop|restart <unit>` for a service, `cmd.Process.Kill()` or
-  `t.Cleanup` for a child a test spawned.
+  `t.Cleanup` for a child a test spawned. Shell tests stop their children
+  through `edge_kill <pid> <command line>` in `sdks/testtools/edge-common.sh`.

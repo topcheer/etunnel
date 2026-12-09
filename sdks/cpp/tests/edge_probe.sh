@@ -54,7 +54,7 @@ for _ in $(seq 40); do [ "$(wc -l < "$EDGE_TMP/out" 2>/dev/null || echo 0)" -ge 
 EDGE_WS="wss://$(sed -n 1p "$EDGE_TMP/out")"
 EDGE_URL=$(sed -n 2p "$EDGE_TMP/out" | awk '{print $2}')
 [ -n "$EDGE_WS" ] && [ -n "$EDGE_URL" ] || { echo "FAIL: fixture did not start"; edge_stop; exit 1; }
-trap 'edge_stop; [ -n "${CLIENT_PID:-}" ] && kill "$CLIENT_PID" 2>/dev/null' EXIT
+trap 'edge_stop; edge_kill "${CLIENT_PID:-}" "$EDGE_TMP/etunnel-cpp"' EXIT
 
 LOG="$EDGE_TMP/client.log"; OUT="$EDGE_TMP/client.out"
 CLIENT_PID=""
@@ -64,7 +64,7 @@ start_client() {  # $1 = ETUNNEL_RECONNECT value; fresh client against the fixtu
         ETUNNEL_EDGE_PROBE_INTERVAL=0.3 "$EDGE_TMP/etunnel-cpp" 9 > "$OUT" 2> "$LOG" &
     CLIENT_PID=$!
 }
-stop_client() { kill "$CLIENT_PID" 2>/dev/null || true; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
+stop_client() { edge_kill "$CLIENT_PID" "$EDGE_TMP/etunnel-cpp"; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
 alive() { kill -0 "$CLIENT_PID" 2>/dev/null; }
 wait_for() {  # $1 = grep pattern, $2 = seconds; 0 once it is in the log
     local i=0

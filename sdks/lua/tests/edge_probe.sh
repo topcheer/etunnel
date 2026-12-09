@@ -22,7 +22,7 @@ cat etunnel.lua tests/edge_probe_main.lua > "$HARNESS" || { echo "FAIL: harness"
 luac -p "$HARNESS" || { echo "FAIL: luac -p harness"; exit 1; }
 
 edge_start
-trap 'edge_stop; [ -n "${CLIENT_PID:-}" ] && kill "$CLIENT_PID" 2>/dev/null' EXIT
+trap 'edge_stop; edge_kill "${CLIENT_PID:-}" "$HARNESS"' EXIT
 
 LOG="$EDGE_TMP/client.log"
 CLIENT_PID=""
@@ -31,7 +31,7 @@ start_client() {  # fresh harness run against the fixture
     EDGE_WS="$EDGE_WS" ETUNNEL_SERVER="$EDGE_WS/tunnel" ETUNNEL_LOCAL=9 "$LUA" "$HARNESS" 9 > "$LOG" 2>&1 &
     CLIENT_PID=$!
 }
-stop_client() { kill "$CLIENT_PID" 2>/dev/null || true; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
+stop_client() { edge_kill "$CLIENT_PID" "$HARNESS"; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
 alive() { kill -0 "$CLIENT_PID" 2>/dev/null; }
 wait_for() {  # $1 = grep pattern, $2 = seconds; 0 once it is in the log
     local i=0

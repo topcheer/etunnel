@@ -25,7 +25,7 @@ cc -O2 -Wall -Dmain=etunnel_cli_main $(pkg-config --cflags $PC_DEPS) -c etunnel.
 /tmp/et-edge-state || { echo "FAIL: c_edge_state"; exit 1; }
 
 edge_start
-trap 'edge_stop; [ -n "${CLIENT_PID:-}" ] && kill "$CLIENT_PID" 2>/dev/null' EXIT
+trap 'edge_stop; edge_kill "${CLIENT_PID:-}" ./etunnel' EXIT
 
 LOG=$(mktemp); OUT=$(mktemp)
 CLIENT_PID=""
@@ -35,7 +35,7 @@ start_client() {  # $1 = ETUNNEL_RECONNECT value; fresh client against the fixtu
         ETUNNEL_EDGE_PROBE_INTERVAL=0.3 ./etunnel 9 > "$OUT" 2> "$LOG" &
     CLIENT_PID=$!
 }
-stop_client() { kill "$CLIENT_PID" 2>/dev/null || true; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
+stop_client() { edge_kill "$CLIENT_PID" ./etunnel; wait "$CLIENT_PID" 2>/dev/null || true; CLIENT_PID=""; }
 alive() { kill -0 "$CLIENT_PID" 2>/dev/null; }
 wait_for() {  # $1 = grep pattern, $2 = seconds; 0 once it is in the log
     local i=0

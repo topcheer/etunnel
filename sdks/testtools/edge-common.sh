@@ -22,5 +22,20 @@ edge_start() {
   EDGE_URL=$(sed -n 2p "$EDGE_TMP/out" | awk '{print $2}')
   [ -n "$EDGE_WS" ] && [ -n "$EDGE_URL" ] || { echo "FAIL: fixture did not start"; edge_stop; exit 1; }
 }
-edge_stop() { kill "${EDGE_PID:-0}" 2>/dev/null || true; }
+edge_stop() { edge_kill "${EDGE_PID:-}" "$EDGE_TMP/wssH"; }
 edge_hits() { wc -l < "$EDGE_HITS" | tr -d ' '; }
+
+# edge_kill <pid> <part of the command line it was started with>: stop a process
+# this test started, and nothing else. The pid must still run that command
+# line (a dead pid can be reused by an unrelated process) and an empty pid is
+# a no-op - never `kill 0`, which signals the whole process group. Nothing in
+# these tests may pick victims by port, name or command-line pattern (no
+# `pkill -f`, no `pgrep | xargs kill`, and never `lsof` output piped into
+# `kill`: bundled `-ti` selects every network socket). Such a cleanup killed
+# every listener on the dev box on 2026-12-10.
+edge_kill() {
+  [ -n "${1:-}" ] || return 0
+  case "$(ps -ww -p "$1" -o command= 2>/dev/null)" in
+    *"$2"*) kill "$1" 2>/dev/null || true ;;
+  esac
+}

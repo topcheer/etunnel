@@ -12,8 +12,9 @@ cd "$(dirname "$0")"                     # sdks/elixir/tests
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 . ../../testtools/edge-common.sh         # edge_start/edge_stop are cwd-independent
 edge_start
-# edge_stop kills the fixture's subshell only; kill the wssserver child too
-trap 'pkill -P "${EDGE_PID:-0}" 2>/dev/null; edge_stop' EXIT
+# edge_stop ends the fixture itself: EDGE_PID is the wssserver binary, not a
+# subshell, and edge_kill checks its command line before signalling.
+trap 'edge_stop' EXIT
 cd ..                                    # sdks/elixir
 export EDGE_WS EDGE_URL EDGE_CTRL EDGE_HITS
 
