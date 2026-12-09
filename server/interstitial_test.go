@@ -56,8 +56,13 @@ func TestInterstitialOffUnlessConfigured(t *testing.T) {
 
 func TestInterstitialDefaultsAreClamped(t *testing.T) {
 	it := newInterstitialState(InterstitialConfig{})
-	if it.every != 2*time.Hour || it.seconds != 2 {
-		t.Fatalf("defaults: every=%s seconds=%d, want 2h and 2s", it.every, it.seconds)
+	if it.every != 2*time.Hour || it.seconds != 5 {
+		t.Fatalf("defaults: every=%s seconds=%d, want 2h and 5s", it.every, it.seconds)
+	}
+	// Both continuations of the default page must wait exactly that long.
+	page := interstitialHTML("demo.t.test", "/", "en", it.seconds)
+	if !strings.Contains(page, `content="5;url=/"`) || !strings.Contains(page, "setTimeout(go,5000)") {
+		t.Fatalf("default page does not continue after 5s; body:\n%s", page)
 	}
 	it = newInterstitialState(InterstitialConfig{Every: time.Second, Seconds: 99})
 	if it.every != time.Minute || it.seconds != 10 {

@@ -95,7 +95,7 @@ var enDict = map[string]string{
 	"nf.title":    "tunnel not found",
 	"nf.h1":       "404 — no tunnel here",
 	"nf.p":        `<code>{host}</code> does not have an active tunnel right now.<br>The SDK client may be offline, or the tunnel expired.`,
-	"nf.redirect": "Redirecting to <a href=\"https://github.com/topcheer/etunnel\">github.com/topcheer/etunnel</a> in 5 seconds...",
+	"nf.redirect": "Redirecting to <a href=\"https://github.com/topcheer/etunnel\">github.com/topcheer/etunnel</a> in 10 seconds...",
 
 	// --- 502 (upstream down, tunnel visitor) ----------------------------------
 	"p502.title":  "502 - upstream down",

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1108,20 +1109,25 @@ Current server: ` + server + `
 Docs & SDKs: github.com/topcheer/etunnel`
 }
 
+// notFoundRedirectSecs is how long the 404 page waits before it sends the
+// visitor on to the project page. The meta refresh, the sentence and the
+// script all read it, so the three cannot disagree.
+const notFoundRedirectSecs = 10
+
 func notFoundHTML(cfg Config, r *http.Request) string {
 	lang := pickLang(r)
 	t := func(key string) string { return T(lang, key) }
 	host := htmlEscapeText(r.Host) // #194: r.Host is visitor-controlled
 	return `<!doctype html>
 <html><head><meta charset="utf-8"><title>` + t("nf.title") + `</title>
-<meta http-equiv="refresh" content="5; url=https://github.com/topcheer/etunnel">
+<meta http-equiv="refresh" content="` + strconv.Itoa(notFoundRedirectSecs) + `; url=https://github.com/topcheer/etunnel">
 <style>body{font-family:'Nunito Sans','Avenir Next',sans-serif;background:#f8f3e7;color:#242b21;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}main{max-width:560px;padding:2rem;text-align:center}h1{color:#bf4b37;font-family:'Fraunces',Georgia,serif}a{color:#2c6e49}code{background:#22271e;color:#e9e2cd;border-radius:6px;padding:.1rem .4rem;font-family:ui-monospace,Menlo,monospace;font-size:.85em}</style>
 </head><body><main>
 <h1>404 — no tunnel here</h1>
 <p><code>` + host + `</code> does not have an active tunnel right now.<br>The SDK client may be offline, or the tunnel expired.</p>
-<p><small>Redirecting to <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> in 5 seconds...</small></p>
+<p><small>Redirecting to <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> in ` + strconv.Itoa(notFoundRedirectSecs) + ` seconds...</small></p>
 <p><small>Powered by <a href="https://github.com/topcheer/etunnel">etunnel</a> &middot; built with <a href="https://github.com/topcheer/ggcode">ggcode</a>, the AI coding agent that runs in your terminal.</small></p>
-<script>setTimeout(function(){location.href="https://github.com/topcheer/etunnel"},5000)</script>
+<script>setTimeout(function(){location.href="https://github.com/topcheer/etunnel"},` + strconv.Itoa(notFoundRedirectSecs*1000) + `)</script>
 </main></body></html>`
 }
 

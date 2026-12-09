@@ -50,13 +50,18 @@ func main() {
 		clientURL    = flag.String("client-download-url", os.Getenv("ETUNNEL_CLIENT_DOWNLOAD_URL"), "download URL printed in client_outdated errors (default https://etun.uk) (env ETUNNEL_CLIENT_DOWNLOAD_URL)")
 		interOn      = flag.Bool("interstitial", envOn("ETUNNEL_INTERSTITIAL"), "show a brief 'connecting' page (links to etunnel and ggcode) before a FREE tunnel's page, at most once per visitor per tunnel; never for paid plans, APIs or crawlers (env ETUNNEL_INTERSTITIAL)")
 		interEvery   = flag.Duration("interstitial-every", envDuration("ETUNNEL_INTERSTITIAL_EVERY", 2*time.Hour), "minimum time between two 'connecting' pages for one visitor on one tunnel (env ETUNNEL_INTERSTITIAL_EVERY)")
-		interSecs    = flag.Int("interstitial-seconds", envInt("ETUNNEL_INTERSTITIAL_SECONDS", 2), "how long the 'connecting' page stays before it continues to the tunnel on its own, 1-10 (env ETUNNEL_INTERSTITIAL_SECONDS)")
+		interSecs    = flag.Int("interstitial-seconds", envInt("ETUNNEL_INTERSTITIAL_SECONDS", 5), "how long the 'connecting' page stays before it continues to the tunnel on its own, 1-10 (env ETUNNEL_INTERSTITIAL_SECONDS)")
 		showVersion  = flag.Bool("version", false, "print etunneld's version (server.Version) and exit")
 	)
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("etunneld " + server.Version)
 		os.Exit(0)
+	}
+	if *interOn {
+		// Said once at startup, so a deploy can show the page is on and with
+		// which timing (it is not visible in any other log line).
+		log.Printf("interstitial: enabled (free tunnels only, at most once per visitor per tunnel every %s, continues after %ds)", *interEvery, *interSecs)
 	}
 
 	cfg := server.Config{

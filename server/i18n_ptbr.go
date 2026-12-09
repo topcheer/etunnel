@@ -130,7 +130,7 @@ var ptbrDict = map[string]string{
 	"nav.signout":           `sair`,
 	"nf.h1":                 `404 — nenhum túnel aqui`,
 	"nf.p":                  `<code>{host}</code> não tem um túnel ativo neste momento.<br>O cliente do SDK pode estar offline, ou o túnel expirou.`,
-	"nf.redirect":           `Redirecionando para <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> em 5 segundos...`,
+	"nf.redirect":           `Redirecionando para <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> em 10 segundos...`,
 	"nf.title":              `túnel não encontrado`,
 	"p502.badge":            `502 upstream fora do ar`,
 	"p502.error":            `erro`,

@@ -130,7 +130,7 @@ var deDict = map[string]string{
 	"nav.signout":           `abmelden`,
 	"nf.h1":                 `404 — kein Tunnel hier`,
 	"nf.p":                  `<code>{host}</code> hat derzeit keinen aktiven Tunnel.<br>Der SDK-Client ist möglicherweise offline oder der Tunnel ist abgelaufen.`,
-	"nf.redirect":           `Weiterleitung zu <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> in 5 Sekunden...`,
+	"nf.redirect":           `Weiterleitung zu <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> in 10 Sekunden...`,
 	"nf.title":              `Tunnel nicht gefunden`,
 	"p502.badge":            `502 Upstream nicht erreichbar`,
 	"p502.error":            `Fehler`,

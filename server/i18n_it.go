@@ -130,7 +130,7 @@ var itDict = map[string]string{
 	"nav.signout":           `esci`,
 	"nf.h1":                 `404 — nessun tunnel qui`,
 	"nf.p":                  `<code>{host}</code> non ha un tunnel attivo in questo momento.<br>Il client SDK potrebbe essere offline, oppure il tunnel è scaduto.`,
-	"nf.redirect":           `Reindirizzamento a <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> tra 5 secondi...`,
+	"nf.redirect":           `Reindirizzamento a <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> tra 10 secondi...`,
 	"nf.title":              `tunnel non trovato`,
 	"p502.badge":            `502 upstream non raggiungibile`,
 	"p502.error":            `errore`,

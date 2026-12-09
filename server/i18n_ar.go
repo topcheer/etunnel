@@ -129,7 +129,7 @@ var arDict = map[string]string{
 	"nav.signout":           "تسجيل الخروج",
 	"nf.h1":                 "404 — لا يوجد نفق هنا",
 	"nf.p":                  `<code>{host}</code> لا يوجد به نفق نشط حاليًا.<br>قد يكون عميل SDK غير متصل، أو انتهت مدة النفق.`,
-	"nf.redirect":           `جارٍ التحويل إلى <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> خلال 5 ثوانٍ...`,
+	"nf.redirect":           `جارٍ التحويل إلى <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> خلال 10 ثوانٍ...`,
 	"nf.title":              "النفق غير موجود",
 	"p502.badge":            "502 الخادم المصدر متوقف",
 	"p502.error":            "خطأ",

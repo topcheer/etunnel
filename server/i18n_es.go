@@ -130,7 +130,7 @@ var esDict = map[string]string{
 	"nav.signout":           `cerrar sesión`,
 	"nf.h1":                 `404 — no hay túnel aquí`,
 	"nf.p":                  `<code>{host}</code> no tiene un túnel activo en este momento.<br>El cliente SDK puede estar desconectado, o el túnel ha caducado.`,
-	"nf.redirect":           `Redirigiendo a <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> en 5 segundos...`,
+	"nf.redirect":           `Redirigiendo a <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> en 10 segundos...`,
 	"nf.title":              `túnel no encontrado`,
 	"p502.badge":            `502 upstream caído`,
 	"p502.error":            `error`,

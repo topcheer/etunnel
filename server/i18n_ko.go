@@ -130,7 +130,7 @@ var koDict = map[string]string{
 	"nav.signout":           `로그아웃`,
 	"nf.h1":                 `404 — 여기에 터널이 없습니다`,
 	"nf.p":                  `<code>{host}</code>에는 현재 활성 터널이 없습니다.<br>SDK 클라이언트가 오프라인이거나 터널이 만료되었을 수 있습니다.`,
-	"nf.redirect":           `5초 후 <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>(으)로 이동합니다...`,
+	"nf.redirect":           `10초 후 <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>(으)로 이동합니다...`,
 	"nf.title":              `터널을 찾을 수 없음`,
 	"p502.badge":            `502 업스트림 다운`,
 	"p502.error":            `오류`,

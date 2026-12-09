@@ -105,7 +105,7 @@ type InterstitialConfig struct {
 	// tunnel. Zero means two hours; one minute is the minimum.
 	Every time.Duration
 	// Seconds is how long the page stays before it continues to the tunnel.
-	// Zero means two seconds; the range is 1 to 10.
+	// Zero means five seconds; the range is 1 to 10.
 	Seconds int
 }
 

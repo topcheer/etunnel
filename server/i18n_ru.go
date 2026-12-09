@@ -130,7 +130,7 @@ var ruDict = map[string]string{
 	"nav.signout":           `выйти`,
 	"nf.h1":                 `404 — туннель не найден`,
 	"nf.p":                  `У <code>{host}</code> сейчас нет активного туннеля.<br>Возможно, клиент SDK не в сети или срок туннеля истёк.`,
-	"nf.redirect":           `Через 5 секунд выполнится переход на <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>...`,
+	"nf.redirect":           `Через 10 секунд выполнится переход на <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>...`,
 	"nf.title":              `туннель не найден`,
 	"p502.badge":            `502 апстрим недоступен`,
 	"p502.error":            `ошибка`,

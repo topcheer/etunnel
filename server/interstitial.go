@@ -2,7 +2,7 @@ package server
 
 // The "connecting" interstitial: a small page etunnel itself answers before
 // a FREE tunnel's page, at most once per visitor per tunnel in a time window,
-// continuing to the tunnel on its own after a couple of seconds. It is off by
+// continuing to the tunnel on its own after a few seconds. It is off by
 // default (InterstitialConfig), and it is the only promotion that touches
 // tunnel traffic - by answering the request itself. The visitor's content is
 // never rewritten: a banner or drawer inside tenant pages would need a
@@ -51,7 +51,7 @@ func newInterstitialState(c InterstitialConfig) *interstitialState {
 	}
 	secs := c.Seconds
 	if secs <= 0 {
-		secs = 2
+		secs = 5
 	}
 	if secs > 10 {
 		secs = 10

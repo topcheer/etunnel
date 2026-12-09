@@ -131,7 +131,7 @@ var zhDict = map[string]string{
 	"nav.signout":           "退出登录",
 	"nf.h1":                 "404 — 此处没有隧道",
 	"nf.p":                  `<code>{host}</code> 当前没有活跃的隧道。<br>SDK 客户端可能离线，或隧道已过期。`,
-	"nf.redirect":           `5 秒后跳转到 <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>...`,
+	"nf.redirect":           `10 秒后跳转到 <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a>...`,
 	"nf.title":              "未找到隧道",
 	"p502.badge":            "502 上游不可用",
 	"p502.error":            "错误",

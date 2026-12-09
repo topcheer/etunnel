@@ -130,7 +130,7 @@ var jaDict = map[string]string{
 	"nav.signout":           `サインアウト`,
 	"nf.h1":                 `404 — ここにトンネルはありません`,
 	"nf.p":                  `<code>{host}</code> には現在アクティブなトンネルがありません。<br>SDKクライアントがオフラインか、トンネルの有効期限が切れた可能性があります。`,
-	"nf.redirect":           `5秒後に <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> へリダイレクトします...`,
+	"nf.redirect":           `10秒後に <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> へリダイレクトします...`,
 	"nf.title":              `トンネルが見つかりません`,
 	"p502.badge":            `502 上流ダウン`,
 	"p502.error":            `エラー`,

@@ -130,7 +130,7 @@ var frDict = map[string]string{
 	"nav.signout":           `déconnexion`,
 	"nf.h1":                 `404 — aucun tunnel ici`,
 	"nf.p":                  `<code>{host}</code> n'a pas de tunnel actif pour le moment.<br>Le client SDK est peut-être hors ligne ou le tunnel a expiré.`,
-	"nf.redirect":           `Redirection vers <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> dans 5 secondes...`,
+	"nf.redirect":           `Redirection vers <a href="https://github.com/topcheer/etunnel">github.com/topcheer/etunnel</a> dans 10 secondes...`,
 	"nf.title":              `tunnel introuvable`,
 	"p502.badge":            `502 amont indisponible`,
 	"p502.error":            `erreur`,

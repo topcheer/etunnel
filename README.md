@@ -366,7 +366,7 @@ localized governing-language note.
   **free** tunnel's page, a person's first navigation in a browser gets a
   short loading page that links etunnel and ggcode, at most once per visitor
   per tunnel every `-interstitial-every` (default 2h); it continues to the
-  tunnel on its own (`-interstitial-seconds`, default 2) and offers a
+  tunnel on its own (`-interstitial-seconds`, default 5) and offers a
   Continue link. Paid plans, APIs, form posts, WebSocket upgrades, prerender
   and crawlers never see it (it requires a user-activated browser navigation),
   and the tunnel's own response is never rewritten. Restarting without the
