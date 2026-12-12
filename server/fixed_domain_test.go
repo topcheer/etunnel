@@ -328,14 +328,20 @@ func TestFixedDomainRecordsKeepTheKindsApart(t *testing.T) {
 	if err := json.Unmarshal(stored, &back); err != nil || !back[1].Custom || back[0].Custom {
 		t.Fatalf("round trip: %v %v", back, err)
 	}
-	// The plan quota pays for the names no fixed purchase holds.
+	// The plan quota pays for a name only while no purchase holds it. Both
+	// names here are paid for by their unit - abc by a short one, abcd by a
+	// fixed one, in use or released - so none of them counts.
 	a.ShortDomains[1].Released = false
-	if a.planDomainCount(now) != 1 {
-		t.Fatalf("only the short name is one of the plan's: %d", a.planDomainCount(now))
+	if a.planDomainCount(now) != 0 {
+		t.Fatalf("both names are paid for by their purchases: %d", a.planDomainCount(now))
 	}
 	a.ShortDomains[1].ExpiresAt = now.Add(-time.Hour)
-	if a.planDomainCount(now) != 2 || a.shortDomainSlot("abcd", now) != -1 {
+	if a.planDomainCount(now) != 1 || a.shortDomainSlot("abcd", now) != -1 {
 		t.Fatalf("an expired fixed record covers nothing: %d", a.planDomainCount(now))
+	}
+	a.ShortDomains[0].ExpiresAt = now.Add(-time.Hour)
+	if a.planDomainCount(now) != 2 {
+		t.Fatalf("an expired short record covers nothing: %d", a.planDomainCount(now))
 	}
 }
 

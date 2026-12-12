@@ -152,13 +152,14 @@ func (a *Account) claimShortDomain(dom string, idx int) {
 }
 
 // planDomainCount is how many of the account's names the plan quota pays
-// for. A name a fixed-subdomain purchase holds is paid for by its unit,
-// so it leaves the plan's count; a short name counts as it always has.
+// for. A name a live purchase holds - a premium short one or a fixed one,
+// in use or removed and kept for its owner - is paid for by its own unit
+// and leaves the plan's count.
 func (a *Account) planDomainCount(now time.Time) int {
-	n := len(a.Domains)
-	for i := range a.ShortDomains {
-		if r := &a.ShortDomains[i]; r.Custom && r.Name != "" && r.live(now) && containsStr(a.Domains, r.Name) {
-			n--
+	n := 0
+	for _, d := range a.Domains {
+		if !a.holdsShortDomain(d, now) {
+			n++
 		}
 	}
 	return n
