@@ -212,6 +212,10 @@ subdomain (record and name).
 - `reason`: `""` | `invalid` | `reserved` | `taken`. A name longer than 3
   characters is a fixed subdomain: it used to answer `not_short` and is now
   answered like any other.
+- `taken` is a name registered on an account. `reserved` is one its buyer
+  removed while the purchase still runs: it stays theirs until the expiry.
+  There is no reserved-word list behind it - etunnel has none; `valid` is the
+  character rule alone.
 - `target`: the target that buys the name - `short-domain-N` for 1-3
   characters, `custom-domain` for 4-63.
 - `available` means free right now. It reserves nothing; bind the name with
