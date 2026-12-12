@@ -76,6 +76,7 @@ type Server struct {
 	usage      *usageLedger
 	apns       *apnsSender
 	appleIAP   appleIAPConfig
+	partner    partnerConfig // docs/partner-burrow.md; zero value = partner API off
 	appleAccts *appleAccountIndex
 	pushMu     sync.Mutex
 	pushLast   map[string]time.Time
@@ -120,6 +121,10 @@ func New(cfg Config) (*Server, error) {
 	s.appleAccts = newAppleAccountIndex()
 	s.appleAccts.rebuild(accounts.List())
 	s.appleIAP = appleIAPFromEnv()
+	s.partner = partnerFromEnv()
+	for _, p := range s.partner.Problems {
+		s.logf("partner: %s", p)
+	}
 	for _, p := range s.appleIAP.Problems {
 		s.logf("appstore: %s", p)
 	}
@@ -215,6 +220,7 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("/api/me/", s.handleAPIMe)
 	mux.HandleFunc("/api/auth/apple", s.handleAppleNativeSignIn) // iOS companion: Sign in with Apple
 	mux.HandleFunc("/api/billing/apple/verify", s.handleAppleVerify)
+	mux.HandleFunc("/api/partner/v1/", s.handlePartner) // docs/partner-burrow.md (off until PARTNER_BURROW_TOKEN is set)
 	mux.HandleFunc("/webhooks/appstore", s.handleAppStoreWebhook)
 	mux.HandleFunc("/billing/crypto/success", s.handleCryptoSuccess)
 	// Serve the brand assets (hero video, icon, logo, OG card) on the base

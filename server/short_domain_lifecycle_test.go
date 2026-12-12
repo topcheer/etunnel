@@ -247,12 +247,18 @@ func TestShortDomainRenewalWindowAndExtension(t *testing.T) {
 		t.Fatalf("a lapsed record must start its period now: %v", got.ShortDomains[0].ExpiresAt)
 	}
 
-	// Only a held short name renews.
+	// Only a name a purchase covers renews.
 	if w := apiRenew(t, s, key, http.MethodPost, "zzz"); w.Code != http.StatusNotFound {
 		t.Fatalf("unknown name: %d %s", w.Code, w.Body.String())
 	}
-	if w := apiRenew(t, s, key, http.MethodPost, "toolong"); w.Code != http.StatusBadRequest {
-		t.Fatalf("long name: %d %s", w.Code, w.Body.String())
+	// A long name is a valid request - a fixed subdomain renews the same
+	// way (TestFixedDomainLifecycle) - so one no purchase covers is not
+	// found, and a malformed one is still refused before any lookup.
+	if w := apiRenew(t, s, key, http.MethodPost, "toolong"); w.Code != http.StatusNotFound {
+		t.Fatalf("long name without a purchase: %d %s", w.Code, w.Body.String())
+	}
+	if w := apiRenew(t, s, key, http.MethodPost, "bad_name"); w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed name: %d %s", w.Code, w.Body.String())
 	}
 }
 

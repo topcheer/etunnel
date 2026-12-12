@@ -17,7 +17,9 @@ only — verify against the code before relying on any specific detail.
   `golang.org/x/time` (rate limiting). Do not add dependencies casually.
 - Product surface: free anonymous tier + paid tiers (custom subdomains,
   longer TTL, bandwidth caps), OAuth login (Google/GitHub/GitLab/Apple),
-  payments (PayPal/Stripe/NOWPayments), Telegram bot for notifications.
+  payments (PayPal/Stripe/NOWPayments), Telegram bot for notifications, and
+  sold subdomains: premium short ones (1-3 characters) and fixed ones another
+  app of this developer team sells (see below).
 
 ## Validation
 
@@ -68,6 +70,16 @@ Commands as actually used by Makefile and CI
   `resume.go` (self-signed `resumeToken`: HMAC-SHA256 over
   `sub|exp|owner|sessionExpiry|custom`, 30 min TTL, identity-bound per #292,
   used by reconnecting clients).
+- Sold subdomains (`server/short_domain.go`, `short_domain_stock.go`): a
+  premium short name (1-3 characters, finite stock) or a fixed one (4-63
+  characters, target `custom-domain`, no stock) is a record on the account -
+  one purchase, one name, 30 days; a renewal is another purchase in the last
+  5 days; a refund drops it with its name. A fixed one leaves the plan's own
+  domain quota untouched.
+- `server/partner.go` is the server-to-server API another app of this
+  developer team uses to sell those subdomains (`docs/partner-burrow.md`;
+  off until `PARTNER_BURROW_TOKEN` is set). The accounts it makes carry
+  `source`, which is what lets that partner delete them - and only them.
 - `cmd/etunnel/` — client CLI (`etunnel -server ... 3000`).
 - `cmd/etunneld/` — server daemon entrypoint.
 - `sdks/` — 21 SDK directories: 19 language ports (Node, TS, Deno, Python,

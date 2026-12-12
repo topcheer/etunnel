@@ -63,6 +63,11 @@ type Account struct {
 	Provider string `json:"provider,omitempty"` // google | gitlab | apple
 	Subject  string `json:"subject,omitempty"`  // provider-stable user id
 	Name     string `json:"name,omitempty"`     // display name
+	// Source names the app that created the account through the partner API
+	// (partner.go); empty for every account made here (web, etunnel app,
+	// admin). A partner may ask for its own accounts to be deleted - never
+	// an account that carries etunnel-native data.
+	Source string `json:"source,omitempty"`
 	// Custom subdomains the account owns (paid tiers, count-limited by tier).
 	Domains []string `json:"domains,omitempty"`
 	// ExpiresAt is when the paid subscription lapses; zero means no expiry

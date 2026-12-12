@@ -197,6 +197,9 @@ CREATE TABLE IF NOT EXISTS accounts (
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notifications JSONB NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS paid_short JSONB`,
 		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS short_domains JSONB NOT NULL DEFAULT '[]'`,
+		// partner.go: the app that created the account. A default of '' keeps
+		// every existing row "made in etunnel".
+		`ALTER TABLE accounts ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.pool.Exec(ctx, col); err != nil {
 			return err
@@ -257,7 +260,7 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 	if s.queryExec != nil {
 		return s.queryExec(ctx)
 	}
-	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb), COALESCE(short_domains, '[]'::jsonb) FROM accounts ORDER BY created`)
+	rows, err := s.pool.Query(ctx, `SELECT api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, COALESCE(passkeys, '[]'), COALESCE(appstore, 'null'::jsonb), COALESCE(devices, '[]'), COALESCE(notifications, '[]'), COALESCE(paid_short, 'null'::jsonb), COALESCE(short_domains, '[]'::jsonb), COALESCE(source, '') FROM accounts ORDER BY created`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -268,7 +271,7 @@ func (s *pgAccountStore) queryAccounts(ctx context.Context) (map[string]*Account
 		a := &Account{Domains: []string{}}
 		var exp, lap *time.Time
 		var pkJSON, asJSON, devJSON, notifJSON, psJSON, sdJSON []byte
-		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON, &sdJSON); err != nil {
+		if err := rows.Scan(&a.APIKey, &a.Email, &a.Tier, &a.Created, &a.Provider, &a.Subject, &a.Name, &a.Domains, &exp, &lap, &pkJSON, &asJSON, &devJSON, &notifJSON, &psJSON, &sdJSON, &a.Source); err != nil {
 			return nil, nil, err
 		}
 		if exp != nil {
@@ -398,16 +401,17 @@ func (s *pgAccountStore) upsert(ctx context.Context, a *Account) error {
 	}
 	shortDomains := jsonOrEmpty(a.ShortDomains, "[]")
 	_, err = s.pool.Exec(ctx, `
-INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications, paid_short, short_domains)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+INSERT INTO accounts (api_key, email, tier, created, provider, subject, name, domains, expires_at, lapsed_at, passkeys, appstore, devices, notifications, paid_short, short_domains, source)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 ON CONFLICT (api_key) DO UPDATE SET
   email=EXCLUDED.email, tier=EXCLUDED.tier, provider=EXCLUDED.provider,
   subject=EXCLUDED.subject, name=EXCLUDED.name, domains=EXCLUDED.domains,
   expires_at=EXCLUDED.expires_at, lapsed_at=EXCLUDED.lapsed_at,
   passkeys=EXCLUDED.passkeys, appstore=EXCLUDED.appstore,
   devices=EXCLUDED.devices, notifications=EXCLUDED.notifications,
-  paid_short=EXCLUDED.paid_short, short_domains=EXCLUDED.short_domains`,
-		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs, paidShort, shortDomains)
+  paid_short=EXCLUDED.paid_short, short_domains=EXCLUDED.short_domains,
+  source=EXCLUDED.source`,
+		a.APIKey, a.Email, a.Tier, a.Created, a.Provider, a.Subject, a.Name, a.Domains, exp, lap, pk, appstore, dev, notifs, paidShort, shortDomains, a.Source)
 	return err
 }
 

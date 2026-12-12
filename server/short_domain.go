@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -11,6 +12,11 @@ import (
 // A short name is sold as a unit that is bound to ONE name until it
 // expires. ShortDomain is that unit's record on the account: the name
 // registered under it, the expiry, the purchases that paid for it.
+//
+// A fixed subdomain (4-63 characters, the partner target custom-domain in
+// docs/partner-burrow.md) is sold the same way - one purchase, one name, one
+// period - except that it has no stock: long names are not scarce. Its
+// record is a ShortDomain with Custom set and Len 0.
 //
 //	purchase -> a record with no name yet (a paid reservation of one name of
 //	            that length; the stock counts it as taken)
@@ -42,6 +48,19 @@ const (
 	shortDomainRenewIntentWeb = 48 * time.Hour
 )
 
+// Name lengths of the two sold kinds, and the product targets that stand for
+// them. A sold subdomain is a unit (short-domain-N or custom-domain), never a
+// plan: isDomainTarget is what routes a purchase to the unit path.
+const (
+	customDomainTarget = "custom-domain"
+	customDomainMinLen = 4
+	maxSubdomainLen    = 63
+)
+
+func isDomainTarget(target string) bool {
+	return strings.HasPrefix(target, "short-domain-") || target == customDomainTarget
+}
+
 var (
 	// errShortDomainUnknown: the account holds no live record for a name.
 	errShortDomainUnknown = errors.New("etunnel: short subdomain not found")
@@ -53,7 +72,10 @@ var (
 // characters): the record that binds a name to the purchase that paid for
 // it, until ExpiresAt.
 type ShortDomain struct {
-	Len       int       `json:"len"`
+	Len int `json:"len"`
+	// Custom marks a fixed-subdomain unit (target custom-domain): it covers
+	// ONE name of 4-63 characters, any length. Len is 0 on such a record.
+	Custom    bool      `json:"custom,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt"`
 	// Name is the subdomain registered under this purchase; empty until the
 	// buyer picks one. One purchase covers exactly ONE name of Len
@@ -92,21 +114,28 @@ func (a *Account) cloneShortDomains() []ShortDomain {
 
 // shortDomainSlot is the record a registration of dom may use now: the
 // released record that keeps this very name for its owner (a restore), or
-// an unpicked record of that length. -1 when there is none.
+// an unpicked record that covers the name - one of that length for a short
+// name, any of 4-63 characters for a fixed one. -1 when there is none.
 func (a *Account) shortDomainSlot(dom string, now time.Time) int {
 	n := len(dom)
-	if n < 1 || n > 3 {
+	if n < 1 || n > maxSubdomainLen {
 		return -1
+	}
+	// covers: which records may take this name. A short record is for one
+	// length; a fixed one (Len 0) for any name that is not short.
+	covers := func(r *ShortDomain) bool { return r.Len == n }
+	if n >= customDomainMinLen {
+		covers = func(r *ShortDomain) bool { return r.Custom }
 	}
 	for i := range a.ShortDomains {
 		r := &a.ShortDomains[i]
-		if r.Name == dom && r.Released && now.Before(r.ExpiresAt) {
+		if covers(r) && r.Name == dom && r.Released && now.Before(r.ExpiresAt) {
 			return i
 		}
 	}
 	for i := range a.ShortDomains {
 		r := &a.ShortDomains[i]
-		if r.Len == n && r.Name == "" && !r.Released && now.Before(r.ExpiresAt) {
+		if covers(r) && r.Name == "" && !r.Released && now.Before(r.ExpiresAt) {
 			return i
 		}
 	}
@@ -120,6 +149,19 @@ func (a *Account) claimShortDomain(dom string, idx int) {
 	recs[idx].Name = dom
 	recs[idx].Released = false
 	a.ShortDomains = recs
+}
+
+// planDomainCount is how many of the account's names the plan quota pays
+// for. A name a fixed-subdomain purchase holds is paid for by its unit,
+// so it leaves the plan's count; a short name counts as it always has.
+func (a *Account) planDomainCount(now time.Time) int {
+	n := len(a.Domains)
+	for i := range a.ShortDomains {
+		if r := &a.ShortDomains[i]; r.Custom && r.Name != "" && r.live(now) && containsStr(a.Domains, r.Name) {
+			n--
+		}
+	}
+	return n
 }
 
 // mayUseShortDomain reports whether the account may register the premium
@@ -234,46 +276,72 @@ const (
 // unit, which needs a free name of that length (remaining).
 func (a *Account) grantShortDomain(n int, receipt string, now time.Time, remaining int) (shortGrant, time.Time) {
 	for i := range a.ShortDomains {
-		r := &a.ShortDomains[i]
-		if r.Len != n || !r.RenewUntil.After(now) {
-			continue
+		if r := &a.ShortDomains[i]; r.Len == n && !r.Custom && r.RenewUntil.After(now) {
+			return shortGrantRenewal, a.extendShortDomain(i, receipt, now)
 		}
-		recs := a.cloneShortDomains()
-		dst := &recs[i]
-		// Counted from the old expiry, so renewing early in the window
-		// loses no days; a record that expired while the payment was on
-		// its way starts its period now.
-		base := dst.ExpiresAt
-		if !base.After(now) {
-			base = now
-		}
-		dst.ExpiresAt = base.Add(subscriptionPeriod)
-		dst.RenewUntil = time.Time{}
-		if receipt != "" {
-			dst.Receipts = append(dst.Receipts, receipt)
-			if len(dst.Receipts) > maxShortDomainReceipts {
-				dst.Receipts = dst.Receipts[len(dst.Receipts)-maxShortDomainReceipts:]
-			}
-		}
-		// A renewal keeps the name: a released one goes back in use.
-		if dst.Released {
-			dst.Released = false
-			if dst.Name != "" && !containsStr(a.Domains, dst.Name) {
-				a.Domains = append(a.Domains, dst.Name)
-			}
-		}
-		a.ShortDomains = recs
-		return shortGrantRenewal, dst.ExpiresAt
 	}
 	if remaining <= 0 {
 		return shortGrantSoldOut, time.Time{}
 	}
-	rec := ShortDomain{Len: n, ExpiresAt: now.Add(subscriptionPeriod)}
-	if receipt != "" {
-		rec.Receipts = []string{receipt}
+	expires := now.Add(subscriptionPeriod)
+	a.ShortDomains = append(a.cloneShortDomains(), ShortDomain{
+		Len: n, ExpiresAt: expires, Receipts: receiptList(receipt),
+	})
+	return shortGrantUnit, expires
+}
+
+// grantCustomDomain applies a paid purchase of a fixed subdomain (target
+// custom-domain). The rule of grantShortDomain without the stock: names of
+// 4-63 characters are never sold out.
+func (a *Account) grantCustomDomain(receipt string, now time.Time) (shortGrant, time.Time) {
+	for i := range a.ShortDomains {
+		if r := &a.ShortDomains[i]; r.Custom && r.RenewUntil.After(now) {
+			return shortGrantRenewal, a.extendShortDomain(i, receipt, now)
+		}
 	}
-	a.ShortDomains = append(a.cloneShortDomains(), rec)
-	return shortGrantUnit, rec.ExpiresAt
+	expires := now.Add(subscriptionPeriod)
+	a.ShortDomains = append(a.cloneShortDomains(), ShortDomain{
+		Custom: true, ExpiresAt: expires, Receipts: receiptList(receipt),
+	})
+	return shortGrantUnit, expires
+}
+
+// receiptList is the receipt list of a new record: none for a record that
+// was not paid through a receipt the server knows.
+func receiptList(receipt string) []string {
+	if receipt == "" {
+		return nil
+	}
+	return []string{receipt}
+}
+
+// extendShortDomain renews the record at i by one period, counted from the
+// old expiry: renewing early in the window loses no days, and a record that
+// expired while the payment was on its way starts its period now. A
+// released record goes back in use: its name returns to the account.
+func (a *Account) extendShortDomain(i int, receipt string, now time.Time) time.Time {
+	recs := a.cloneShortDomains()
+	dst := &recs[i]
+	base := dst.ExpiresAt
+	if !base.After(now) {
+		base = now
+	}
+	dst.ExpiresAt = base.Add(subscriptionPeriod)
+	dst.RenewUntil = time.Time{}
+	if receipt != "" {
+		dst.Receipts = append(dst.Receipts, receipt)
+		if len(dst.Receipts) > maxShortDomainReceipts {
+			dst.Receipts = dst.Receipts[len(dst.Receipts)-maxShortDomainReceipts:]
+		}
+	}
+	if dst.Released {
+		dst.Released = false
+		if dst.Name != "" && !containsStr(a.Domains, dst.Name) {
+			a.Domains = append(a.Domains, dst.Name)
+		}
+	}
+	a.ShortDomains = recs
+	return dst.ExpiresAt
 }
 
 // hasLiveShortDomain reports whether any record still binds a name or unit.
@@ -320,7 +388,9 @@ func (a *Account) legacyShortDomain() *ShortDomain {
 	var picked *ShortDomain
 	for i := range a.ShortDomains {
 		r := &a.ShortDomains[i]
-		if r.Released || !now.Before(r.ExpiresAt) {
+		// The legacy field is 1-3 characters long; a fixed-subdomain record
+		// would not survive a rollback through it.
+		if r.Custom || r.Released || !now.Before(r.ExpiresAt) {
 			continue
 		}
 		if r.Name == "" {
@@ -353,11 +423,43 @@ type shortDomainView struct {
 	Renewing bool `json:"renewing,omitempty"`
 }
 
-// shortDomainViews lists the account's live records, soonest expiry first.
+// shortDomainViews lists the account's live short records (1-3 characters),
+// soonest expiry first. Fixed-subdomain records are customDomainViews: the
+// etunnel app and the portal only know the short kind.
 func shortDomainViews(acct Account, now time.Time) []shortDomainView {
+	return recordViews(acct, now, false)
+}
+
+// customDomainView is one fixed-subdomain record for /api/me's
+// `customDomains`: the state of shortDomainView without the length (an
+// unpicked unit has no length, a picked one is just its name).
+type customDomainView struct {
+	Name           string    `json:"name,omitempty"`
+	ExpiresAt      time.Time `json:"expiresAt"`
+	Released       bool      `json:"released,omitempty"`
+	Renewable      bool      `json:"renewable,omitempty"`
+	RenewalOpensAt time.Time `json:"renewalOpensAt,omitzero"`
+	Renewing       bool      `json:"renewing,omitempty"`
+}
+
+func customDomainViews(acct Account, now time.Time) []customDomainView {
+	in := recordViews(acct, now, true)
+	out := make([]customDomainView, 0, len(in))
+	for _, v := range in {
+		out = append(out, customDomainView{
+			Name: v.Name, ExpiresAt: v.ExpiresAt, Released: v.Released,
+			Renewable: v.Renewable, RenewalOpensAt: v.RenewalOpensAt, Renewing: v.Renewing,
+		})
+	}
+	return out
+}
+
+// recordViews lists the account's live records of one kind, soonest expiry
+// first: the fixed-subdomain ones when custom is set, the short ones else.
+func recordViews(acct Account, now time.Time, custom bool) []shortDomainView {
 	out := make([]shortDomainView, 0, len(acct.ShortDomains))
 	for _, r := range acct.ShortDomains {
-		if !r.live(now) {
+		if r.Custom != custom || !r.live(now) {
 			continue
 		}
 		v := shortDomainView{Len: r.Len, Name: r.Name, ExpiresAt: r.ExpiresAt, Released: r.Released, Renewing: r.RenewUntil.After(now)}
@@ -368,15 +470,15 @@ func shortDomainViews(acct Account, now time.Time) []shortDomainView {
 		}
 		out = append(out, v)
 	}
-	// sort.Slice by ExpiresAt
 	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt.Before(out[j].ExpiresAt) })
 	return out
 }
 
 // reapExpiredShortDomains drops the records past their expiry (and past a
 // renewal that was never paid) together with the names they covered. Only
-// a record's own name goes: longer custom domains belong to the tier quota,
-// and a short name without a record has no expiry to enforce.
+// a record's own name goes - short or fixed: both are held by the record.
+// A 4-63 character name the plan quota covers stays: it has no record and
+// no expiry to enforce.
 func (s *Server) reapExpiredShortDomains(now time.Time) {
 	for _, a := range s.accounts.List() {
 		if !a.hasLiveShortDomain(now) && len(a.ShortDomains) == 0 {
@@ -423,8 +525,8 @@ func (s *Server) reapExpiredShortDomains(now time.Time) {
 
 // revokeShortDomainEntitlement drops the record a refunded purchase paid
 // for, with its name. An empty receipt matches every record of the account
-// (a refund whose order the caller does not know). Names >3 chars stay -
-// they belong to the tier quota.
+// (a refund whose order the caller does not know). Only names a record holds
+// go: a name the plan quota covers has no record and is not refunded.
 func (s *Server) revokeShortDomainEntitlement(email, receipt string) {
 	found, _ := s.accounts.mutate(email, func(a *Account) {
 		kept := make([]ShortDomain, 0, len(a.ShortDomains))

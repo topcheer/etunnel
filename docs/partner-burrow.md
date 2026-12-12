@@ -1,7 +1,10 @@
-# Burrow <-> etunnel: partner integration for short domains
+# Burrow <-> etunnel: partner integration for sold subdomains
 
-Status: v1 contract (2026-12-12). etunnel implements it in `server/partner*.go`;
-Burrow implements its own side (IAP products, UI, backend forwarding).
+Status: v1 contract (2026-12-12), amended the same day for fixed subdomains
+(the `custom-domain` target): no request or response shape changed - one
+target and the rules under "Fixed subdomains" were added. etunnel implements
+it in `server/partner*.go`; Burrow implements its own side (IAP products, UI,
+backend forwarding).
 Any change to a request/response shape below is a v2 and must be agreed by both.
 
 ## Decisions
@@ -12,7 +15,10 @@ Any change to a request/response shape below is a v2 and must be agreed by both.
   revokes the unit at once (`server/short_domain.go`).
 - Burrow sells the purchase as its own in-app purchase, in Burrow's App Store
   Connect record, at a price Burrow chooses. etunnel maps each Burrow product to
-  one of its `short-domain-1/2/3` targets.
+  one of its targets: `short-domain-1/2/3`, or `custom-domain`.
+- Burrow also sells **fixed subdomains** - a name of 4-63 characters, at a lower
+  price - as the `custom-domain` target: the same lifecycle, without a stock
+  (see "Fixed subdomains" below).
 - Identity: etunnel matches an account by `(provider, subject)` first and only
   then by email (`oauthFindOrCreate` in `server/auth.go`, the path Sign in with
   Apple already uses). The same Apple ID is therefore the same etunnel account in
@@ -43,9 +49,38 @@ etunnel configuration (owner side, `server/partner.go`):
 | `PARTNER_BURROW_BUNDLE_ID` | bundle id of Burrow's iOS app | `dev.burrow.Burrow` |
 | `PARTNER_BURROW_PRODUCTS` | `product:target;product:target` | - |
 
-Targets are `short-domain-1`, `short-domain-2`, `short-domain-3`. Apple root
+Targets are `short-domain-1`, `short-domain-2`, `short-domain-3` and
+`custom-domain`. A target that is not one of them is refused at startup and
+logged. Apple root
 certificates, the App Store Server API cross-check key and the sandbox allow list
 (`APPLE_IAP_SANDBOX_EMAILS`) are shared with etunnel's own in-app purchases.
+
+## Fixed subdomains (`custom-domain`)
+
+A fixed subdomain is sold exactly like a premium short one, with two
+differences: the name is 4-63 characters long, and it is never sold out.
+
+| | short (`short-domain-N`) | fixed (`custom-domain`) |
+|---|---|---|
+| name | exactly N characters, 1-3 | 4-63 characters |
+| one purchase | one name, 30 days | one name, 30 days |
+| renewal | last 5 days, +30 days from the old expiry | same |
+| refund / expiry | unit and name released at once / at the expiry | same |
+| stock | finite per length (`409 short_domain_sold_out`) | none: always available |
+| per account | one name per purchase bought | one name per purchase bought |
+
+- Both kinds can be held at the same time; there is no other limit than what
+  was bought.
+- A fixed subdomain is **not** one of the plan's own custom domains: buying one
+  leaves the plan quota as it was (a free account still has its own name to
+  add), and the plan quota never pays for a bought one.
+- What a purchase does not change is the plan's limit on custom-subdomain
+  tunnels that are **online at the same time** (default plans: free and
+  Starter 1, Pro 5).
+  A user who owns a short and a fixed name connects with one of them at a time.
+- Inside etunnel itself (its app and website) a 4-63 character name within the
+  plan quota is free, as before. What Burrow sells is a unit that stands on its
+  own for 30 days.
 
 ## Endpoints
 
@@ -53,8 +88,9 @@ Base URL is etunnel's public base URL (`https://t.etun.uk` in production).
 
 ### 1. `POST /api/partner/v1/accounts` - find or create the account
 
-Call it when the user enters the short-domain feature, and always before a
-purchase is verified (Burrow links accounts lazily, for data minimisation:
+Call it when the user enters the subdomain feature (short or fixed), and
+always before a purchase is verified (Burrow links accounts lazily, for data
+minimisation:
 someone who only uses other Burrow features is never sent to etunnel). The
 call is idempotent.
 
@@ -82,7 +118,8 @@ Response `200`:
 
 - `created` is `true` on the first call for this subject.
 - `source` is `burrow` for accounts created here. An account that already
-  existed (etunnel app, web) keeps its own origin and `created` is `false`.
+  existed (etunnel app, web) keeps its own origin, `created` is `false` and the
+  field is absent.
 - `apiKey` is the account's etunnel API key: the tunnel's token and the
   `Authorization: Bearer` for the "using the purchase" endpoints below.
 - `appAccountToken` is the stable UUID to pass as StoreKit `appAccountToken` on
@@ -122,10 +159,14 @@ Response `200`:
 
 - The transaction is verified against Apple's roots, cross-checked with the App
   Store Server API and must be for Burrow's bundle and a mapped product.
+- `entitlement` is the target the purchase applied: `short-domain-N` or
+  `custom-domain`. `expiresAt` is the record's expiry (absent when the
+  transaction had been applied before).
 - `400`: bad signature, unknown product, or a transaction for another app.
 - `403`: a sandbox transaction for an account that is not on the sandbox list.
 - `409` `{ "code": "short_domain_sold_out" }`: every name of that length is
-  taken. The purchase is NOT consumed: keep the StoreKit transaction unfinished
+  taken (short targets only - a fixed subdomain is never sold out). The
+  purchase is NOT consumed: keep the StoreKit transaction unfinished
   and retry (etunnel then applies it as soon as a name is released).
 - `502`: the App Store cross-check is unavailable; keep the transaction
   unfinished and retry.
@@ -136,8 +177,8 @@ Response `200`:
 
 Burrow's App Store Server Notifications URL stays on Burrow's backend. Burrow
 forwards the notifications whose transaction's product is one of its mapped
-short-domain products (notifications for Burrow's other products are not
-forwarded):
+subdomain products, short or fixed (notifications for Burrow's other products
+are not forwarded):
 
 ```json
 { "subject": "<Apple user id of the buyer, if known>",
@@ -145,7 +186,8 @@ forwarded):
 ```
 
 Response `200` `{ "ok": true, "handled": false }`, or `{ "ok": true,
-"handled": true, "status": "revoked" }` when a refund revoked a short-domain unit.
+"handled": true, "status": "revoked" }` when a refund revoked a purchased
+subdomain (record and name).
 
 - etunnel verifies the JWS with Apple's roots and requires Burrow's bundle id.
 - The account is resolved by `subject`, else by the transaction's
@@ -157,16 +199,25 @@ Response `200` `{ "ok": true, "handled": false }`, or `{ "ok": true,
 
 ```json
 { "name": "foo", "len": 3, "valid": true, "available": true, "reason": "",
+  "target": "short-domain-3",
   "stock": { "total": 47952, "taken": 120, "remaining": 47832, "soldOut": false } }
 ```
 
-- `valid`: `a-z`, `0-9`, `-`, no leading or trailing hyphen.
-- `reason`: `""` | `invalid` | `not_short` | `reserved` | `taken`. `not_short`
-  means longer than 3 characters: Burrow sells only 1-3 character names.
+```json
+{ "name": "my-app", "len": 6, "valid": true, "available": true, "reason": "",
+  "target": "custom-domain" }
+```
+
+- `valid`: 1-63 characters of `a-z`, `0-9`, `-`, no leading or trailing hyphen.
+- `reason`: `""` | `invalid` | `reserved` | `taken`. A name longer than 3
+  characters is a fixed subdomain: it used to answer `not_short` and is now
+  answered like any other.
+- `target`: the target that buys the name - `short-domain-N` for 1-3
+  characters, `custom-domain` for 4-63.
 - `available` means free right now. It reserves nothing; bind the name with
   `POST /api/me/domain` after the purchase.
 - `stock` is the inventory of the name's length (when the name is 1-3
-  characters), otherwise omitted.
+  characters), otherwise omitted: a fixed subdomain has none.
 
 ### 7. `GET /api/partner/v1/domains/stock`
 
@@ -184,18 +235,23 @@ Response `200` `{ "ok": true, "handled": false }`, or `{ "ok": true,
 
 Deterministic candidates derived from the seed (and from common syllables when
 the seed is too short), all valid and available at call time. `len` is optional
-(`1`, `2` or `3`; default `3`), `count` defaults to 12 (max 50). Nothing is
-reserved; Burrow can also generate its own candidates and check each with
-endpoint 6.
+(`1` to `20`; default `3`), `count` defaults to 12 (max 50), `seed` is at most
+100 characters. Beyond what it returns, names are typed by the user, not
+generated: Burrow can generate its own candidates and check each with
+endpoint 6. Nothing is reserved.
 
 ## Using the purchase (existing etunnel endpoints, `Authorization: Bearer <apiKey>`)
 
 | call | purpose |
 |---|---|
-| `POST /api/me/domain` `{"domain":"foo"}` | bind an unpicked unit to a name |
+| `POST /api/me/domain` `{"domain":"foo"}` | bind an unpicked unit (short or fixed) to a name |
 | `DELETE /api/me/domain` | remove the name (kept reserved for its owner until expiry) |
-| `POST /api/me/domain/renew` | arm a renewal in the renewal window |
-| `GET /api/me` | `shortDomainRecords` (length, name, expiry, state) and the stock |
+| `POST /api/me/domain/renew` `{"domain":"foo"}` | arm a renewal in the renewal window (`409` before it opens) |
+| `GET /api/me` | `shortDomains` (1-3 characters) and `customDomains` (4-63): name, expiry, state |
+
+- An unpicked unit has no `name` yet. A fixed one is listed under
+  `customDomains` only: `shortDomains` never carries a name longer than 3
+  characters.
 
 - Tunnel: etunnel Swift SDK `connect(token: apiKey, subdomain: "foo")`.
 - A name serves one live tunnel at a time; a second tunnel asking for the same
@@ -208,16 +264,20 @@ endpoint 6.
 1. The user opens the short-domain feature -> `POST /api/partner/v1/accounts`;
    keep `apiKey` and `appAccountToken`. Repeat the call whenever the key is
    needed again.
-2. Show availability (`availability`, `stock`, `suggest`) before the paywall.
+2. Show availability (`availability`, `stock`, `suggest`) before the paywall;
+  `availability.target` says which product buys the typed name.
 3. Buy Burrow's product with `.appAccountToken(appAccountToken)`.
 4. `POST /api/partner/v1/apple/verify`; finish the StoreKit transaction after a
    `200` only. On `409`/`502` keep it unfinished and retry.
 5. `POST /api/me/domain` to bind the chosen name, then
    `connect(token: apiKey, subdomain: name)`.
-6. Renewal is one more purchase of the same product inside the renewal window.
-7. Forward the App Store Server Notifications for Burrow's short-domain products
-   to endpoint 5. Answer Apple with a non-2xx when a forwarding fails, so Apple
-   retries; both sides are idempotent.
+6. Renewal, in this order: `POST /api/me/domain/renew` (inside the window - the
+   last 5 days), then one more purchase of the product. The purchase extends the
+   armed record by 30 days from its old expiry. A purchase with nothing armed is
+   a new unpicked unit, never a renewal.
+7. Forward the App Store Server Notifications for Burrow's subdomain products
+   (short and fixed) to endpoint 5. Answer Apple with a non-2xx when a
+   forwarding fails, so Apple retries; both sides are idempotent.
 8. Account deletion in Burrow -> `DELETE /api/partner/v1/accounts/apple/{subject}`;
    on `409` unlink locally only.
 
@@ -227,6 +287,9 @@ endpoint 6.
   `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT ''`.
   It must round-trip through the Postgres poll, otherwise a Burrow-origin account
   loses its origin within seconds.
-- Set `PARTNER_BURROW_TOKEN` (32+ random bytes) and `PARTNER_BURROW_PRODUCTS`;
+- Set `PARTNER_BURROW_TOKEN` (32+ random bytes) and `PARTNER_BURROW_PRODUCTS`,
+  one entry per Burrow product, for example
+  `dev.burrow.domain.1:short-domain-1;dev.burrow.domain.2:short-domain-2;dev.burrow.domain.3:short-domain-3;dev.burrow.domain.fixed:custom-domain`;
   add the Burrow sandbox testers to `APPLE_IAP_SANDBOX_EMAILS`.
-- The etunnel app needs no change.
+- The etunnel app needs no change. Its lists and the web portal show 1-3
+  character purchases only; a fixed subdomain is bought and managed in Burrow.

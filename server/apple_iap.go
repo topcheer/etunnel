@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -152,7 +151,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		// ONE_TIME_CHARGE is what Apple sends for a consumable (the short-domain
 		// products); it was unhandled, so a purchase only ever landed through the
 		// app's /verify call and a webhook-only delivery was dropped on the floor.
-		if strings.HasPrefix(target, "short-domain-") {
+		if isDomainTarget(target) {
 			_, err := s.applyAppleConsumable(email, target, tx)
 			return err
 		}
@@ -184,7 +183,7 @@ func (s *Server) applyAppleNotification(n appleNotification) error {
 		s.expireAppleSubscription(email, tx)
 		return nil
 	case "REFUND", "REVOKE":
-		if strings.HasPrefix(target, "short-domain-") {
+		if isDomainTarget(target) {
 			s.revokeShortDomainEntitlement(email, tx.TransactionID)
 			s.notifyUserAsync(email, "billing", "Purchase refunded", "Your short subdomain entitlement was refunded and released.", nil)
 		} else {
@@ -288,9 +287,9 @@ func (s *Server) applyAppleSubscription(email, tier string, tx appleTransaction,
 	return false, nil
 }
 
-// applyAppleConsumable applies a one-shot consumable (short subdomain
-// entitlement: one name of the product's length) at most once per
-// transactionId.
+// applyAppleConsumable applies a one-shot consumable (a sold subdomain unit:
+// short-domain-N for one name of that length, custom-domain for one name of
+// 4-63 characters) at most once per transactionId.
 //
 // The consumed check, the stock check, the grant and the marker are ONE
 // critical section. Apple's ONE_TIME_CHARGE webhook and the app's /verify
@@ -310,14 +309,18 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 	if tx.RevocationDate != 0 {
 		return time.Time{}, nil
 	}
-	n := shortDomainLen(product)
-	if n == 0 {
-		return time.Time{}, fmt.Errorf("invalid short-domain product %q", product)
+	// n is the length a short product buys; 0 is the custom-domain target,
+	// which is never sold out and so never leaves a purchase unconsumed.
+	n := 0
+	if product != customDomainTarget {
+		if n = shortDomainLen(product); n == 0 {
+			return time.Time{}, fmt.Errorf("invalid short-domain product %q", product)
+		}
 	}
 	already, soldOut := false, false
 	grant, expires := shortGrantNone, time.Time{}
 	now := time.Now()
-	found, err := s.accounts.MutateShortStock(email, n, func(a *Account, remaining int) bool {
+	found, err := s.accounts.MutateShortStock(email, max(n, 1), func(a *Account, remaining int) bool {
 		l := appleLink(a)
 		if sliceContains(l.Consumed, tx.TransactionID) {
 			already = true
@@ -325,7 +328,11 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 		}
 		// A renewal the owner started extends its record and takes no new
 		// unit; any other purchase is a new unit, which needs a free name.
-		grant, expires = a.grantShortDomain(n, tx.TransactionID, now, remaining)
+		if n == 0 {
+			grant, expires = a.grantCustomDomain(tx.TransactionID, now)
+		} else {
+			grant, expires = a.grantShortDomain(n, tx.TransactionID, now, remaining)
+		}
 		if grant == shortGrantSoldOut {
 			soldOut = true
 			return false
@@ -350,13 +357,17 @@ func (s *Server) applyAppleConsumable(email, product string, tx appleTransaction
 	case soldOut:
 		return time.Time{}, fmt.Errorf("%w: tx %s (%d characters) for %s", errShortDomainSoldOut, tx.TransactionID, n, email)
 	}
+	kind := fmt.Sprintf("%d-character subdomain", n)
+	if n == 0 {
+		kind = "fixed subdomain"
+	}
 	if grant == shortGrantRenewal {
-		s.logf("billing: apple %s renewed the %d-character subdomain of %s (tx %s) until %s", email, n, product, tx.TransactionID, expires.Format(time.RFC3339))
-		s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %d-character subdomain is renewed until %s.", n, expires.Format("Jan 2, 2006")), nil)
+		s.logf("billing: apple %s renewed the %s of %s (tx %s) until %s", email, kind, product, tx.TransactionID, expires.Format(time.RFC3339))
+		s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %s is renewed until %s.", kind, expires.Format("Jan 2, 2006")), nil)
 		return expires, nil
 	}
 	s.logf("billing: apple %s redeemed %s (tx %s)", email, product, tx.TransactionID)
-	s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %d-character subdomain purchase is active. Pick the name under Tunnels.", n), nil)
+	s.notifyUserAsync(email, "subscription", "Purchase complete", fmt.Sprintf("Your %s purchase is active. Pick the name under Tunnels.", kind), nil)
 	return expires, nil
 }
 
@@ -580,53 +591,60 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid signed transaction"})
 		return
 	}
-	if tx.BundleID != s.appleIAP.BundleID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "transaction is for another app"})
-		return
+	status, body := s.applyAppleTransaction(acct.Email, tx, s.appleIAP.BundleID, s.appleIAP.Products)
+	writeJSON(w, status, body)
+}
+
+// applyAppleTransaction applies a transaction that decoded and verified
+// against Apple's roots to one account, and answers the status and body to
+// return. It is the whole of the companion app's /api/billing/apple/verify
+// after authentication, and the partner endpoint (partner.go) runs the
+// same steps for a purchase made in another app of this developer team:
+// bundleID is the bundle the transaction must carry and products that
+// app's product map. One code path, so a sold-out purchase, a replay or a
+// refund behaves the same wherever the purchase was made.
+func (s *Server) applyAppleTransaction(email string, tx appleTransaction, bundleID string, products map[string]string) (int, map[string]any) {
+	if tx.BundleID != bundleID {
+		return http.StatusBadRequest, map[string]any{"error": "transaction is for another app"}
 	}
-	target, known := s.appleIAP.Products[tx.ProductID]
+	target, known := products[tx.ProductID]
 	if !known {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown product " + tx.ProductID})
-		return
+		return http.StatusBadRequest, map[string]any{"error": "unknown product " + tx.ProductID}
 	}
-	if tx.Environment == "Sandbox" && !s.appleIAP.sandboxAllowed(acct.Email) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "sandbox purchases are not accepted for this account"})
-		return
+	if tx.Environment == "Sandbox" && !s.appleIAP.sandboxAllowed(email) {
+		return http.StatusForbidden, map[string]any{"error": "sandbox purchases are not accepted for this account"}
 	}
-	if err := s.appleServerCrossCheck(&tx); err != nil {
-		s.logf("appstore: server cross-check failed for %s: %v", acct.Email, err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "App Store verification unavailable, try again"})
-		return
+	if err := s.appleServerCrossCheckFor(&tx, bundleID); err != nil {
+		s.logf("appstore: server cross-check failed for %s: %v", email, err)
+		return http.StatusBadGateway, map[string]any{"error": "App Store verification unavailable, try again"}
 	}
-	s.appleAccts.link(acct.Email, tx.AppAccountToken, tx.OriginalTransactionID)
+	s.appleAccts.link(email, tx.AppAccountToken, tx.OriginalTransactionID)
 	if tx.AppAccountToken != "" {
-		s.accounts.Mutate(acct.Email, func(a *Account) { appleLink(a).AppAccountToken = tx.AppAccountToken })
+		s.accounts.Mutate(email, func(a *Account) { appleLink(a).AppAccountToken = tx.AppAccountToken })
 	}
 	resp := map[string]any{"ok": true, "productId": tx.ProductID, "productType": tx.ProductType, "environment": tx.Environment}
 	switch {
 	case tx.RevocationDate != 0:
-		if strings.HasPrefix(target, "short-domain-") {
-			s.revokeShortDomainEntitlement(acct.Email, tx.TransactionID)
+		if isDomainTarget(target) {
+			s.revokeShortDomainEntitlement(email, tx.TransactionID)
 		} else {
-			s.refundApple(acct.Email, tx)
+			s.refundApple(email, tx)
 		}
 		resp["status"] = "revoked"
-	case strings.HasPrefix(target, "short-domain-"):
-		expires, err := s.applyAppleConsumable(acct.Email, target, tx)
+	case isDomainTarget(target):
+		expires, err := s.applyAppleConsumable(email, target, tx)
 		if err != nil {
 			if errors.Is(err, errShortDomainSoldOut) {
 				// Not consumed: the app keeps the transaction unfinished and the
 				// next sync re-sends it, so it lands once a name is released.
-				s.logf("appstore: sold out for %s: %v", acct.Email, err)
-				writeJSON(w, http.StatusConflict, map[string]string{
+				s.logf("appstore: sold out for %s: %v", email, err)
+				return http.StatusConflict, map[string]any{
 					"error": "sold out: every subdomain of this length is taken. Your purchase is kept and applied as soon as a name is released.",
 					"code":  "short_domain_sold_out",
-				})
-				return
+				}
 			}
-			s.logf("appstore: consumable for %s: %v", acct.Email, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not apply purchase"})
-			return
+			s.logf("appstore: consumable for %s: %v", email, err)
+			return http.StatusInternalServerError, map[string]any{"error": "could not apply purchase"}
 		}
 		resp["status"], resp["entitlement"] = "active", target
 		// The record's expiry: after a renewal the app shows the new date.
@@ -636,27 +654,26 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 	case tx.ExpiresDate != 0 && appleTime(tx.ExpiresDate).Before(time.Now()):
 		resp["status"] = "expired"
 	default:
-		deferred, err := s.applyAppleSubscription(acct.Email, target, tx, nil)
+		deferred, err := s.applyAppleSubscription(email, target, tx, nil)
 		if err != nil {
-			s.logf("appstore: verify apply for %s: %v", acct.Email, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not apply purchase"})
-			return
+			s.logf("appstore: verify apply for %s: %v", email, err)
+			return http.StatusInternalServerError, map[string]any{"error": "could not apply purchase"}
 		}
 		if deferred {
 			// A downgrade: Apple confirmed the purchase, the plan changes when
 			// the current period ends. Report it as such, with the plan that
 			// is still running.
 			resp["status"], resp["tier"] = "scheduled", target
-			if cur, ok := s.accounts.LookupEmail(acct.Email); ok {
+			if cur, ok := s.accounts.LookupEmail(email); ok {
 				resp["currentTier"] = cur.Tier
 				resp["startsAt"] = cur.ExpiresAt.UTC().Format(time.RFC3339)
-				s.notifyPlanChange(acct.Email, cur.Tier, cur.ExpiresAt, target)
+				s.notifyPlanChange(email, cur.Tier, cur.ExpiresAt, target)
 			}
 		} else {
 			resp["status"], resp["tier"], resp["expiresAt"] = "active", target, appleTime(tx.ExpiresDate).UTC().Format(time.RFC3339)
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return http.StatusOK, resp
 }
 
 // appleServerCrossCheck asks the App Store Server API for the transaction
@@ -664,6 +681,13 @@ func (s *Server) handleAppleVerify(w http.ResponseWriter, r *http.Request) {
 // replaces *tx with Apple's copy. A mismatch between what the client
 // claimed and what Apple holds therefore cannot grant anything.
 func (s *Server) appleServerCrossCheck(tx *appleTransaction) error {
+	return s.appleServerCrossCheckFor(tx, s.appleIAP.BundleID)
+}
+
+// appleServerCrossCheckFor is appleServerCrossCheck for a transaction of
+// another app of this developer team: the request is signed for that app's
+// bundle id, the only one the App Store Server API answers for it.
+func (s *Server) appleServerCrossCheckFor(tx *appleTransaction, bundleID string) error {
 	cfg := s.appleIAP
 	if !cfg.serverAPI() {
 		return nil
@@ -679,7 +703,7 @@ func (s *Server) appleServerCrossCheck(tx *appleTransaction) error {
 			base = appleServerAPIProduction
 		}
 	}
-	tok, err := appleServerJWT(cfg.KeyID, cfg.IssuerID, cfg.BundleID, cfg.ServerKey, time.Now())
+	tok, err := appleServerJWT(cfg.KeyID, cfg.IssuerID, bundleID, cfg.ServerKey, time.Now())
 	if err != nil {
 		return err
 	}

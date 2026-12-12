@@ -137,8 +137,9 @@ func (s *Server) apiMe(w http.ResponseWriter, r *http.Request, acct Account) {
 		// The record list is what the app and the portal show (expiry,
 		// released names, renewal window); paidShort is the single-record
 		// shape that app builds predating the list still read.
-		"shortDomains": shortDomainViews(acct, time.Now()),
-		"paidShort":    acct.legacyShortDomain(),
+		"shortDomains":  shortDomainViews(acct, time.Now()),
+		"customDomains": customDomainViews(acct, time.Now()),
+		"paidShort":     acct.legacyShortDomain(),
 		// Inventory of the 1-3 character names: the Store page shows what is
 		// left and stops selling a length at zero (short_domain_stock.go).
 		"shortDomainStock": s.shortDomainStockViews(),
@@ -490,8 +491,8 @@ func (s *Server) apiDomainRenew(w http.ResponseWriter, r *http.Request, acct Acc
 		return
 	}
 	dom := normalizeSubdomainInput(req.Domain, s.cfg.Domain)
-	if dom == "" || len(dom) > 3 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a 1-3 character subdomain is required"})
+	if dom == "" || !validSubdomain(dom) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a subdomain is required (1-63 characters)"})
 		return
 	}
 	now := time.Now()
@@ -529,11 +530,17 @@ func (s *Server) apiDomainRenew(w http.ResponseWriter, r *http.Request, acct Acc
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "renewal could not be started"})
 		return
 	}
+	// The product that renews this record: its own target, which for a
+	// fixed subdomain is not derived from the name.
+	product := shortDomainProductID(dom)
+	if snap.ShortDomains[idx].Custom {
+		product = customDomainTarget
+	}
 	s.logf("billing: %s started a renewal of the short subdomain %s", acct.Email, dom)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"domain":  dom,
-		"product": shortDomainProductID(dom),
+		"product": product,
 		"message": "renewal started for " + dom,
 	})
 }

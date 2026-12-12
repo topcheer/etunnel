@@ -55,7 +55,8 @@ func shortStockTaken(accounts map[string]*Account, now time.Time) map[int]int {
 		unpicked := map[int]int{}
 		for i := range a.ShortDomains {
 			r := &a.ShortDomains[i]
-			if !r.live(now) {
+			// A fixed-subdomain unit (4-63 characters) is not short stock.
+			if r.Custom || !r.live(now) {
 				continue // expired: back in the pool
 			}
 			if r.Name != "" {

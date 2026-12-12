@@ -656,12 +656,11 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 		var reservedUntil time.Time
 		s.accounts.Mutate(acct.Email, func(a *Account) {
 			a.Domains = removeStr(a.Domains, dom)
-			// A short name's record outlives the removal until its expiry:
-			// the name stays reserved for its owner, who can restore or renew
-			// it (short_domain.go). It takes no new unit of stock.
-			if isShort {
-				reservedUntil, _ = a.releaseShortDomain(dom, time.Now())
-			}
+			// A sold name's record - short or fixed - outlives the removal
+			// until its expiry: the name stays reserved for its owner, who can
+			// restore or renew it (short_domain.go). It takes no new unit. A
+			// name the plan quota covers has no record: nothing to keep.
+			reservedUntil, _ = a.releaseShortDomain(dom, time.Now())
 		})
 		resp := map[string]string{"message": "removed " + dom}
 		if !reservedUntil.IsZero() {
@@ -674,8 +673,10 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 		http.Error(w, `{"error":"subdomain already taken by another account"}`, http.StatusConflict)
 		return
 	}
-	// Premium short subdomains (1-3 chars) need a purchased record - one
-	// still to pick a name, or the released one that keeps this very name;
+	// A sold subdomain needs a purchased record: a premium short one (1-3
+	// chars) always; a fixed one (4-63 chars, partner product) unless the plan
+	// quota still covers it. The record is one still to pick a name, or the
+	// released one that keeps this very name;
 	// Free accounts can buy one without a paid tier. acct is the LIVE
 	// account (Lookup hands out the pointer), so the question is answered
 	// under the store lock, inside the claim - a read out here raced the
@@ -687,20 +688,24 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	now := time.Now()
 	noRecord := false // set under the lock: no live record covers the name
 	claimed := s.accounts.TryClaimDomain(acct.Email, dom, func(a *Account) bool {
-		if isShort {
-			idx := a.shortDomainSlot(dom, now)
-			if idx < 0 {
+		// One purchase, one name: the claim records the name on the
+		// record in the SAME critical section as the append, so a
+		// concurrent second claim cannot reuse it (a fresh slice -
+		// snapshots may still hold the old one).
+		if isShort || len(dom) >= customDomainMinLen {
+			if idx := a.shortDomainSlot(dom, now); idx >= 0 {
+				a.claimShortDomain(dom, idx)
+				return true
+			}
+			if isShort {
 				noRecord = true
 				return false // no live record covers this name (lost the race)
 			}
-			// One purchase, one name: the claim records the name on the
-			// record in the SAME critical section as the append, so a
-			// concurrent second claim cannot reuse it (a fresh slice -
-			// snapshots may still hold the old one).
-			a.claimShortDomain(dom, idx)
-			return true
 		}
-		return len(a.Domains) < tier.CustomDomains
+		// No record covers it: a 4-63 character name may still be one of
+		// the plan's own custom domains. A name a fixed-subdomain purchase
+		// holds is not one of the plan's: its unit pays for it.
+		return a.planDomainCount(now) < tier.CustomDomains
 	})
 	if !claimed {
 		if s.subdomainTakenBy(acct.Email, dom) {
@@ -852,7 +857,7 @@ func jsonDecodeBody(r *http.Request, v any) error {
 var errNotJSONBody = fmt.Errorf("etunnel: Content-Type must be application/json")
 
 func validSubdomain(s string) bool {
-	if len(s) == 0 || len(s) > 63 {
+	if len(s) == 0 || len(s) > maxSubdomainLen {
 		return false
 	}
 	for _, c := range s {
@@ -872,7 +877,7 @@ func subdomainError(s string) string {
 		return `"domain" is required (just the subdomain part, e.g. my-sub)`
 	case len(s) == 0:
 		return `"domain" is required (just the subdomain part, e.g. my-sub)`
-	case len(s) > 63:
+	case len(s) > maxSubdomainLen:
 		return `too long: subdomains are 1-63 characters (a-z, 0-9, -)`
 	case s[0] == '-' || s[len(s)-1] == '-':
 		return `cannot start or end with a hyphen`
