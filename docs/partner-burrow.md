@@ -306,5 +306,16 @@ endpoint 6. Nothing is reserved.
   one entry per Burrow product, for example
   `dev.burrow.domain.1:short-domain-1;dev.burrow.domain.2:short-domain-2;dev.burrow.domain.3:short-domain-3;dev.burrow.domain.fixed:custom-domain`;
   add the Burrow sandbox testers to `APPLE_IAP_SANDBOX_EMAILS`.
+- Production (t.etun.uk) runs this since 2026-12-13 (`da32943`), with the
+  partner API enabled and the four products above mapped. It has
+  `APPLE_IAP_SANDBOX_EMAILS=*`, so sandbox purchases from Burrow test builds
+  are accepted there as well. etunnel has no separate test environment:
+  integration runs against production with sandbox purchases, and the test
+  accounts can be removed with `DELETE /api/partner/v1/accounts/apple/{subject}`.
+- The token lives in the server's `/etc/etunnel/billing.env` and in
+  `~/.etunnel/partner-burrow.token` on the owner's machine. Its value never
+  goes into a repository or a chat message; hand over the file. Rotating it
+  is one restart: write the new value to the server, restart, hand Burrow
+  the new file. Requests with the old token answer 401.
 - The etunnel app needs no change. Its lists and the web portal show 1-3
   character purchases only; a fixed subdomain is bought and managed in Burrow.
