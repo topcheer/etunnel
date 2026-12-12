@@ -54,6 +54,10 @@ type partnerConfig struct {
 	Problems []string          // startup warnings (bad product mappings)
 }
 
+// enabled reports whether the partner API answers: the token is what
+// switches it on.
+func (c partnerConfig) enabled() bool { return c.Token != "" }
+
 // partnerFromEnv reads the Burrow partner configuration. The Apple root, the
 // App Store Server API cross-check key and the sandbox allow list are not
 // repeated here: a purchase is a purchase, whoever's app made it.

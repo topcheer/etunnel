@@ -577,6 +577,9 @@ func TestPartnerConfigFromEnv(t *testing.T) {
 	if len(c.Products) != 2 || c.Products["dev.burrow.one"] != "short-domain-1" || c.Products["dev.burrow.fixed"] != customDomainTarget {
 		t.Fatalf("products: %v", c.Products)
 	}
+	if !c.enabled() || (partnerConfig{}).enabled() {
+		t.Fatal("only a configured token switches the partner API on")
+	}
 	if len(c.Problems) != 2 {
 		t.Fatalf("the two bad entries must be reported: %v", c.Problems)
 	}

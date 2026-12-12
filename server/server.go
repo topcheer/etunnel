@@ -125,6 +125,9 @@ func New(cfg Config) (*Server, error) {
 	for _, p := range s.partner.Problems {
 		s.logf("partner: %s", p)
 	}
+	if s.partner.enabled() {
+		s.logf("partner: %s API enabled (bundle %s, %d products)", s.partner.Name, s.partner.BundleID, len(s.partner.Products))
+	}
 	for _, p := range s.appleIAP.Problems {
 		s.logf("appstore: %s", p)
 	}
