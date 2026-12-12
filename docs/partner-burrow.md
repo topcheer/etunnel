@@ -31,6 +31,10 @@ Every partner request carries `Authorization: Bearer <PARTNER_BURROW_TOKEN>` and
 for requests with a body, `Content-Type: application/json`. A missing or wrong
 token is `401`. The token identifies the partner; only `burrow` exists.
 
+The partner API is server-to-server only: the token never reaches a device.
+`availability`, `stock` and `suggest` are proxied by Burrow's backend. The only
+credential on the device is the account's etunnel `apiKey`.
+
 etunnel configuration (owner side, `server/partner.go`):
 
 | env | meaning | default |
@@ -49,7 +53,10 @@ Base URL is etunnel's public base URL (`https://t.etun.uk` in production).
 
 ### 1. `POST /api/partner/v1/accounts` - find or create the account
 
-Call it after every Burrow sign-in / token exchange. It is idempotent.
+Call it when the user enters the short-domain feature, and always before a
+purchase is verified (Burrow links accounts lazily, for data minimisation:
+someone who only uses other Burrow features is never sent to etunnel). The
+call is idempotent.
 
 Request:
 
@@ -57,6 +64,10 @@ Request:
 { "provider": "apple", "subject": "<Apple user id, credential.user>",
   "email": "<optional>", "name": "<optional>" }
 ```
+
+`subject` is Apple's `credential.user`, the identity Burrow's backend already
+keys its sessions on. It is stable for one Apple ID across the apps of one
+developer team, so it is the same value the etunnel app signs in with.
 
 Pass `email` only when Apple verified it (first authorization); otherwise omit it
 and etunnel uses `<subject>@users.noreply.apple.com`. Never send an address the
@@ -124,7 +135,9 @@ Response `200`:
 ### 5. `POST /api/partner/v1/apple/notifications` - forwarded App Store notifications
 
 Burrow's App Store Server Notifications URL stays on Burrow's backend. Burrow
-forwards every notification it receives:
+forwards the notifications whose transaction's product is one of its mapped
+short-domain products (notifications for Burrow's other products are not
+forwarded):
 
 ```json
 { "subject": "<Apple user id of the buyer, if known>",
@@ -192,8 +205,9 @@ endpoint 6.
 
 ## Recommended flow in Burrow
 
-1. Sign in with Apple -> `POST /api/partner/v1/accounts`; keep `apiKey` and
-   `appAccountToken`.
+1. The user opens the short-domain feature -> `POST /api/partner/v1/accounts`;
+   keep `apiKey` and `appAccountToken`. Repeat the call whenever the key is
+   needed again.
 2. Show availability (`availability`, `stock`, `suggest`) before the paywall.
 3. Buy Burrow's product with `.appAccountToken(appAccountToken)`.
 4. `POST /api/partner/v1/apple/verify`; finish the StoreKit transaction after a
@@ -201,7 +215,9 @@ endpoint 6.
 5. `POST /api/me/domain` to bind the chosen name, then
    `connect(token: apiKey, subdomain: name)`.
 6. Renewal is one more purchase of the same product inside the renewal window.
-7. Forward every App Store Server Notification to endpoint 5.
+7. Forward the App Store Server Notifications for Burrow's short-domain products
+   to endpoint 5. Answer Apple with a non-2xx when a forwarding fails, so Apple
+   retries; both sides are idempotent.
 8. Account deletion in Burrow -> `DELETE /api/partner/v1/accounts/apple/{subject}`;
    on `409` unlink locally only.
 
