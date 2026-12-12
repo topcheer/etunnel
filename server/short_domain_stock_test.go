@@ -75,18 +75,25 @@ func TestShortDomainStockInAPIMe(t *testing.T) {
 		}
 		return resp.ShortDomainStock
 	}
-	// One purchase reserved one of the 36 one-character names; the other
-	// lengths are untouched.
+	// One purchase reserved one of the one-character names that are for sale;
+	// the other lengths are untouched. A name the service keeps is one of
+	// the names that exist (total) and never one left to buy (remaining).
 	stock := read()
-	if stock["1"] != (shortDomainStockView{Total: 36, Remaining: 35}) || stock["2"].Remaining != 1296 || stock["3"].Remaining != 47952 {
+	if stock["1"] != (shortDomainStockView{Total: 36, Remaining: shortDomainSellable(1) - 1}) || stock["2"].Total != 1296 || stock["3"].Total != 47952 ||
+		stock["2"].Remaining != shortDomainSellable(2) || stock["3"].Remaining != shortDomainSellable(3) {
 		t.Fatalf("stock after one purchase: %+v", stock)
+	}
+	for _, n := range []int{1, 2, 3} {
+		if shortDomainSellable(n) >= shortDomainSupply(n) {
+			t.Fatalf("length %d: the kept names must leave the stock (%d of %d)", n, shortDomainSellable(n), shortDomainSupply(n))
+		}
 	}
 	// Picking the name turns the reservation into the registered name: the
 	// unit stays taken, nothing is counted twice.
 	if w := apiMeReq(t, s, key, http.MethodPost, "/api/me/domain", `{"domain":"a"}`); w.Code != http.StatusOK {
 		t.Fatalf("add: %d %s", w.Code, w.Body.String())
 	}
-	if stock = read(); stock["1"].Remaining != 35 {
+	if stock = read(); stock["1"].Remaining != shortDomainSellable(1)-1 {
 		t.Fatalf("stock after picking the name: %+v", stock)
 	}
 	if got := shortRecord(t, s, "stock@x.com"); got.Name != "a" || got.Released {
@@ -192,10 +199,11 @@ func TestShortDomainConcurrentClaimsSpendOnePurchase(t *testing.T) {
 	}
 }
 
-// shortDomainFill exhausts the 1-character tier: 36 names, 36 purchases.
+// shortDomainFill exhausts the 1-character tier: every name that is for
+// sale is bought once.
 func shortDomainFill(t *testing.T, s *Server) {
 	t.Helper()
-	for i := 0; i < shortDomainSupply(1); i++ {
+	for i := 0; s.shortDomainRemaining(1) > 0; i++ {
 		if _, err := s.activate(fmt.Sprintf("one%02d@x.com", i), "short-domain-1"); err != nil {
 			t.Fatalf("fill %d: %v", i, err)
 		}
@@ -253,7 +261,7 @@ func TestShortDomainSoldOutStopsSelling(t *testing.T) {
 // The last one-character name, bought by several accounts at once.
 func TestShortDomainLastUnitGoesToOneBuyer(t *testing.T) {
 	s := newBillingTestServer(t)
-	for i := 0; i < shortDomainSupply(1)-1; i++ {
+	for i := 0; i < shortDomainSellable(1)-1; i++ {
 		if _, err := s.activate(fmt.Sprintf("one%02d@x.com", i), "short-domain-1"); err != nil {
 			t.Fatal(err)
 		}
@@ -344,7 +352,7 @@ func TestShortDomainNameReleasedAtExpiry(t *testing.T) {
 	if w := apiMeReq(t, s, key, http.MethodPost, "/api/me/domain", `{"domain":"dev"}`); w.Code != http.StatusOK {
 		t.Fatalf("add: %d %s", w.Code, w.Body.String())
 	}
-	if got := s.shortDomainRemaining(3); got != shortDomainSupply(3)-1 {
+	if got := s.shortDomainRemaining(3); got != shortDomainSellable(3)-1 {
 		t.Fatalf("stock with one registered name: %d left", got)
 	}
 	s.accounts.Mutate("named@x.com", func(a *Account) {
@@ -357,7 +365,7 @@ func TestShortDomainNameReleasedAtExpiry(t *testing.T) {
 	if got := accountOf(t, s, "named@x.com"); len(got.ShortDomains) != 0 || len(got.Domains) != 0 {
 		t.Fatalf("expired purchase kept its name: %+v %v", got.ShortDomains, got.Domains)
 	}
-	if got := s.shortDomainRemaining(3); got != shortDomainSupply(3) {
+	if got := s.shortDomainRemaining(3); got != shortDomainSellable(3) {
 		t.Fatalf("stock not restored after expiry: %d left", got)
 	}
 }

@@ -125,7 +125,7 @@ func TestShortDomainRemovalKeepsTheRecordUntilExpiry(t *testing.T) {
 		t.Fatalf("reserved name shows available to others: %v", got)
 	}
 	// The stock still counts it: it is not back in the pool.
-	if got := s.shortDomainRemaining(3); got != shortDomainSupply(3)-2 {
+	if got := s.shortDomainRemaining(3); got != shortDomainSellable(3)-2 {
 		t.Fatalf("a released record must keep its unit taken: %d left", got)
 	}
 

@@ -118,8 +118,9 @@ func TestPgAccountStoreLive(t *testing.T) {
 	// JSON store for Postgres after NewServer already ran.
 	srv := obsTestServer(t, nil)
 	srv.applyCluster(ctx, &ClusterConfig{Store: s, Counter: newMemCounter()}, nil)
-	if got := srv.shortDomainStockViews()["2"]; got.Total != shortDomainSupply(2) || got.Remaining != shortDomainSupply(2)-1 {
-		t.Fatalf("inventory after applyCluster = %+v, want %d/%d", got, shortDomainSupply(2)-1, shortDomainSupply(2))
+	// total is every name; remaining leaves out the names the service keeps.
+	if got := srv.shortDomainStockViews()["2"]; got.Total != shortDomainSupply(2) || got.Remaining != shortDomainSellable(2)-1 {
+		t.Fatalf("inventory after applyCluster = %+v, want %d/%d", got, shortDomainSellable(2)-1, shortDomainSupply(2))
 	}
 	if !s.Mutate("pgtest-a@x.com", func(x *Account) { x.ShortDomains = nil }) {
 		t.Fatal("mutate short_domains nil")

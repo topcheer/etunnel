@@ -400,6 +400,8 @@ function domTyped(){
       const res = await fetch('/me/domain-check?d=' + encodeURIComponent(v));
       const j = await res.json();
       if (res.status === 400) { domSt().textContent = j.reason === 'invalid' ? '{{.DomInvalid}}' : ''; document.getElementById('domAdd').disabled = j.reason === 'invalid'; return; }
+      // A name the service keeps: not for anyone, whatever this account holds.
+      if (j.reason === 'reserved') { domSt().textContent = j.domain + ': {{.DomKept}}'; document.getElementById('domBuyWrap').style.display = 'none'; window.domProduct = null; document.getElementById('domAdd').disabled = true; return; }
       // This account's own released short name: it is restorable, not for sale.
       if (j.reservedUntil) { domSt().textContent = j.domain + ': ' + ({{.DomReservedJS}}).replace('%date%', new Date(j.reservedUntil).toLocaleDateString('{{.Lang}}')); document.getElementById('domBuyWrap').style.display = 'none'; document.getElementById('domAdd').disabled = false; return; }
       if (j.premium) { domSt().textContent = j.domain + ': ' + j.price_cents/100 + ' USD ' + '{{.DomPremium}}'; document.getElementById('domBuyWrap').style.display = 'flex'; window.domProduct = j.product; document.getElementById('domAdd').disabled = false; return; }
@@ -531,6 +533,7 @@ pkRender();
 		"MsgCopied":     tr("btn.copied"),
 		"DomChecking":   tr("me.dom.checking"),
 		"DomTaken":      tr("me.dom.taken"),
+		"DomKept":       tr("me.dom.kept"),
 		"DomFree":       tr("me.dom.free"),
 		"DomInvalid":    tr("me.dom.invalid"),
 		"DomPremium":    tr("me.dom.premium"),
@@ -687,7 +690,16 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 	// concurrent Mutates and let two accounts register the same name.
 	now := time.Now()
 	noRecord := false // set under the lock: no live record covers the name
+	kept := false     // set under the lock: the service keeps the name
 	claimed := s.accounts.TryClaimDomain(acct.Email, dom, func(a *Account) bool {
+		// A name the service keeps (reserved_names.go) is nobody's to
+		// register. A re-add by the account that already has it was answered
+		// before this closure ran; what is left to honour is the account's own
+		// live purchase on that name, bought before it was kept.
+		if reservedSubdomain(dom) && !a.holdsShortDomain(dom, now) {
+			kept = true
+			return false
+		}
 		// One purchase, one name: the claim records the name on the
 		// record in the SAME critical section as the append, so a
 		// concurrent second claim cannot reuse it (a fresh slice -
@@ -703,11 +715,18 @@ func (s *Server) domainAction(w http.ResponseWriter, acct *Account, rawDomain st
 			}
 		}
 		// No record covers it: a 4-63 character name may still be one of
-		// the plan's own custom domains. A name a fixed-subdomain purchase
-		// holds is not one of the plan's: its unit pays for it.
+		// the plan's own custom domains. A name a purchase holds - short or
+		// fixed - is not one of the plan's: its unit pays for it.
 		return a.planDomainCount(now) < tier.CustomDomains
 	})
 	if !claimed {
+		if kept {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": dom + " is kept by the service and cannot be registered - choose another name",
+				"code":  "subdomain_reserved",
+			})
+			return
+		}
 		if s.subdomainTakenBy(acct.Email, dom) {
 			http.Error(w, `{"error":"subdomain already taken by another account"}`, http.StatusConflict)
 			return
@@ -820,13 +839,21 @@ func (s *Server) handleDomainCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "reason": "invalid"})
 		return
 	}
-	if s.subdomainTakenBy(session, dom) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": "taken", "domain": dom})
-		return
-	}
 	acct := Account{}
 	if a, ok := s.accounts.LookupEmail(session); ok {
 		acct, _ = s.accounts.Snapshot(a.APIKey)
+	}
+	// A name the service keeps is nobody's to register. The one exception
+	// is an account that already has it - registered before it was kept, or
+	// held by its own live purchase - and that account is answered below
+	// like anyone else.
+	if reservedSubdomain(dom) && !containsStr(acct.Domains, dom) && !acct.holdsShortDomain(dom, time.Now()) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": "reserved", "domain": dom})
+		return
+	}
+	if s.subdomainTakenBy(session, dom) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": "taken", "domain": dom})
+		return
 	}
 	resp := map[string]any{"ok": true, "domain": dom}
 	if price, isShort := shortDomainPriceCents(dom, false); isShort {

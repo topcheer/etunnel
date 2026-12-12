@@ -13,14 +13,17 @@ import (
 // taken: a sold-out length answers "sold out" at checkout and at redemption
 // instead of taking money for a name that can never be registered.
 //
-//	taken(len)     = names of that length registered on any account
-//	                 + names a live short-domain record still binds after
-//	                   its owner removed them (reserved until the expiry)
+//	sellable(len)  = supply(len) - the names the service keeps
+//	                 (reserved_names.go)
+//	taken(len)     = sellable names of that length registered on any account
+//	                 + sellable names a live short-domain record still
+//	                   binds after its owner removed them (kept for the
+//	                   owner until the expiry)
 //	                 + live records of that length whose name is not
 //	                   picked yet (a paid reservation: whoever paid must
 //	                   always find a free name)
-//	remaining(len) = supply(len) - taken(len)
-//
+//	remaining(len) = sellable(len) - taken(len)
+////
 // One purchase is one unit: the entitlement registers exactly ONE name
 // (ShortDomain.Name), so stock cannot be drained by a single buyer.
 
@@ -40,8 +43,18 @@ func shortDomainSupply(n int) int {
 	return supply
 }
 
+// shortDomainSellable is how many names of length n can ever be sold: every
+// valid name minus the ones the service keeps (reserved_names.go).
+func shortDomainSellable(n int) int {
+	if n >= 1 && n <= 3 {
+		return shortDomainSupply(n) - len(reservedShortNamesOf[n])
+	}
+	return shortDomainSupply(n)
+}
+
 // shortStockTaken counts the short-domain units taken per length over the
-// store's accounts. The caller holds the store lock.
+// store's accounts - sellable names only, since a kept one was never part
+// of the pool. The caller holds the store lock.
 func shortStockTaken(accounts map[string]*Account, now time.Time) map[int]int {
 	taken := map[int]int{}
 	for _, a := range accounts {
@@ -66,6 +79,9 @@ func shortStockTaken(accounts map[string]*Account, now time.Time) map[int]int {
 			}
 		}
 		for name := range names {
+			if reservedSubdomain(name) {
+				continue // kept by the service: never part of the sellable pool
+			}
 			taken[len(name)]++
 		}
 		for n, c := range unpicked {
@@ -73,6 +89,13 @@ func shortStockTaken(accounts map[string]*Account, now time.Time) map[int]int {
 		}
 	}
 	return taken
+}
+
+// shortStockRemaining is how many units of length n are still free among
+// these accounts: the sellable names minus the taken ones. The caller holds
+// the store lock (both stores' sold-out gates run on it).
+func shortStockRemaining(accounts map[string]*Account, n int, now time.Time) int {
+	return shortDomainSellable(n) - shortStockTaken(accounts, now)[n]
 }
 
 // shortStockFits reports whether a new unit of length n fits in the
@@ -93,19 +116,22 @@ func (s *Server) shortDomainStockViews() map[string]shortDomainStockView {
 	taken := s.accounts.ShortStock(time.Now())
 	out := make(map[string]shortDomainStockView, 3)
 	for n := 1; n <= 3; n++ {
-		total := shortDomainSupply(n)
-		out[strconv.Itoa(n)] = shortDomainStockView{Total: total, Remaining: max(0, total-taken[n])}
+		// total is every name of the length (what the Store page calls the
+		// supply); remaining is what can still be bought - a kept name was
+		// never for sale.
+		out[strconv.Itoa(n)] = shortDomainStockView{Total: shortDomainSupply(n), Remaining: max(0, shortDomainSellable(n)-taken[n])}
 	}
 	return out
 }
 
 // shortDomainRemaining is the number of names of length n not taken yet.
 func (s *Server) shortDomainRemaining(n int) int {
-	return max(0, shortDomainSupply(n)-s.accounts.ShortStock(time.Now())[n])
+	return max(0, shortDomainSellable(n)-s.accounts.ShortStock(time.Now())[n])
 }
 
 // logShortDomainStock prints the inventory at startup (operations: the
-// 1-character tier has only 36 units, so its level is worth a glance).
+// 1-character tier has only a few dozen units, so its level is worth a
+// glance).
 func (s *Server) logShortDomainStock() {
 	stock := s.shortDomainStockViews()
 	s.logf("billing: short-domain stock: 1-char %d/%d left, 2-char %d/%d left, 3-char %d/%d left",

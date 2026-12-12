@@ -487,6 +487,24 @@ func TestPartnerAvailability(t *testing.T) {
 	if len(lens) != 3 || lens["3"].(map[string]any)["total"] != float64(47952) || lens["1"].(map[string]any)["soldOut"] != false {
 		t.Fatalf("stock: %v", lens)
 	}
+	// Every name of a length is in its total; the kept ones are simply never
+	// in what is remaining.
+	if got := lens["1"].(map[string]any)["remaining"]; got != float64(shortDomainSellable(1)) {
+		t.Fatalf("1-character stock keeps the service's own name out: %v", lens["1"])
+	}
+	// A name the service keeps is never for sale: a short one or a long
+	// one, finished with digits or carrying a brand of this developer.
+	for _, name := range []string{"www", "api", "login", "t", "ns1", "etunnel-cli", "burrow2"} {
+		if got := get("?name=" + name); got["valid"] != true || got["reason"] != "reserved" || got["available"] != false {
+			t.Fatalf("%s must be reserved: %v", name, got)
+		}
+	}
+	// Developer favourites stay free.
+	for _, name := range []string{"dev", "my-api", "apiary", "blogs"} {
+		if got := get("?name=" + name); got["available"] != true || got["reason"] != "" {
+			t.Fatalf("%s must stay available: %v", name, got)
+		}
+	}
 }
 
 func TestPartnerSuggest(t *testing.T) {
@@ -517,8 +535,8 @@ func TestPartnerSuggest(t *testing.T) {
 			if len(name) != wantLen || !validSubdomain(name) || m["len"] != float64(wantLen) {
 				t.Fatalf("suggest %s: bad candidate %v", query, m)
 			}
-			if seen[name] || s.subdomainTakenBy("nobody", name) {
-				t.Fatalf("suggest %s: %s is a duplicate or not free", query, name)
+			if seen[name] || s.subdomainTakenBy("nobody", name) || reservedSubdomain(name) {
+				t.Fatalf("suggest %s: %s is a duplicate, kept or not free", query, name)
 			}
 			seen[name] = true
 		}
@@ -531,6 +549,14 @@ func TestPartnerSuggest(t *testing.T) {
 	// Candidates are deterministic.
 	if a, b := get("?seed=burrow&len=5"), get("?seed=burrow&len=5"); a.Body.String() != b.Body.String() {
 		t.Fatal("the same seed must give the same candidates")
+	}
+	// A brand of this developer is never proposed, whole or as a part.
+	for _, query := range []string{"?seed=burrow&len=6&count=50", "?seed=etunnel&len=7&count=50", "?seed=my-app-www&len=11&count=50"} {
+		for _, v := range listField(decodeJSON(t, get(query)), "suggestions") {
+			if name := v.(map[string]any)["name"].(string); reservedSubdomain(name) {
+				t.Fatalf("suggest %s proposed the kept name %s", query, name)
+			}
+		}
 	}
 	for _, query := range []string{"?seed=burrow&len=0", "?seed=burrow&len=21", "?seed=burrow&len=x", "?seed=burrow&count=0", "?seed=burrow&count=51",
 		"?seed=&len=3", "?len=3", "?seed=" + strings.Repeat("a", 600)} {

@@ -690,7 +690,7 @@ func (s *pgAccountStore) MutateShortStock(email string, n int, fn func(a *Accoun
 		s.mu.Unlock()
 		return false, nil
 	}
-	if !fn(a, shortDomainSupply(n)-shortStockTaken(s.byKey, time.Now())[n]) {
+	if !fn(a, shortStockRemaining(s.byKey, n, time.Now())) {
 		s.mu.Unlock()
 		return true, nil // found; fn refused (sold out or already applied)
 	}

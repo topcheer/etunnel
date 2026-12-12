@@ -136,4 +136,25 @@ func TestPgPartnerOriginAndFixedDomainRoundTrip(t *testing.T) {
 	if after := s.ShortStock(time.Now()); len(after) != len(before) {
 		t.Fatalf("a fixed unit changed the short stock: %v -> %v", before, after)
 	}
+
+	// A short name the service keeps is nobody's stock: a record that holds
+	// one takes no unit, and the gate under the lock leaves it out.
+	if !s.Mutate("pgpartner-c@x.com", func(x *Account) {
+		x.ShortDomains = append(x.ShortDomains, ShortDomain{Len: 3, ExpiresAt: exp, Name: "www", Receipts: []string{"r-kept"}})
+	}) {
+		t.Fatal("mutate kept name")
+	}
+	if after := s.ShortStock(time.Now()); after[3] != before[3] {
+		t.Fatalf("a kept name took a unit of stock: %v -> %v", before, after)
+	}
+	inLock := -1
+	if found, err := s.MutateShortStock("pgpartner-c@x.com", 1, func(_ *Account, remaining int) bool {
+		inLock = remaining
+		return false
+	}); !found || err != nil {
+		t.Fatalf("gate: found=%v err=%v", found, err)
+	}
+	if want := shortDomainSellable(1) - s.ShortStock(time.Now())[1]; inLock != want || inLock == shortDomainSupply(1) {
+		t.Fatalf("the Postgres gate sees %d free one-character names, want %d (the kept one left out)", inLock, want)
+	}
 }

@@ -7,6 +7,7 @@ var domKeys = map[string]map[string]string{
 	"en": {
 		"me.dom.checking":       "checking...",
 		"me.dom.taken":          "already taken",
+		"me.dom.kept":           "kept by the service - choose another name",
 		"me.dom.free":           "available",
 		"me.dom.invalid":        "invalid subdomain (1-63 chars, a-z 0-9 -)",
 		"me.dom.premium":        "premium, one-time per period - buy below before adding",
@@ -24,6 +25,7 @@ var domKeys = map[string]map[string]string{
 	"zh-CN": {
 		"me.dom.checking":       "检查中...",
 		"me.dom.taken":          "已被占用",
+		"me.dom.kept":           "服务保留的名称，请换一个",
 		"me.dom.free":           "可用",
 		"me.dom.invalid":        "无效子域（1-63 字符，a-z 0-9 -）",
 		"me.dom.premium":        "高级域名，周期内一次性付费——先在下方购买",
@@ -41,6 +43,7 @@ var domKeys = map[string]map[string]string{
 	"ja": {
 		"me.dom.checking":       "確認中...",
 		"me.dom.taken":          "使用済み",
+		"me.dom.kept":           "サービスが予約している名前です - 別の名前をお選びください",
 		"me.dom.free":           "利用可能",
 		"me.dom.invalid":        "無効なサブドメイン（1-63文字、a-z 0-9 -）",
 		"me.dom.premium":        "プレミアム（期間中一回払い）— 追加前に下で購入",
@@ -58,6 +61,7 @@ var domKeys = map[string]map[string]string{
 	"ko": {
 		"me.dom.checking":       "확인 중...",
 		"me.dom.taken":          "이미 사용 중",
+		"me.dom.kept":           "서비스가 예약한 이름입니다 - 다른 이름을 선택하세요",
 		"me.dom.free":           "사용 가능",
 		"me.dom.invalid":        "잘못된 서브도메인 (1-63자, a-z 0-9 -)",
 		"me.dom.premium":        "프리미엄(기간 내 일회성 결제) — 추가 전에 아래에서 구매",
@@ -75,6 +79,7 @@ var domKeys = map[string]map[string]string{
 	"de": {
 		"me.dom.checking":       "wird geprüft...",
 		"me.dom.taken":          "bereits vergeben",
+		"me.dom.kept":           "vom Dienst reserviert - bitte einen anderen Namen wählen",
 		"me.dom.free":           "verfügbar",
 		"me.dom.invalid":        "ungültige Subdomain (1-63 Zeichen, a-z 0-9 -)",
 		"me.dom.premium":        "Premium, einmalig pro Zeitraum - unten kaufen",
@@ -92,6 +97,7 @@ var domKeys = map[string]map[string]string{
 	"fr": {
 		"me.dom.checking":       "vérification...",
 		"me.dom.taken":          "déjà pris",
+		"me.dom.kept":           "réservé par le service - choisissez un autre nom",
 		"me.dom.free":           "disponible",
 		"me.dom.invalid":        "sous-domaine invalide (1-63 caractères, a-z 0-9 -)",
 		"me.dom.premium":        "premium, une fois par periode - achetez ci-dessous",
@@ -109,6 +115,7 @@ var domKeys = map[string]map[string]string{
 	"es": {
 		"me.dom.checking":       "comprobando...",
 		"me.dom.taken":          "ya está en uso",
+		"me.dom.kept":           "reservado por el servicio - elige otro nombre",
 		"me.dom.free":           "disponible",
 		"me.dom.invalid":        "subdominio no válido (1-63 caracteres, a-z 0-9 -)",
 		"me.dom.premium":        "premium, pago unico por periodo: compra abajo",
@@ -126,6 +133,7 @@ var domKeys = map[string]map[string]string{
 	"pt-BR": {
 		"me.dom.checking":       "verificando...",
 		"me.dom.taken":          "já em uso",
+		"me.dom.kept":           "reservado pelo serviço - escolha outro nome",
 		"me.dom.free":           "disponível",
 		"me.dom.invalid":        "subdomínio inválido (1-63 caracteres, a-z 0-9 -)",
 		"me.dom.premium":        "premium, pagamento unico por periodo - compre abaixo",
@@ -143,6 +151,7 @@ var domKeys = map[string]map[string]string{
 	"it": {
 		"me.dom.checking":       "verifica...",
 		"me.dom.taken":          "già in uso",
+		"me.dom.kept":           "riservato dal servizio - scegli un altro nome",
 		"me.dom.free":           "disponibile",
 		"me.dom.invalid":        "sottodominio non valido (1-63 caratteri, a-z 0-9 -)",
 		"me.dom.premium":        "premium, una volta per periodo - acquista sotto",
@@ -160,6 +169,7 @@ var domKeys = map[string]map[string]string{
 	"ru": {
 		"me.dom.checking":       "проверка...",
 		"me.dom.taken":          "уже занят",
+		"me.dom.kept":           "зарезервировано сервисом - выберите другое имя",
 		"me.dom.free":           "свободен",
 		"me.dom.invalid":        "недопустимый поддомен (1-63 символа, a-z 0-9 -)",
 		"me.dom.premium":        "премиум, разово за период — купите ниже",
@@ -177,6 +187,7 @@ var domKeys = map[string]map[string]string{
 	"ar": {
 		"me.dom.checking":       "جارٍ التحقق...",
 		"me.dom.taken":          "مأخوذ بالفعل",
+		"me.dom.kept":           "محجوز من الخدمة - اختر اسمًا آخر",
 		"me.dom.free":           "متاح",
 		"me.dom.invalid":        "نطاق فرعي غير صالح (1-63 حرفًا، a-z 0-9 -)",
 		"me.dom.premium":        "متميز، دفعة واحدة لكل فترة — اشترِ أدناه",

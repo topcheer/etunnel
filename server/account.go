@@ -476,7 +476,7 @@ func (s *AccountStore) MutateShortStock(email string, n int, fn func(a *Account,
 	if !ok {
 		return false, nil
 	}
-	if !fn(a, shortDomainSupply(n)-shortStockTaken(s.byKey, time.Now())[n]) {
+	if !fn(a, shortStockRemaining(s.byKey, n, time.Now())) {
 		return true, nil // found; fn refused (sold out or already applied)
 	}
 	if err := s.saveLocked(); err != nil {

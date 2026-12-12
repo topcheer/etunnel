@@ -71,9 +71,9 @@ differences: the name is 4-63 characters long, and it is never sold out.
 
 - Both kinds can be held at the same time; there is no other limit than what
   was bought.
-- A fixed subdomain is **not** one of the plan's own custom domains: buying one
-  leaves the plan quota as it was (a free account still has its own name to
-  add), and the plan quota never pays for a bought one.
+- A sold name - short or fixed - is **not** one of the plan's own custom
+  domains: buying one leaves the plan quota as it was (a free account still
+  has its own name to add), and the plan quota never pays for a bought one.
 - What a purchase does not change is the plan's limit on custom-subdomain
   tunnels that are **online at the same time** (default plans: free and
   Starter 1, Pro 5).
@@ -212,16 +212,27 @@ subdomain (record and name).
 - `reason`: `""` | `invalid` | `reserved` | `taken`. A name longer than 3
   characters is a fixed subdomain: it used to answer `not_short` and is now
   answered like any other.
-- `taken` is a name registered on an account. `reserved` is one its buyer
-  removed while the purchase still runs: it stays theirs until the expiry.
-  There is no reserved-word list behind it - etunnel has none; `valid` is the
-  character rule alone.
+- `taken` is a name registered on an account. `reserved` is a name nobody
+  can buy. Two kinds answer alike:
+  - one the service keeps (`server/reserved_names.go`): `www`, `api`, `mail`,
+    `login`, `billing`, the developer's product names, or any name with one of
+    those product names as a hyphen-separated part (`etunnel-cli`). A trailing
+    run of digits frees nothing (`www2`). `valid` stays the character rule
+    alone;
+  - one its buyer removed while the purchase still runs: it stays theirs
+    until the expiry.
+- A kept name is never for sale. `POST /api/me/domain` answers
+  `403 subdomain_reserved` for it, suggestions never include it, and in
+  `stock` it is part of `total` and never part of `remaining`. A purchase
+  made before a name was kept still restores and renews it.
 - `target`: the target that buys the name - `short-domain-N` for 1-3
   characters, `custom-domain` for 4-63.
 - `available` means free right now. It reserves nothing; bind the name with
   `POST /api/me/domain` after the purchase.
 - `stock` is the inventory of the name's length (when the name is 1-3
-  characters), otherwise omitted: a fixed subdomain has none.
+  characters), otherwise omitted: a fixed subdomain has none. `total` is
+  every name of the length; `total - remaining` is what cannot be bought -
+  sold, or kept by the service.
 
 ### 7. `GET /api/partner/v1/domains/stock`
 

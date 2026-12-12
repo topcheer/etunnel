@@ -524,7 +524,9 @@ func (s *Server) partnerTakenNames() (registered, reserved map[string]bool) {
 }
 
 // partnerStockView is one length's inventory, taken included so a shop can
-// say "120 of 47952 taken" without a second call.
+// say how many of a length are taken without a second call. total is every
+// name of the length; what is not in remaining is taken or kept by the
+// service (reserved_names.go) - either way, not for sale.
 func (s *Server) partnerStockView(n int) map[string]any {
 	total := shortDomainSupply(n)
 	remaining := s.shortDomainRemaining(n)
@@ -553,6 +555,9 @@ func (s *Server) partnerDomainAvailability(w http.ResponseWriter, r *http.Reques
 	switch {
 	case !validSubdomain(name):
 		resp["reason"] = "invalid"
+	case reservedSubdomain(name):
+		// Kept by the service (reserved_names.go): never for sale.
+		resp["reason"] = "reserved"
 	default:
 		registered, reserved := s.partnerTakenNames()
 		switch {
@@ -624,7 +629,7 @@ func (s *Server) partnerDomainSuggest(w http.ResponseWriter, r *http.Request) {
 	registered, reserved := s.partnerTakenNames()
 	out := []map[string]any{}
 	for _, c := range partnerNameCandidates(seed, n) {
-		if registered[c] || reserved[c] {
+		if registered[c] || reserved[c] || reservedSubdomain(c) {
 			continue
 		}
 		out = append(out, map[string]any{"name": c, "len": n})

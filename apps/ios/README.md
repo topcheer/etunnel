@@ -132,7 +132,9 @@ purchase takes one unit: a registered name, a removed name that is still
 reserved, or a purchase whose name is not picked yet. `/api/me` reports it as
 `shortDomainStock`
 (`{"1": {total, remaining}, ...}`); the Store caption shows what is left
-and a sold-out length has no buy button. The server enforces it on every
+and a sold-out length has no buy button. A few names the service keeps
+(`www`, `api`, `mail`, ... - `server/reserved_names.go`) are never for sale:
+they are in `total` and never in `remaining`. The server enforces it on every
 channel: checkout answers 409, the payment webhook 5xx (the provider
 retries), and Apple's notification / the app's `/verify` leave the purchase
 **unconsumed** - the app keeps the transaction unfinished and its next sync
