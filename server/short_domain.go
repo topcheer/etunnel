@@ -485,7 +485,7 @@ func (s *Server) reapExpiredShortDomains(now time.Time) {
 		if !a.hasLiveShortDomain(now) && len(a.ShortDomains) == 0 {
 			continue
 		}
-		email := a.Email
+		email, key := a.Email, a.APIKey
 		var dropped []string
 		s.accounts.Mutate(email, func(a *Account) {
 			kept := make([]ShortDomain, 0, len(a.ShortDomains))
@@ -521,6 +521,9 @@ func (s *Server) reapExpiredShortDomains(now time.Time) {
 		for _, name := range dropped {
 			s.logf("billing: short subdomain %s expired for %s (name released)", name, email)
 		}
+		// On sale again from this moment: a tunnel still on such a name
+		// would keep it registered and keep answering on it.
+		s.kickReleasedNames(key, dropped, byeNameExpired)
 	}
 }
 
@@ -529,9 +532,9 @@ func (s *Server) reapExpiredShortDomains(now time.Time) {
 // (a refund whose order the caller does not know). Only names a record holds
 // go: a name the plan quota covers has no record and is not refunded.
 func (s *Server) revokeShortDomainEntitlement(email, receipt string) {
+	var dropped []string
 	found, _ := s.accounts.mutate(email, func(a *Account) {
 		kept := make([]ShortDomain, 0, len(a.ShortDomains))
-		var dropped []string
 		for _, r := range a.ShortDomains {
 			if receipt == "" || sliceContains(r.Receipts, receipt) {
 				if r.Name != "" {
@@ -555,7 +558,28 @@ func (s *Server) revokeShortDomainEntitlement(email, receipt string) {
 		}
 		a.ShortDomains = kept
 	})
-	if found {
-		s.logf("billing: short-domain entitlement revoked for %s (names released)", email)
+	if !found {
+		return
+	}
+	s.logf("billing: short-domain entitlement revoked for %s (names released)", email)
+	// The names are on sale again from this moment: their tunnels go with
+	// the records.
+	if a, ok := s.accounts.LookupEmail(email); ok {
+		s.kickReleasedNames(a.APIKey, dropped, byeNameRefunded)
+	}
+}
+
+// What a tunnel reads when the purchased name it serves leaves its owner.
+const (
+	byeNameRefunded = "purchased subdomain refunded"
+	byeNameExpired  = "purchased subdomain expired"
+)
+
+// kickReleasedNames closes the account's tunnels on names a purchase no
+// longer pays for, after the records are gone. Nothing to do when no name
+// was released (an unpicked unit, or a refund that matched no record).
+func (s *Server) kickReleasedNames(key string, names []string, reason string) {
+	if n := s.kickSessionsByNames(key, names, reason); n > 0 {
+		s.logf("billing: closed %d tunnel(s) on a released purchased name (%s)", n, reason)
 	}
 }

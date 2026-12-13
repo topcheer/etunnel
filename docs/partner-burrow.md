@@ -65,7 +65,7 @@ differences: the name is 4-63 characters long, and it is never sold out.
 | name | exactly N characters, 1-3 | 4-63 characters |
 | one purchase | one name, 30 days | one name, 30 days |
 | renewal | last 5 days, +30 days from the old expiry | same |
-| refund / expiry | unit and name released at once / at the expiry | same |
+| refund / expiry | unit and name released at once / at the expiry; a tunnel serving the name is closed in the same step | same |
 | stock | finite per length (`409 short_domain_sold_out`) | none: always available |
 | per account | one name per purchase bought | one name per purchase bought |
 
@@ -187,7 +187,10 @@ are not forwarded):
 
 Response `200` `{ "ok": true, "handled": false }`, or `{ "ok": true,
 "handled": true, "status": "revoked" }` when a refund revoked a purchased
-subdomain (record and name).
+subdomain (record and name). The tunnel serving that name is closed in
+the same step: the client reads the bye reason `purchased subdomain
+refunded`, and a reconnect asking for the name is refused - it is on sale
+again.
 
 - etunnel verifies the JWS with Apple's roots and requires Burrow's bundle id.
 - The account is resolved by `subject`, else by the transaction's

@@ -169,16 +169,39 @@ func (s *Session) streamCount() int {
 // and unlimited plans (MaxTunnels <= 0) are never limited here.
 // kickSessionsByAccount closes every live session held by the account with
 // the given API key (#350: account deletion / entitlement revocation must
-// cascade to the holder's tunnels instead of leaving them served). Sessions
-// are located via reg.Snapshot() and closed with a readable reason; Close is
-// idempotent (closeOnce), so racing with the holder's own teardown is safe.
-// Returns the number of sessions closed.
+// cascade to the holder's tunnels instead of leaving them served). It
+// returns the number of sessions closed.
 func (s *Server) kickSessionsByAccount(apiKey, reason string) int {
+	return s.kickSessionsWhere(func(sess *Session) bool {
+		return sess.account != nil && sess.account.APIKey == apiKey
+	}, reason)
+}
+
+// kickSessionsByNames closes the account's tunnels that serve one of names,
+// and nothing else it runs. A purchased name that left its owner - refunded,
+// or past its days - is on sale again the same moment, so its tunnel goes
+// with it: left alone it keeps the name registered (the next buyer cannot
+// open it) and keeps answering on it until the plan's tunnel TTL. It returns
+// the number of sessions closed.
+func (s *Server) kickSessionsByNames(apiKey string, names []string, reason string) int {
+	if len(names) == 0 {
+		return 0
+	}
+	return s.kickSessionsWhere(func(sess *Session) bool {
+		return sess.account != nil && sess.account.APIKey == apiKey && sliceContains(names, sess.sub)
+	}, reason)
+}
+
+// kickSessionsWhere closes every live session match selects. Sessions are
+// located via reg.Snapshot() and closed with a readable reason; Close is
+// idempotent (closeOnce), so racing with the holder's own teardown is safe.
+// It returns the number of sessions closed.
+func (s *Server) kickSessionsWhere(match func(*Session) bool, reason string) int {
 	deadline := time.Now().Add(5 * time.Second) // #366: caller-facing budget
 	n := 0
 	var remainder []*Session
 	for _, sess := range s.reg.Snapshot() {
-		if sess.account == nil || sess.account.APIKey != apiKey {
+		if !match(sess) {
 			continue
 		}
 		if time.Now().After(deadline) {
