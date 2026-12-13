@@ -190,12 +190,12 @@ systemctl restart etunneld
 
 | 变量 | 含义 | 现值（2026-12-13） |
 |---|---|---|
-| `PARTNER_BURROW_TOKEN` | 调用方令牌（`Authorization: Bearer`），64 位 hex 随机串 | 已配。本机副本 `~/.etunnel/partner-burrow.token`（Mac Studio，600）；Burrow 侧从这个文件取值。**令牌值不进仓库、不进聊天、不落终端输出** |
+| `PARTNER_BURROW_TOKEN` | 调用方令牌（`Authorization: Bearer`），64 位 hex 随机串 | 已配。本机副本 `~/.etunnel/partner-burrow.token`（Mac Studio，600）；Burrow 侧从这个文件取值，放进它各环境的密钥 `burrow-etunnel`：目前是 burrow-test，上线时是 Burrow 生产；它的灾备备用主机（Hostinger）用**同一枚**令牌，这样切换期间也能卖——owner 2026-12-13 同意。**令牌值不进仓库、不进聊天、不落终端输出** |
 | `PARTNER_BURROW_PRODUCTS` | 对方的商品 ID → etunnel 目标，`id:target;id:target`；目标只能是 `short-domain-1/2/3` 或 `custom-domain` | `dev.burrow.domain.1:short-domain-1;dev.burrow.domain.2:short-domain-2;dev.burrow.domain.3:short-domain-3;dev.burrow.domain.fixed:custom-domain` |
 | `PARTNER_BURROW_BUNDLE_ID` | 对方 App 的 bundle id（它的交易和通知里的 `bundleId`） | 未配，默认 `dev.burrow.Burrow` |
 
 - 验收：启动日志出现 `partner: burrow API enabled (bundle …, N products)`；`curl -s -o /dev/null -w '%{http_code}' https://t.etun.uk/api/partner/v1/domains/stock` 无令牌回 **401**（未启用时是 404）。配置写错时启动日志是 `partner: PARTNER_BURROW_PRODUCTS: …` 警告行，写错的那个商品不会进映射。
-- 轮换令牌：本机 `openssl rand -hex 32 > ~/.etunnel/partner-burrow.token` → 经 ssh 的标准输入写进服务器（远端 `printf "PARTNER_BURROW_TOKEN=%s\n" "$(cat)"`，先备份 `billing.env`）→ 重启 → 通知 Burrow 侧换上新文件里的值。对方拿着旧令牌的请求会得到 401。
+- 轮换令牌：本机 `openssl rand -hex 32 > ~/.etunnel/partner-burrow.token` → 经 ssh 的标准输入写进服务器（远端 `printf "PARTNER_BURROW_TOKEN=%s\n" "$(cat)"`，先备份 `billing.env`）→ 重启 → 通知 Burrow 侧换上新文件里的值。旧令牌在重启那一刻就失效、没有并行期，所以要和 Burrow 约好时间，并让它把所有环境一起换：burrow-test、Burrow 生产、备用主机（Hostinger）。任何一处说主机可能已泄露，也要走这一步。对方拿着旧令牌的请求会得到 401。
 - 关闭：删掉或清空 `PARTNER_BURROW_TOKEN` 后重启，接口立即回到 404。已建立的 `source=burrow` 账号和购买记录不受影响，对方的 App 只是拿不到新数据。
 - Apple 的 App Store Server Notifications 先到 Burrow 的后端，再由它转发到 `POST /api/partner/v1/apple/notifications`；Apple 不直接连 etunnel。
 - 只有一套环境：联调就是对生产，用 Apple 沙盒购买（生产 `APPLE_IAP_SANDBOX_EMAILS=*`）。

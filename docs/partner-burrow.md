@@ -312,10 +312,16 @@ endpoint 6. Nothing is reserved.
   are accepted there as well. etunnel has no separate test environment:
   integration runs against production with sandbox purchases, and the test
   accounts can be removed with `DELETE /api/partner/v1/accounts/apple/{subject}`.
-- The token lives in the server's `/etc/etunnel/billing.env` and in
-  `~/.etunnel/partner-burrow.token` on the owner's machine. Its value never
-  goes into a repository or a chat message; hand over the file. Rotating it
-  is one restart: write the new value to the server, restart, hand Burrow
-  the new file. Requests with the old token answer 401.
+- The token lives in the server's `/etc/etunnel/billing.env`, in
+  `~/.etunnel/partner-burrow.token` on the owner's machine, and in Burrow's
+  environments as the secret `burrow-etunnel`: its test cluster now, its
+  production environment at launch. Burrow's standby host (Hostinger) gets
+  the same token, so that it can sell during a failover - the owner agreed
+  to that on 2026-12-13. Its value never goes into a repository or a chat
+  message; hand over the file. Rotating it is one restart: write the new
+  value to the server, restart, and Burrow updates every environment from
+  the new file. The old token stops working at the restart, with no overlap,
+  so agree on a moment first; rotate as well as soon as any host that holds
+  the token may have been exposed. Requests with the old token answer 401.
 - The etunnel app needs no change. Its lists and the web portal show 1-3
   character purchases only; a fixed subdomain is bought and managed in Burrow.
