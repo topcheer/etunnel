@@ -174,6 +174,21 @@ is the credential for your tunnels.</li>
 <li><strong>Plan and subscription state</strong> - which tier is active and when
 it expires.</li>
 <li><strong>Custom subdomains</strong> - the names you register on your account.</li>
+<li><strong>Purchased subdomains</strong> - the short or fixed subdomain a
+purchase pays for, its expiry, and the App Store transaction or order ids
+that paid for it, so that the purchase can be renewed, restored or refunded.</li>
+<li><strong>Data a partner app sends</strong> - another app of the same developer
+(currently Burrow) lets you buy an etunnel subdomain inside it. For that, its
+servers send etunnel your Apple user identifier and - only if that app passes
+them on - your e-mail address and display name; the names you check or ask
+suggestions for; Apple's signed purchase records and refund notices for the
+subdomain products; and a deletion request when you delete your account there.
+Such an account is found by the Apple user identifier: if you have signed in
+to etunnel with Apple before, it is your existing account; otherwise a
+separate account is created. An account created without an e-mail address
+uses the Apple user identifier followed by
+<code>@users.noreply.apple.com</code> as its address. Lawful basis:
+performance of a contract.</li>
 <li><strong>Technical data</strong> - the IP address and User-Agent of connecting
 clients, request metadata for tunnels, and aggregate byte counts, kept to
 operate the service, rate-limit abuse and diagnose faults. When the operator
@@ -201,6 +216,16 @@ authenticates you and shares your email and display name with us.</li>
 <li><strong>Payment providers</strong> (PayPal, NOWPayments) process the payment
 and tell us that it succeeded, together with the email and plan that were
 attached to the order.</li>
+<li><strong>Apple's App Store</strong> processes in-app purchases, made in the
+etunnel app or in a partner app. To confirm that a purchase is real, etunnel
+asks Apple's servers for the record of that transaction.</li>
+<li><strong>Telegram</strong> delivers the operator's administrative alerts,
+for example when a tunnel starts (subdomain, account email, IP address and a
+region label) and when a plan is bought or a payment fails (account email,
+plan).</li>
+<li><strong>Partner apps</strong> (see section 1) send etunnel the data listed
+there. In return they receive the etunnel key and the purchase token of the
+account they asked for, and the email address on that account.</li>
 <li><strong>DNS and CDN providers</strong> (for example Cloudflare) resolve the
 domain and may see visitor IP addresses as any authoritative DNS or edge
 provider does.</li>
@@ -215,8 +240,20 @@ as needed for accounting and legal obligations. An account that has never paid
 and has been inactive may be removed.</li>
 <li>An account that has ever paid is retained after it lapses so that support,
 refund requests and re-subscription remain possible.</li>
+<li>Purchased subdomains: a purchase covers 30 days. Its record is removed
+when it expires without a renewal, or at once when it is refunded, and the
+name is released with it. The last 50 App Store transaction ids stay on the
+account so that the same purchase is not applied twice.</li>
+<li>Tunnel sessions: for every tunnel session a record is kept with the
+account email (for signed-in tunnels), the connecting IP address, the
+subdomain, the plan, and the start and end time. It is an audit record with
+no automatic expiry; the operator archives it by hand.</li>
 <li>Session cookies expire after 30 days or when you sign out.</li>
-<li>Request logs are short-lived operational data and are rotated.</li>
+<li>Request and server logs are operational data, rotated by size; they
+typically cover a few weeks. Server logs include the email address of the
+account an event is about.</li>
+<li>Backups: before a software update the operator takes a database backup
+and keeps it until it is removed by hand.</li>
 </ul>
 
 <h2>4. Your rights</h2>
@@ -228,8 +265,13 @@ neither), and not to be discriminated against for exercising them.</p>
 <ul>
 <li><strong>Access and correction</strong>: your account page shows the email,
 plan, expiry and custom subdomains we hold.</li>
-<li><strong>Deletion</strong>: "Close account" on the account page deletes the
-account, its API key and its subdomains immediately.</li>
+<li><strong>Deletion</strong>: "Close account" on the account page deletes
+the account, its API key, its subdomains and its purchase records
+immediately. A partner app asks for the same deletion when you delete your
+account there, for the etunnel account it created. Deleting an account does
+not remove what was already written elsewhere: the session records of the
+tunnels it ran, the server logs, the alerts already sent to the operator,
+and the backups taken before the deletion.</li>
 <li><strong>Anything else</strong>: write to
 <a href="mailto:info@` + d + `">info@` + d + `</a> and we will respond within
 30 days.</li>

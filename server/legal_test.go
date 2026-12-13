@@ -26,7 +26,12 @@ func TestLegalPages(t *testing.T) {
 		"/privacy": {
 			handle: s.handlePrivacy,
 			want: []string{"Privacy Policy", "What we collect", "Your rights",
-				"we do not sell", "info@"},
+				"we do not sell", "info@",
+				// What a reader of a partner app's policy is sent here for.
+				"Purchased subdomains", "Data a partner app sends",
+				"users.noreply.apple.com", "Apple's App Store", "Telegram",
+				"Tunnel sessions", "no automatic expiry", "Backups",
+				"Deleting an account does", "already sent to the operator"},
 		},
 	}
 	for path, c := range cases {
