@@ -263,7 +263,7 @@ endpoint 6. Nothing is reserved.
 | call | purpose |
 |---|---|
 | `POST /api/me/domain` `{"domain":"foo"}` | bind an unpicked unit (short or fixed) to a name |
-| `DELETE /api/me/domain` | remove the name (kept reserved for its owner until expiry) |
+| `DELETE /api/me/domain/{domain}` | remove the name (kept reserved for its owner until expiry). The name is part of the path; without it the call answers `400 domain required` |
 | `POST /api/me/domain/renew` `{"domain":"foo"}` | arm a renewal in the renewal window (`409` before it opens) |
 | `GET /api/me` | `shortDomains` (1-3 characters) and `customDomains` (4-63): name, expiry, state |
 
