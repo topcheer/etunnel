@@ -84,7 +84,8 @@ differences: the name is 4-63 characters long, and it is never sold out.
 
 ## Endpoints
 
-Base URL is etunnel's public base URL (`https://t.etun.uk` in production).
+Base URL is etunnel's public base URL (`https://t.etun.uk` in production). A
+purchased name is served under that host, see "Using the purchase" below.
 
 ### 1. `POST /api/partner/v1/accounts` - find or create the account
 
@@ -259,6 +260,12 @@ generated: Burrow can generate its own candidates and check each with
 endpoint 6. Nothing is reserved.
 
 ## Using the purchase (existing etunnel endpoints, `Authorization: Bearer <apiKey>`)
+
+The name is served at `https://<name>.` followed by the base URL's host:
+`https://mycheck.t.etun.uk` in production. `etun.uk` on its own hosts only the
+website and the tunnel server (`t`); `<name>.etun.uk` does not exist. No DNS
+record is created per name - everything under the base URL's host is covered
+by one wildcard record and one wildcard certificate.
 
 | call | purpose |
 |---|---|
