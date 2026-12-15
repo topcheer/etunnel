@@ -200,3 +200,27 @@ systemctl restart etunneld
 - 关闭：删掉或清空 `PARTNER_BURROW_TOKEN` 后重启，接口立即回到 404。已建立的 `source=burrow` 账号和购买记录不受影响，对方的 App 只是拿不到新数据。
 - Apple 的 App Store Server Notifications 先到 Burrow 的后端，再由它转发到 `POST /api/partner/v1/apple/notifications`；Apple 不直接连 etunnel。
 - 只有一套环境：联调就是对生产，用 Apple 沙盒购买（生产 `APPLE_IAP_SANDBOX_EMAILS=*`）。
+
+### 8.1 首次真机联调（2026-12-15 20:22–20:49，北京时间）
+
+owner 决定全程走 Burrow 的**正式环境**（TestFlight 1.3.1 (2) → Burrow 生产网关 → etunnel 生产），不切测试环境；Burrow 侧为此打开了正式环境的 etunnel 接口，并发布了一处改动：映射商品的苹果通知先转发给 etunnel、再过它自己的沙盒环境门。
+
+真实走过并成立的：
+- **关联**：按 Apple 用户编号关联到一个**已存在**的 etunnel 账号（owner 本人 12-07 建的 Starter 账号，应答 `created=false`）。经合作方新建账号这条路径这次没有走到。
+- **购买校验**：固定名 `mycheck`（`dev.burrow.domain.fixed`，沙盒购买）经合作方校验 200，记录入账，有效期到 2027-01-14。
+- **隧道**：用这个名字建立隧道（Starter，`custom=true`），`https://mycheck.t.etun.uk` 公网 200。
+
+无结论：
+- **配额检查**（用同一账号绑一个普通名字再删）：该账号的普通名字名额早已占满（Starter 上限 1 个，已有 `njis`、`bjk`），绑定回 403 `tier domain limit reached`，与购买无关。这条规则目前只有自动测试覆盖（`136e43b`）。
+
+没验到：
+- **退款 → 收回名字 → 关隧道**。`reportaproblem.apple.com` 不显示沙盒购买，Apple 也没有别的沙盒退款途径，当晚没有发生退款。`d91dd5f` 在生产上仍是零次真实运行，要等四个商品过审后用一笔真实购买退一次来验。
+
+跳过：删除 etunnel 账号（那是 owner 的真实账号，合作方删除也会被拒）。
+
+当晚查出并已改的三处：
+- 合同没写名字挂在 base URL 的主机名下。Burrow 的 App 把地址显示成 `<名字>.etun.uk`（这个域名下只有根域名、`t`、`www` 三条记录，没有泛解析），正确是 `https://<名字>.t.etun.uk`。合同已补（`275b74c`），App 待改。
+- 解除绑定的路由漏了路径里的名字（`bdc1964`）。
+- 名字建议接口的 `seed` 是必填，合同没明说。Burrow 的网关不带 seed 得 400；未改，Burrow 先在 App 里带上。
+
+留在生产上的：owner 账号里一条沙盒购买记录（`mycheck`，到 2027-01-14，不清）和这次隧道的会话记录。观察工具：`~/.etunnel/partner-joint-observe.sh`、`~/.etunnel/joint-run-checklist.md`。
