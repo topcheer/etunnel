@@ -5,49 +5,136 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
+// freePort returns a TCP port that was free a moment ago.
 func freePort(t *testing.T) int {
 	t.Helper()
-	// #237: mesh gossip binds at advertise+100, and the ephemeral range reaches
-	// 65535; a port >= 65436 made TestMeshOwnerMapBounded fail ~1/8 runs with
-	// an unrelated-looking "bind: invalid argument". Retry until there is room.
-	for i := 0; i < 64; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		if p < 65436 {
-			return p
-		}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("could not obtain a port below 65436 after 64 tries")
-	return 0
+	p := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return p
+}
+
+// gossipPortFree reports whether memberlist can bind port right now. It
+// listens on a wildcard address for UDP and for TCP, so that is what the
+// probe binds too: a loopback-only TCP probe passes where memberlist then
+// fails, because a wildcard bind shares a port with a loopback listener on
+// BSD and says nothing about UDP sockets.
+func gossipPortFree(port int) bool {
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		return false
+	}
+	tcp, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		udp.Close()
+		return false
+	}
+	tcp.Close()
+	udp.Close()
+	return true
+}
+
+// addrInUse reports whether a router failed because another socket took its
+// gossip port between the probe and memberlist's bind.
+func addrInUse(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE) || strings.Contains(err.Error(), "address already in use")
+}
+
+// newMeshAt starts one mesh router and returns it with its advertise port;
+// the caller closes it.
+//
+// Gossip binds at advertise+100 (router_mesh.go), so that is the port to
+// probe. An earlier version probed the advertise port instead and bound
+// advertise+100 unchecked. On the dev machine TCP ports are handed out in
+// order and UDP ports at random, so the unchecked port was always one that
+// other sockets had been given shortly before: with other agents' test
+// suites running (load ~10), 2 of 4 full `go test ./...` runs failed on
+// 2026-12-18 with "bind: address already in use", while every mesh test
+// passed 15 of 15 times alone. #237 was the same unchecked port running past
+// 65535. A port lost between the probe and the bind is retried on a fresh
+// one.
+func newMeshAt(t *testing.T, name string) (*meshRouter, int) {
+	t.Helper()
+	// #186: mesh gossip is fail-closed on a shared secret; tests share one.
+	t.Setenv("ETUNNEL_MESH_SECRET", "test-shared-key")
+	for attempt := 1; attempt <= 32; attempt++ {
+		gossip := freePort(t)
+		if gossip < 101 || !gossipPortFree(gossip) {
+			continue
+		}
+		advertise := gossip - 100
+		r, err := newMeshRouter(fmt.Sprintf("127.0.0.1:%d", advertise), "", name)
+		if err == nil {
+			return r, advertise
+		}
+		if !addrInUse(err) {
+			t.Fatalf("mesh %s: %v", name, err)
+		}
+		t.Logf("mesh %s: gossip port %d was taken after the probe (attempt %d of 32)", name, gossip, attempt)
+	}
+	t.Fatalf("mesh %s: no gossip port stayed free for 32 attempts", name)
+	return nil, 0
 }
 
 func newTestMesh(t *testing.T, name string) (*meshRouter, int) {
 	t.Helper()
-	// #186: mesh gossip is fail-closed on a shared secret; tests share one.
-	t.Setenv("ETUNNEL_MESH_SECRET", "test-shared-key")
-	port := freePort(t)
-	// memberlist binds both its gossip port and a TCP probe port; use the
-	// same number for simplicity of advertise and a second free port for
-	// the internal HTTP listener the Forward target needs.
-	r, err := newMeshRouter(fmt.Sprintf("127.0.0.1:%d", port), "", name)
-	if err != nil {
-		t.Fatalf("mesh %s: %v", name, err)
-	}
+	r, port := newMeshAt(t, name)
 	t.Cleanup(func() { r.Close() })
 	return r, port
+}
+
+// The probe must see exactly what memberlist cannot share a port with: a
+// wildcard TCP listener, or any UDP socket, on the gossip port.
+func TestMeshGossipPortProbeSeesWhatMemberlistBinds(t *testing.T) {
+	port := freePort(t)
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		t.Skipf("could not take UDP port %d for the test: %v", port, err)
+	}
+	if gossipPortFree(port) {
+		t.Fatalf("probe calls port %d free while a wildcard UDP socket holds it", port)
+	}
+	udp.Close()
+
+	tcp, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		t.Skipf("could not take TCP port %d for the test: %v", port, err)
+	}
+	if gossipPortFree(port) {
+		t.Fatalf("probe calls port %d free while a wildcard TCP listener holds it", port)
+	}
+	tcp.Close()
+}
+
+// A busy machine: other agents' test suites keep wildcard listeners and UDP
+// sockets across the ephemeral range. Routers must still start.
+func TestMeshRoutersStartWhileOtherSocketsFillThePortRange(t *testing.T) {
+	for i := 0; i < 120; i++ {
+		if l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero}); err == nil {
+			t.Cleanup(func() { l.Close() })
+		}
+		if s, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero}); err == nil {
+			t.Cleanup(func() { s.Close() })
+		}
+	}
+	for i := 0; i < 6; i++ {
+		r, _ := newMeshAt(t, fmt.Sprintf("busy-%d", i))
+		r.Close()
+	}
 }
 
 func TestMeshOwnershipGossipAndForward(t *testing.T) {
@@ -114,11 +201,7 @@ func TestMeshOwnershipGossipAndForward(t *testing.T) {
 // #120: Close must release the claim-broadcast goroutine (stopCh closed,
 // Once-guarded) and a second Close must not panic.
 func TestMeshCloseStopsClaimBroadcast(t *testing.T) {
-	t.Setenv("ETUNNEL_MESH_SECRET", "test-shared-key")
-	r, err := newMeshRouter(fmt.Sprintf("127.0.0.1:%d", freePort(t)), "", "close-test")
-	if err != nil {
-		t.Fatalf("mesh: %v", err)
-	}
+	r, _ := newMeshAt(t, "close-test")
 	if err := r.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -145,11 +228,7 @@ func TestMeshRouterRequiresSharedSecret(t *testing.T) {
 // dropped before it can touch the owner map; one from a member address is
 // still accepted.
 func TestMeshDropsEventsFromUnknownPeer(t *testing.T) {
-	t.Setenv("ETUNNEL_MESH_SECRET", "test-shared-key")
-	r, err := newMeshRouter(fmt.Sprintf("127.0.0.1:%d", freePort(t)), "", "lonely")
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, _ := newMeshAt(t, "lonely")
 	t.Cleanup(func() { r.Close() })
 	// 203.0.113.x is TEST-NET-3: a literal IP (resolves offline) that matches
 	// no memberlist member.
@@ -168,11 +247,7 @@ func TestMeshDropsEventsFromUnknownPeer(t *testing.T) {
 
 // #186: the owner map is bounded; a claim flood cannot grow it without limit.
 func TestMeshOwnerMapBounded(t *testing.T) {
-	t.Setenv("ETUNNEL_MESH_SECRET", "test-shared-key")
-	r, err := newMeshRouter(fmt.Sprintf("127.0.0.1:%d", freePort(t)), "", "cap")
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, _ := newMeshAt(t, "cap")
 	t.Cleanup(func() { r.Close() })
 	subs := make([]string, meshMaxOwnerEntries+50)
 	for i := range subs {
