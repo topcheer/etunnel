@@ -27,10 +27,11 @@ ETUNNEL_SERVER="ws://127.0.0.1:$WS/tunnel" ETUNNEL_RECONNECT=0 ETUNNEL_EDGE_PROB
 for _ in $(seq 20); do grep -q '^HOSTHDR' "$FX" && break; sleep 0.2; done
 grep '^HOSTHDR' "$FX" | sed 's/^/    /' || true
 
-if grep -q '^HOSTHDR 200 host=pub.example.test xfh=pub.example.test' "$FX"; then
-    echo "PASS: c_host_header (local backend saw Host == X-Forwarded-Host)"
+if grep -q '^HELLO ok' "$FX" \
+    && grep -q '^HOSTHDR 200 host=pub.example.test xfh=pub.example.test cookie=a=1; b=2 auth=Bearer tok custom=v1,v2' "$FX"; then
+    echo "PASS: c_host_header (Host/X-Forwarded-Host and every other request header forwarded)"
     exit 0
 fi
-echo "FAIL: local backend did not see Host == pub.example.test"
+echo "FAIL: local backend did not see Host/X-Forwarded-Host or the forwarded headers"
 sed 's/^/    /' /tmp/c_hosthdr.err | head -5
 exit 1

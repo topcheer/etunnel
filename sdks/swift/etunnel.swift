@@ -222,12 +222,24 @@ public final class Etunnel: @unchecked Sendable {
         self.task = session.webSocketTask(with: u, protocols: ["etunnel-v1"])
     }
 
-    public func connect(token: String? = nil, subdomain: String? = nil, resume: String? = nil) async throws -> String {
+    public func connect(token: String? = nil, subdomain: String? = nil, resume: String? = nil,
+                        policy: String? = nil) async throws -> String {
         task.resume()
         var hello: [String: Any] = ["type": "hello", "proto": 1, "client": "etunnel-swift/\(etunnelSDKVersion)", "version": etunnelSDKVersion]
         if let t = token { hello["token"] = t }
         if let s = subdomain { hello["subdomain"] = s }
         if let r = resume, !r.isEmpty { hello["resume"] = r }
+        if let p = policy, !p.isEmpty {
+            // JSONSerialization embeds the object; a quoted string would be
+            // rejected by the server as a malformed policy.
+            guard let pd = p.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: pd),
+                  obj is [String: Any] else {
+                throw NSError(domain: "etunnel", code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "etunnel: policy must be a JSON object"])
+            }
+            hello["policy"] = obj
+        }
         let data = try JSONSerialization.data(withJSONObject: hello)
         try await task.send(.string(String(data: data, encoding: .utf8)!))
         for _ in 0..<30 {
@@ -237,6 +249,13 @@ public final class Etunnel: @unchecked Sendable {
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                let type = obj["type"] as? String {
                 if type == "welcome" {
+                    // Both-sides proto gate (PROTOCOL.md section 3): refuse a
+                    // newer protocol instead of misdecoding it as v1.
+                    if let proto = obj["proto"] as? Int, proto > 1 {
+                        throw NSError(domain: "etunnel", code: 4,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "proto_version: server speaks protocol v\(proto); update the SDK"])
+                    }
                     if let rt = obj["resumeToken"] as? String { resumeToken = rt }
                     // server-controlled field: as! here was a protocol-deviation
                     // crash (#53)
@@ -366,6 +385,20 @@ public final class Etunnel: @unchecked Sendable {
                     if hopHeaders.contains(ks.lowercased()) { continue }
                     hdrs[ks, default: []].append(vs)
                 }
+            }
+            // URLSession decodes gzip/deflate/br transparently but keeps the
+            // Content-Encoding header. Forwarding it with the decoded body
+            // makes visitors gunzip plain bytes. Drop the declaration when
+            // Foundation was the one that decoded; unknown codings (zstd, ...)
+            // are passed through untouched.
+            if let ceKey = hdrs.keys.first(where: { $0.lowercased() == "content-encoding" }) {
+                let codings = (hdrs[ceKey] ?? []).joined(separator: ",")
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                let decodedByFoundation = !codings.isEmpty && codings.allSatisfy {
+                    $0 == "gzip" || $0 == "x-gzip" || $0 == "deflate" || $0 == "br"
+                }
+                if decodedByFoundation { hdrs.removeValue(forKey: ceKey) }
             }
             let res: [String: Any] = ["type": "res", "streamId": Int(sid), "status": http.statusCode, "headers": hdrs]
             if let d = try? JSONSerialization.data(withJSONObject: res),
@@ -575,7 +608,6 @@ public struct LoginCredentials {
 public func etunnelLogin(_ server: String, openBrowser: ((String) -> Void)? = nil,
                          timeout: TimeInterval = 600,
                          queue: DispatchQueue = .global()) throws -> LoginCredentials {
-    let base = server.replacingOccurrences(of: "/", with: "", options: .backwards, range: server.range(of: "/+$", options: .regularExpression) ?? server.endIndex..<server.endIndex)
     let baseClean = String(server.reversed().drop(while: { $0 == "/" }).reversed())
     precondition(!baseClean.isEmpty, "etunnel: login: server required")
 

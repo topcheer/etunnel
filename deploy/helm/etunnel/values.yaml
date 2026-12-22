@@ -10,20 +10,26 @@ replicaCount: 3
 cluster:
   mode: mesh          # single | mesh | sticky
   sessionSecret: ""   # REQUIRED: openssl rand -hex 32; shared by all replicas
+  meshSecret: ""      # REQUIRED for mesh: openssl rand -hex 32; authenticates gossip
   gossipPort: 8180
 
 domain: t.k3s.etun.uk     # tunnel base domain
 wsPath: /tunnel
-publicScheme: https
+publicScheme: https       # scheme advertised to SDKs (TLS is terminated before the pod)
+# The chart serves plain HTTP (TLS at the ingress). Honour the forwarded
+# headers that ingress sets; only enable this when a trusted proxy overwrites
+# them (otherwise visitors could spoof their source IP).
+trustForwardedFor: true
 
 admin:
   token: ""           # admin API token; empty disables the admin API
 
 storage:
   # External Postgres (accounts). Leave empty to use a JSON file on a PVC
-  # (single-writer only - set replicaCount 1 in that case).
+  # (single-writer only: replicaCount must then be 1).
   pgDSN: ""
   redisURL: ""        # exact global limits; empty = per-replica limits
+  dataSize: 1Gi       # PVC mounted at /var/lib/etunnel (accounts.json, certs)
 
 service:
   type: ClusterIP

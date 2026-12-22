@@ -358,12 +358,18 @@ sub etunnel_connect {
     my ($lhost, $lport) = defined $local ? ($local =~ /^([^:]+):(\d+)$/) : ();
     die "bad local $local\n" unless defined $lport || $routes;
     ($lhost, $lport) = ('127.0.0.1', 0) unless defined $lport;  # unused when routes
+    my $policy;
+    if (defined $opts->{policy} && $opts->{policy} ne '') {
+        $policy = ref($opts->{policy}) ? $opts->{policy} : $JSON->decode($opts->{policy});
+        die "etunnel: policy must be a JSON object\n" unless ref($policy) eq 'HASH';
+    }
     my $ws = ws_connect($server);
     ws_send_text($ws, $JSON->encode({
         type => 'hello', proto => 1,
         ($opts->{subdomain} ? (subdomain => $opts->{subdomain}) : ()),
         ($opts->{token} ? (token => $opts->{token}) : ()),
         ($opts->{resume} ? (resume => $opts->{resume}) : ()),
+        ($policy ? (policy => $policy) : ()),
         client => "etunnel-perl/$VERSION",
         version => $VERSION,
     }));

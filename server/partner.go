@@ -437,21 +437,27 @@ func (s *Server) partnerAppleNotifications(w http.ResponseWriter, r *http.Reques
 	// with a non-2xx until this call succeeds, so Apple (and the partner) may
 	// deliver twice.
 	event := "partner:" + n.NotificationUUID
-	if paymentEventSeen(event) {
+	done, _, ok := s.paymentClaim(w, event)
+	if !ok {
+		return
+	}
+	if done {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handled": false, "status": "duplicate"})
 		return
 	}
 	handled, status, err := s.applyPartnerAppleNotification(n, strings.TrimSpace(req.Subject))
 	switch {
 	case errors.Is(err, errPartnerOtherApp):
+		s.abortPaymentEvent(event)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "notification is for another app"})
 		return
 	case err != nil:
+		s.abortPaymentEvent(event)
 		s.logf("partner: %s: notification %s/%s (%s): %v", s.partner.Name, n.NotificationType, n.Subtype, n.NotificationUUID, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "retry later"})
 		return
 	}
-	markPaymentEvent(event)
+	s.markPaymentEvent(event)
 	resp := map[string]any{"ok": true, "handled": handled}
 	if status != "" {
 		resp["status"] = status

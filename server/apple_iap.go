@@ -61,16 +61,24 @@ func (s *Server) handleAppStoreWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad notification", http.StatusBadRequest)
 		return
 	}
-	if paymentEventSeen("apple:" + n.NotificationUUID) {
+	id := "apple:" + n.NotificationUUID
+	done, claimed, ok := s.paymentClaim(w, id)
+	if !ok {
+		return
+	}
+	if done {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
 		return
 	}
 	if err := s.applyAppleNotification(n); err != nil {
+		if claimed {
+			s.abortPaymentEvent(id)
+		}
 		s.logf("appstore: %s/%s (%s): %v", n.NotificationType, n.Subtype, n.NotificationUUID, err)
 		http.Error(w, "retry later", http.StatusInternalServerError)
 		return
 	}
-	markPaymentEvent("apple:" + n.NotificationUUID)
+	s.markPaymentEvent(id)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

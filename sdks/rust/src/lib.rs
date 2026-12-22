@@ -120,6 +120,10 @@ impl fmt::Display for EdgeState {
 pub struct Options {
     pub token: Option<String>,
     pub subdomain: Option<String>,
+    /// Per-tunnel edge protection as a JSON object string (basicAuth /
+    /// allowIPs / webhooks), enforced by the server. A malformed value makes
+    /// the server reject the handshake with bad_message.
+    pub policy: Option<String>,
     /// Override the edge probe base URL (default: the tunnel's public URL).
     /// Only needed for self-hosted edges reachable under another name; the
     /// override is dialed, but `Host: <welcome.hostname>` is sent.
@@ -327,60 +331,273 @@ fn extract_num(json: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
-// Very small header-map extractor for req messages: "headers":{"K":["v"],...}
-fn extract_headers(json: &str) -> HashMap<String, Vec<String>> {
-    let mut out = HashMap::new();
-    let Some(hstart) = json.find("\"headers\":{") else { return out };
-    let body = &json[hstart + 11..];
-    // walk pairs until the matching close brace (naive but messages are flat).
-    // Iterate chars, not bytes: `byte as char` re-encoded multi-byte UTF-8
-    // header values as Latin-1 mojibake (#53 LOW).
-    let chars: Vec<char> = body.chars().collect();
-    let mut i = 0usize;
-    let mut depth = 1usize;
-    let mut cur_key = String::new();
-    let mut cur_vals: Vec<String> = Vec::new();
-    let mut in_key = false;
-    let mut in_val = false;
-    let mut buf = String::new();
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
+// --- minimal JSON scanning for control messages ----------------------------
+//
+// The control messages are small and their shape is ours, so the SDK carries a
+// tiny scanner instead of a JSON dependency. It must be correct enough to keep
+// header names and values apart: the previous hand-rolled state machine never
+// reset its current key, so every header after the first was appended to the
+// first header's value list (cookies, Authorization and X-Forwarded-Host all
+// vanished before the local request was built).
+
+fn skip_ws(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n' | '\r') {
+        *i += 1;
+    }
+}
+
+// parse_json_string reads one JSON string starting at chars[*i] (which must be
+// '"'), decodes the usual escapes and advances past the closing quote.
+fn parse_json_string(chars: &[char], i: &mut usize) -> Option<String> {
+    if chars.get(*i) != Some(&'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < chars.len() {
+        match chars[*i] {
             '"' => {
-                if in_key || in_val {
-                    if in_key { cur_key = buf.clone(); } else { cur_vals.push(buf.clone()); }
-                    buf.clear();
-                    in_key = false;
-                    in_val = false;
-                } else if cur_key.is_empty() {
-                    in_key = true;
-                } else {
-                    in_val = true;
-                }
+                *i += 1;
+                return Some(out);
             }
-            '{' | '[' => depth += 1,
-            '}' | ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    if !cur_key.is_empty() {
-                        out.insert(cur_key.clone(), cur_vals.clone());
+            '\\' => {
+                *i += 1;
+                let esc = *chars.get(*i)?;
+                *i += 1;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut cp = 0u32;
+                        for _ in 0..4 {
+                            let h = *chars.get(*i)?;
+                            *i += 1;
+                            cp = cp * 16 + h.to_digit(16)?;
+                        }
+                        // A surrogate pair encodes one code point.
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            if chars.get(*i) != Some(&'\\') || chars.get(*i + 1) != Some(&'u') {
+                                return None;
+                            }
+                            *i += 2;
+                            let mut lo = 0u32;
+                            for _ in 0..4 {
+                                let h = *chars.get(*i)?;
+                                *i += 1;
+                                lo = lo * 16 + h.to_digit(16)?;
+                            }
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                        out.push(char::from_u32(cp)?);
                     }
-                    break;
+                    _ => return None,
                 }
             }
-            ',' if depth == 1 && !cur_key.is_empty() && cur_vals.is_empty() => {
-                // next key after value list ends is handled by ':' ... fallthrough
-            }
-            ':' if depth == 1 && !cur_key.is_empty() && cur_vals.is_empty() => {}
-            _ => {
-                if in_key || in_val {
-                    buf.push(c);
-                }
+            c => {
+                out.push(c);
+                *i += 1;
             }
         }
-        i += 1;
     }
-    out
+    None
+}
+
+// skip_json_value consumes one JSON value of any shape (string, object, array,
+// number, true/false/null) and advances past it.
+fn skip_json_value(chars: &[char], i: &mut usize) -> bool {
+    skip_ws(chars, i);
+    let Some(c) = chars.get(*i).copied() else {
+        return false;
+    };
+    if c == '"' {
+        return parse_json_string(chars, i).is_some();
+    }
+    if c != '{' && c != '[' {
+        while *i < chars.len()
+            && !matches!(chars[*i], ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r')
+        {
+            *i += 1;
+        }
+        return true;
+    }
+    let mut stack: Vec<char> = vec![c];
+    *i += 1;
+    while *i < chars.len() {
+        match chars[*i] {
+            '"' => {
+                if parse_json_string(chars, i).is_none() {
+                    return false;
+                }
+            }
+            '{' => {
+                stack.push('{');
+                *i += 1;
+            }
+            '[' => {
+                stack.push('[');
+                *i += 1;
+            }
+            '}' => {
+                if stack.pop() != Some('{') {
+                    return false;
+                }
+                *i += 1;
+                if stack.is_empty() {
+                    return true;
+                }
+            }
+            ']' => {
+                if stack.pop() != Some('[') {
+                    return false;
+                }
+                *i += 1;
+                if stack.is_empty() {
+                    return true;
+                }
+            }
+            _ => *i += 1,
+        }
+    }
+    false
+}
+
+// parse_headers_object reads {"Key":["v1","v2"],...} starting at chars[*i].
+fn parse_headers_object(chars: &[char], i: &mut usize) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    if chars.get(*i) != Some(&'{') {
+        return out;
+    }
+    *i += 1;
+    loop {
+        skip_ws(chars, i);
+        match chars.get(*i) {
+            Some('}') => {
+                *i += 1;
+                return out;
+            }
+            Some('"') => {
+                let Some(key) = parse_json_string(chars, i) else {
+                    return out;
+                };
+                skip_ws(chars, i);
+                if chars.get(*i) != Some(&':') {
+                    return out;
+                }
+                *i += 1;
+                skip_ws(chars, i);
+                let mut vals: Vec<String> = Vec::new();
+                match chars.get(*i) {
+                    Some('[') => {
+                        *i += 1;
+                        loop {
+                            skip_ws(chars, i);
+                            match chars.get(*i) {
+                                Some(']') => {
+                                    *i += 1;
+                                    break;
+                                }
+                                Some('"') => {
+                                    let Some(v) = parse_json_string(chars, i) else {
+                                        return out;
+                                    };
+                                    vals.push(v);
+                                    skip_ws(chars, i);
+                                    match chars.get(*i) {
+                                        Some(',') => {
+                                            *i += 1;
+                                        }
+                                        Some(']') => {
+                                            *i += 1;
+                                            break;
+                                        }
+                                        _ => return out,
+                                    }
+                                }
+                                _ => return out,
+                            }
+                        }
+                    }
+                    Some('"') => {
+                        let Some(v) = parse_json_string(chars, i) else {
+                            return out;
+                        };
+                        vals.push(v);
+                    }
+                    _ => {
+                        if !skip_json_value(chars, i) {
+                            return out;
+                        }
+                    }
+                }
+                out.insert(key, vals);
+                skip_ws(chars, i);
+                match chars.get(*i) {
+                    Some(',') => {
+                        *i += 1;
+                    }
+                    Some('}') => {
+                        *i += 1;
+                        return out;
+                    }
+                    _ => return out,
+                }
+            }
+            _ => return out,
+        }
+    }
+}
+
+// extract_headers finds the top-level "headers" member of a req message and
+// parses its object. Looking at the top level (instead of `find("\"headers\":")`)
+// keeps a header *value* that happens to contain that text from being parsed
+// as the map.
+fn extract_headers(json: &str) -> HashMap<String, Vec<String>> {
+    let chars: Vec<char> = json.chars().collect();
+    let mut i = 0usize;
+    skip_ws(&chars, &mut i);
+    if chars.get(i) != Some(&'{') {
+        return HashMap::new();
+    }
+    i += 1;
+    loop {
+        skip_ws(&chars, &mut i);
+        match chars.get(i) {
+            Some('}') | None => return HashMap::new(),
+            Some('"') => {
+                let Some(key) = parse_json_string(&chars, &mut i) else {
+                    return HashMap::new();
+                };
+                skip_ws(&chars, &mut i);
+                if chars.get(i) != Some(&':') {
+                    return HashMap::new();
+                }
+                i += 1;
+                skip_ws(&chars, &mut i);
+                if key == "headers" {
+                    return parse_headers_object(&chars, &mut i);
+                }
+                if !skip_json_value(&chars, &mut i) {
+                    return HashMap::new();
+                }
+                skip_ws(&chars, &mut i);
+                if chars.get(i) == Some(&',') {
+                    i += 1;
+                    continue;
+                }
+                return HashMap::new();
+            }
+            _ => return HashMap::new(),
+        }
+    }
 }
 
 struct StreamBuf {
@@ -424,15 +641,16 @@ pub fn connect_with(server: &str, local_addr: &str, opts: &Options) -> Result<Tu
         opts.token.as_deref(),
         opts.subdomain.as_deref(),
         None,
+        opts.policy.as_deref(),
         EdgeProbeConfig::resolve(opts.edge_probe_url.as_deref(), opts.edge_probe_interval),
     )
 }
 
 fn connect_local(server: &str, local: Local, token: Option<&str>, subdomain: Option<&str>, resume: Option<&str>) -> Result<Tunnel, String> {
-    connect_inner(server, local, token, subdomain, resume, EdgeProbeConfig::resolve(None, None))
+    connect_inner(server, local, token, subdomain, resume, None, EdgeProbeConfig::resolve(None, None))
 }
 
-fn connect_inner(server: &str, local: Local, token: Option<&str>, subdomain: Option<&str>, resume: Option<&str>, edge_probe: Option<EdgeProbeConfig>) -> Result<Tunnel, String> {
+fn connect_inner(server: &str, local: Local, token: Option<&str>, subdomain: Option<&str>, resume: Option<&str>, policy: Option<&str>, edge_probe: Option<EdgeProbeConfig>) -> Result<Tunnel, String> {
     let mut request = server
         .into_client_request()
         .map_err(|e| format!("etunnel: bad url: {}", e))?;
@@ -495,6 +713,18 @@ fn connect_inner(server: &str, local: Local, token: Option<&str>, subdomain: Opt
         if !r.is_empty() {
             hello.push_str(&format!(",\"resume\":\"{}\"", json_escape(r)));
         }
+    }
+    // policy: raw JSON object, from Options or ETUNNEL_POLICY. The server
+    // validates it (bad_message on a malformed value), so it is appended
+    // verbatim rather than quoted as a string.
+    let policy = policy
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("ETUNNEL_POLICY").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()));
+    if let Some(p) = policy {
+        hello.push_str(",\"policy\":");
+        hello.push_str(&p);
     }
     hello.push_str(&format!(
         ",\"version\":\"{}\",\"client\":\"etunnel-rust/{}\"}}",
@@ -1121,8 +1351,9 @@ fn serve(tx: mpsc::Sender<Message>, agent: ureq::Agent, local: Local, sid: u32, 
     // through the tunnel. X-Forwarded-Host itself is still forwarded above.
     if let Some(fh) = st
         .headers
-        .get("X-Forwarded-Host")
-        .and_then(|v| v.first())
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("X-Forwarded-Host"))
+        .and_then(|(_, v)| v.first())
         .filter(|v| !v.is_empty())
     {
         rb = rb.header("Host", fh);
@@ -1157,14 +1388,22 @@ fn serve(tx: mpsc::Sender<Message>, agent: ureq::Agent, local: Local, sid: u32, 
     // 4xx/5xx both arrive here with headers + body (2.x had two branches).
     let (parts, mut rbody) = resp.into_parts();
     let status = parts.status.as_u16();
-    let mut hdrs: Vec<(String, String)> = Vec::new();
+    let mut hdrs: Vec<(String, Vec<String>)> = Vec::new();
     // #243 M6: get_all(name) returns every value - single get() returns
-    // only the first, losing repeated headers (Set-Cookie).
+    // only the first, losing repeated headers (Set-Cookie). Group them under
+    // one JSON key: a duplicate member per value made the Go server's map
+    // decode keep only the last cookie.
     for name in parts.headers.keys() {
         let name = name.as_str();
         if hop(name) { continue; }
-        for v in parts.headers.get_all(name) {
-            hdrs.push((name.to_string(), String::from_utf8_lossy(v.as_bytes()).to_string()));
+        let vals: Vec<String> = parts
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string())
+            .collect();
+        if !vals.is_empty() {
+            hdrs.push((name.to_string(), vals));
         }
     }
     let mut buf = Vec::new();
@@ -1201,7 +1440,14 @@ fn serve(tx: mpsc::Sender<Message>, agent: ureq::Agent, local: Local, sid: u32, 
 
     let hdr_json = hdrs
         .iter()
-        .map(|(k, v)| format!("\"{}\":[\"{}\"]", json_escape(k), json_escape(v)))
+        .map(|(k, vs)| {
+            let values = vs
+                .iter()
+                .map(|v| format!("\"{}\"", json_escape(v)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("\"{}\":[{}]", json_escape(k), values)
+        })
         .collect::<Vec<_>>()
         .join(",");
     tx.send(Message::Text(format!(
@@ -2041,5 +2287,52 @@ mod slow_body_tests {
         assert_eq!(body.len(), 2000, "slow body must arrive complete (got {} bytes)", body.len());
         assert!(body.iter().all(|&b| b == b'x'), "slow body content corrupted");
         assert!(clean_fin, "slow active body must end with a clean FIN, not an RST (#382)");
+    }
+}
+
+#[cfg(test)]
+mod header_parse_tests {
+    use super::extract_headers;
+    use std::collections::HashMap;
+
+    fn hv(m: &HashMap<String, Vec<String>>, k: &str) -> Vec<String> {
+        m.get(k).cloned().unwrap_or_default()
+    }
+
+    // Regression: the old state machine never reset its current key, so every
+    // header after the first became a value of the first one. Rust clients
+    // silently dropped Cookie/Authorization/Content-Type/X-Forwarded-Host.
+    #[test]
+    fn keeps_every_header_and_value() {
+        let j = r#"{"type":"req","streamId":3,"method":"GET","path":"/x","headers":{"Accept":["*/*"],"Cookie":["s=1"],"Authorization":["Bearer t"],"X-Forwarded-Host":["a.example"]}}"#;
+        let h = extract_headers(j);
+        assert_eq!(h.len(), 4, "all header names survive: {h:?}");
+        assert_eq!(hv(&h, "Accept"), vec!["*/*"]);
+        assert_eq!(hv(&h, "Cookie"), vec!["s=1"]);
+        assert_eq!(hv(&h, "Authorization"), vec!["Bearer t"]);
+        assert_eq!(hv(&h, "X-Forwarded-Host"), vec!["a.example"]);
+    }
+
+    #[test]
+    fn multi_value_and_escaped_values() {
+        let j = r#"{"headers":{"Set-Cookie":["a=1; Path=/","b=2"],"X-Q":["say \"hi\" \\ ok"],"X-U":["caf\u00e9 \ud83d\ude00"]}}"#;
+        let h = extract_headers(j);
+        assert_eq!(hv(&h, "Set-Cookie"), vec!["a=1; Path=/", "b=2"]);
+        assert_eq!(hv(&h, "X-Q"), vec![r#"say "hi" \ ok"#]);
+        assert_eq!(hv(&h, "X-U"), vec!["café 😀"]);
+    }
+
+    #[test]
+    fn ignores_headers_text_inside_other_values() {
+        let j = r#"{"path":"/x?q=\"headers\":{bad}","headers":{"A":["1"]},"tail":{"headers":{"B":["2"]}}}"#;
+        let h = extract_headers(j);
+        assert_eq!(h.len(), 1, "only the top-level headers map is read: {h:?}");
+        assert_eq!(hv(&h, "A"), vec!["1"]);
+    }
+
+    #[test]
+    fn missing_or_empty_headers_is_empty() {
+        assert!(extract_headers(r#"{"type":"req","streamId":1}"#).is_empty());
+        assert!(extract_headers(r#"{"headers":{}}"#).is_empty());
     }
 }

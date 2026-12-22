@@ -414,8 +414,11 @@ the tunnel stays connected and keeps retrying for you.</div>
   (edge-state t) / (:edge-state t) - an atom holding :unknown|:ok|:unreachable -
   and (close-reason t); two consecutive 'edge does not know this tunnel'
   answers close the tunnel with reason \"edge lost tunnel\"."
-  [server local & {:keys [token subdomain resume routes edge-probe-interval edge-probe-url]}]
-  (let [routes (when routes (normalize-routes routes))
+  [server local & {:keys [token subdomain resume policy routes edge-probe-interval edge-probe-url]}]
+  (let [policy (when policy (if (string? policy) (json/parse-string policy) policy))
+        _ (when (and policy (not (map? policy)))
+            (throw (ex-info "etunnel: policy must be a JSON object" {})))
+        routes (when routes (normalize-routes routes))
         _ (when (and routes (empty? routes))
             (throw (ex-info "etunnel: routes must not be empty" {})))
         local (when local
@@ -459,7 +462,8 @@ the tunnel stays connected and keeps retrying for you.</div>
                                     :version version}
                              subdomain (assoc :subdomain subdomain)
                              token (assoc :token token)
-                             (seq resume) (assoc :resume resume))))
+                             (seq resume) (assoc :resume resume)
+                             policy (assoc :policy policy))))
         deadline (+ (System/currentTimeMillis) 15000)]
     (while (and (nil? @state) (< (System/currentTimeMillis) deadline))
       (Thread/sleep 50))

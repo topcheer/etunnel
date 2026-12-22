@@ -121,6 +121,11 @@ type Config struct {
 	// HTTPAddr is the plain-HTTP listen address (":80"): HTTP->HTTPS redirect
 	// and ACME HTTP-01 challenges. Empty disables it.
 	HTTPAddr string
+	// InternalAddr is a plain-HTTP listener for cluster peer forwarding only
+	// (mesh/sticky). Empty disables it. Bind it to a private address: peer
+	// forwards on this listener carry X-Etunnel-Forward and are served by the
+	// proxy directly - never the portal/admin surface.
+	InternalAddr string
 	// AdminAddr is the local admin/stats listen address.
 	AdminAddr string
 	// AdminToken, when set, is required as X-Admin-Token for admin endpoints.
@@ -371,6 +376,7 @@ func (c *Config) normalize() error {
 		{"Addr", c.Addr},
 		{"HTTPAddr", c.HTTPAddr},
 		{"AdminAddr", c.AdminAddr},
+		{"InternalAddr", c.InternalAddr},
 	} {
 		if a.addr == "" {
 			continue

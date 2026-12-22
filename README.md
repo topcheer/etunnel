@@ -190,7 +190,7 @@ Every snippet is published on the landing page of the deployment
 | Elixir | `{:etunnel, "~> 1.7.35"}` | `Etunnel.start_link(server: s, local: 3000)` | [sdks/elixir](sdks/elixir/README.md) |
 | C | single file (`make`) | binary - spawn as child | [sdks/c](sdks/c/README.md) |
 | C++ | single file (`cmake`) | binary - spawn as child | [sdks/cpp](sdks/cpp/README.md) |
-| Android | `implementation("dev.ggcode:etunnel-android:1.7.35")` | `Etunnel.connect(server, 3000)` | [sdks/android](sdks/android/README.md) |
+| Android | `implementation("dev.ggcode:etunnel-android:1.7.56")` | `Etunnel.connect(server, 3000)` | [sdks/android](sdks/android/README.md) |
 | HarmonyOS | single file `Etunnel.ets` (ohpm not published yet) | `await connect(server, '3000')` | [sdks/harmonyos](sdks/harmonyos/README.md) |
 
 Registry status per package (what is really published at the current
@@ -281,8 +281,10 @@ etunneld -domain t.example.com -tls-mode static -tls-cert fullchain.pem -tls-key
 ### Tunnel policy (edge protection)
 
 An optional `policy` object in the handshake is enforced by the server on
-every visitor request, before a stream is opened to your process. Available
-in every SDK as the `policy` option (Go: `Options.Policy`):
+every visitor request, before a stream is opened to your process. Every SDK
+accepts it: Go takes `Options.Policy` and Node a plain object; the other SDKs
+take the JSON object as a string (`policy` option, or the `ETUNNEL_POLICY`
+env var for the C/C++/Rust/Lua/Ruby CLIs):
 
 ```go
 tunnel, err := etunnel.Connect(ctx, etunnel.Options{

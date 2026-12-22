@@ -653,27 +653,30 @@ the tunnel stays connected and keeps retrying for you.</div>
         /** hello frame: client string derived from VERSION plus hello.version so
          *  the server can flag client_outdated. Extracted for unit testing
          *  (no device needed). */
-        internal fun buildHello(subdomain: String?, token: String?, resume: String?): String = buildString {
+        internal fun buildHello(subdomain: String?, token: String?, resume: String?, policy: String?): String = buildString {
             append("{\"type\":\"hello\",\"proto\":1")
             subdomain?.let { append(",\"subdomain\":\"${Json.esc(it)}\"") }
             token?.let { append(",\"token\":\"${Json.esc(it)}\"") }
             // resume: server-signed token from a previous welcome; the server then
             // hands back the same subdomain instead of allocating a new one.
             resume?.takeIf { it.isNotEmpty() }?.let { append(",\"resume\":\"${Json.esc(it)}\"") }
+            policy?.takeIf { it.isNotEmpty() }?.let { append(",\"policy\":$it") }
             append(",\"client\":\"etunnel-android/$VERSION\",\"version\":\"$VERSION\"}")
         }
 
         fun connect(server: String, localPort: Int, token: String? = null, subdomain: String? = null,
-                    resume: String? = null, routes: List<Route>? = null): Etunnel {
+                    resume: String? = null, routes: List<Route>? = null,
+                    policy: String? = null): Etunnel {
             validateLocal(localPort.toString())
-            return connect(server, localPort.toString(), token, subdomain, resume, routes)
+            return connect(server, localPort.toString(), token, subdomain, resume, routes, null, null, policy)
         }
 
         /** `local` is a port number or "host:port" / "[v6]:port" (#282-5, the
          *  AGENTS.md contract allows host:port; bare host defaults to port 80). */
         fun connect(server: String, local: String, token: String? = null, subdomain: String? = null,
-                    resume: String? = null, routes: List<Route>? = null): Etunnel =
-            connect(server, local, token, subdomain, resume, routes, null, null)
+                    resume: String? = null, routes: List<Route>? = null,
+                    policy: String? = null): Etunnel =
+            connect(server, local, token, subdomain, resume, routes, null, null, policy)
 
         /** As above, plus the edge liveness probe options (PROTOCOL.md 3a):
          *  `edgeProbeUrl` overrides the probed base URL (dialed, but asked for the
@@ -681,10 +684,12 @@ the tunnel stays connected and keeps retrying for you.</div>
          *  (null or zero = 60 s default, negative = probes disabled). */
         fun connect(server: String, local: String, token: String? = null, subdomain: String? = null,
                     resume: String? = null, routes: List<Route>? = null,
-                    edgeProbeUrl: String? = null, edgeProbeInterval: Duration? = null): Etunnel {
+                    edgeProbeUrl: String? = null, edgeProbeInterval: Duration? = null,
+                    policy: String? = null): Etunnel {
+            policy?.takeIf { it.isNotEmpty() }?.let { Json.read(it) } // must be a JSON object
             val norm = routes?.let { normalizeRoutes(it) }
             if (norm != null && norm.isEmpty()) throw IllegalArgumentException("etunnel: routes must not be empty")
-            val hello = buildHello(subdomain, token, resume)
+            val hello = buildHello(subdomain, token, resume, policy)
             val h = Handler(local, norm, hello)
             // Subprotocol selection: OkHttp has no builder API for it, but it
             // honours a request Sec-WebSocket-Protocol header (and rejects the

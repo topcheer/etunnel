@@ -37,8 +37,12 @@ def compact(obj):
 
 class Echo(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = ("host=%s xfh=%s" % (self.headers.get("Host", "-"),
-                                    self.headers.get("X-Forwarded-Host", "-"))).encode()
+        body = ("host=%s xfh=%s cookie=%s auth=%s custom=%s" % (
+            self.headers.get("Host", "-"),
+            self.headers.get("X-Forwarded-Host", "-"),
+            self.headers.get("Cookie", "-"),
+            self.headers.get("Authorization", "-"),
+            ",".join(self.headers.get_all("X-Custom", []) or ["-"]))).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
@@ -102,12 +106,21 @@ def serve_ws(conn):
         conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                       "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n"
                       "Sec-WebSocket-Protocol: etunnel-v1\r\n\r\n" % accept).encode())
-        read_frame(conn)  # hello
+        # Every request header must survive into the local request, not just
+        # Host/X-Forwarded-Host (the C SDK used to forward only those two).
+        try:
+            json.loads(read_frame(conn)[1].decode())
+            print("HELLO ok", flush=True)
+        except (ValueError, UnicodeDecodeError):
+            print("HELLO bad", flush=True)
         send_frame(conn, 0x1, compact({"type": "welcome", "url": "http://fake.t.test",
                                           "hostname": "fake.t.test", "resumeToken": "tok"}))
         send_frame(conn, 0x1, compact({"type": "req", "streamId": 7, "method": "GET", "path": "/",
                                        "headers": {"Accept": ["*/*"],
-                                                   "X-Forwarded-Host": [PUB_HOST]}}))
+                                                   "X-Forwarded-Host": [PUB_HOST],
+                                                   "Cookie": ["a=1; b=2"],
+                                                   "Authorization": ["Bearer tok"],
+                                                   "X-Custom": ["v1", "v2"]}}))
         send_frame(conn, 0x2, bytes([0x02]) + struct.pack(">II", 7, 0))  # FIN
         status, body = "?", b""
         while True:

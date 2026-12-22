@@ -20,6 +20,7 @@ MANIFESTS = {
     "sdks/typescript/package.json": ("json",  "version"),
     "sdks/deno/deno.json":          ("json",  "version"),
     "composer.json":                ("json",  "version"),
+    "sdks/php/composer.json":       ("json",  "version"),
     "sdks/rust/Cargo.toml":         ("regex", r'(?m)^version = "[^"]*"'),
     # #337-4 (LOW): keep the hello client strings and Cargo.lock in the stamp
     # chain - they used to drift (etunnel-ts/1.6.11 vs VERSION 1.7.29,
@@ -76,6 +77,8 @@ MANIFESTS = {
     "sdks/scala/pom-2.13.xml":     ("nth",   ("<version>", 0)),
     "sdks/scala/pom-3.xml":        ("nth",   ("<version>", 0)),
     "sdk (go module)":              ("tag",   None),  # versioned by git tags
+    # Helm chart: appVersion is the image tag default; keep it on the release.
+    "deploy/helm/etunnel/Chart.yaml": ("regex", r'(?m)^appVersion: "[^"]*"'),
 }
 
 # Android AAR (#260): the release version lives in two places that must
@@ -109,33 +112,36 @@ def read_current(path: pathlib.Path, kind, spec):
         return got[0] if got[0] == got[1] else None
     return "tag"
 
-def stamp(path: pathlib.Path, kind, spec, v):
-    s = path.read_text()
+def stamp_content(text: str, kind, spec, v):
+    """Return (new_text, ok) without touching disk (two-phase bump)."""
     if kind == "json":
-        d = json.loads(s); d["version"] = v
-        path.write_text(json.dumps(d, indent=2) + "\n"); return True
+        d = json.loads(text); d["version"] = v
+        return json.dumps(d, indent=2) + "\n", True
     if kind == "regex":
-        m = re.search(spec, s)
-        if not m: return False
+        m = re.search(spec, text)
+        if not m: return text, False
         new = re.sub(r"[\d]+\.[\d]+\.[\d]+", v, m.group(0), count=1)
-        path.write_text(s[:m.start()] + new + s[m.end():]); return True
+        return text[:m.start()] + new + text[m.end():], True
     if kind == "nth":
         tag, _ = spec
-        m = re.search(re.escape(tag) + r"([^<]*)", s)
-        if not m: return False
-        path.write_text(s[:m.start()] + tag + v + s[m.end():]); return True
+        m = re.search(re.escape(tag) + r"([^<]*)", text)
+        if not m: return text, False
+        return text[:m.start()] + tag + v + text[m.end():], True
     if kind == "gradle":
         for pat in (ANDROID_VERSION_LINE, ANDROID_COORDS_LINE):
-            m = re.search(pat, s)
-            if not m: return False
+            m = re.search(pat, text)
+            if not m: return text, False
             new = re.sub(r"[\d]+\.[\d]+\.[\d]+", v, m.group(0), count=1)
-            s = s[:m.start()] + new + s[m.end():]
-        path.write_text(s); return True
-    return True
+            text = text[:m.start()] + new + text[m.end():]
+        return text, True
+    return text, True
 
 def bump(v):
+    """Two-phase stamp: validate and compute every manifest first, then write.
+    A missing pattern can no longer leave a half-stamped tree."""
+    plan = []          # (path, new_text)
+    lua_plan = None    # (old_path, new_path, new_text)
     errors = []
-    lua_done = False
     for name, (kind, spec) in MANIFESTS.items():
         if kind == "lua":
             rocks = sorted((ROOT / "sdks/lua").glob("*.rockspec"))
@@ -145,30 +151,13 @@ def bump(v):
             cur = rocks[0]
             body = cur.read_text()
             body = re.sub(r'(?m)^version = "[^"]*"', f'version = "{v}-1"', body, count=1)
-            # #417 E28: the rockspec pins source.tag (git+https source). Rename-only
-            # stamping shipped v1.7.35 with tag = "v1.4.0" -> `luarocks install`
-            # fetched a tree without etunnel.lua at the expected path. Stamp it.
+            # #417 E28: stamp source.tag too, or luarocks fetches a stale tree.
             stamped = re.sub(r'(?m)^(\s*)tag = "v[^"]*"', rf'\1tag = "v{v}"', body, count=1)
             if stamped == body and f'tag = "v{v}"' not in body:
                 errors.append(f"lua: {cur.name} has no source.tag to stamp")
-            body = stamped
-            # ggcode.etunnel-<ver>-1.rockspec
-            new_name = f"ggcode.etunnel-{v}-1.rockspec"
-            newp = cur.with_name(new_name)
-            newp.write_text(body)
-            if newp != cur:
-                cur.unlink()
-                # Stage the rename ourselves: a plain `git add -u` (or `-A`
-                # from a release script) only records the deletion of the
-                # old path; the new file stays untracked and CI checks out
-                # a tree with zero rockspecs (v1.6.10 burned a version on
-                # exactly this). Self-contained beats docs.
-                import subprocess
-                r = subprocess.run(["git", "add", "--", str(newp), str(cur)], cwd=ROOT)
-                if r.returncode != 0:
-                    errors.append(f"lua: rockspec staged failed (git add)")
-            lua_done = True
-            print(f"  lua: {new_name}")
+                continue
+            newp = cur.with_name(f"ggcode.etunnel-{v}-1.rockspec")
+            lua_plan = (cur, newp, stamped)
             continue
         p = ROOT / name
         if kind in ("tag", "jar"):
@@ -176,16 +165,47 @@ def bump(v):
             continue
         if not p.exists():
             errors.append(f"{name}: file missing"); continue
-        if not stamp(p, kind, spec, v):
+        new_text, ok = stamp_content(p.read_text(), kind, spec, v)
+        if not ok:
             errors.append(f"{name}: pattern not found"); continue
-        got = read_current(p, kind, spec)
-        if got != v:
-            errors.append(f"{name}: stamped but readback={got}"); continue
-        print(f"  {name}: {v}")
-    if not lua_done:
+        plan.append((p, new_text))
+    if lua_plan is None:
         errors.append("lua: rockspec not processed")
     if errors:
-        print("FAILED entries:\n  " + "\n  ".join(errors)); sys.exit(1)
+        print("FAILED entries (nothing written):\n  " + "\n  ".join(errors)); sys.exit(1)
+
+    # Write phase with rollback: on a write error, restore every file we
+    # already touched so a failed release never leaves a mixed tree.
+    written = []  # (path, original_text)
+    try:
+        for p, new_text in plan:
+            original = p.read_text()
+            p.write_text(new_text)
+            written.append((p, original))
+            got = read_current(p, MANIFESTS[str(p.relative_to(ROOT))][0], MANIFESTS[str(p.relative_to(ROOT))][1])
+            if got != v:
+                raise RuntimeError(f"{p.relative_to(ROOT)}: stamped but readback={got}")
+            print(f"  {p.relative_to(ROOT)}: {v}")
+        if lua_plan:
+            cur, newp, body = lua_plan
+            original = cur.read_text()
+            newp.write_text(body)
+            if newp != cur:
+                cur.unlink()
+            import subprocess
+            r = subprocess.run(["git", "add", "--", str(newp), str(cur)], cwd=ROOT)
+            if r.returncode != 0:
+                raise RuntimeError("lua: rockspec staged failed (git add)")
+            written.append((cur, original))
+            print(f"  lua: {newp.name}")
+    except Exception as e:
+        for p, original in reversed(written):
+            try:
+                p.write_text(original)
+            except OSError:
+                pass
+        print(f"FAILED while writing: {e}\n  all written files were restored; nothing else changed")
+        sys.exit(1)
     VERSION_FILE.write_text(v + "\n")
     append_changelog(v)
     print(f"VERSION -> {v} ; all manifests verified in one pass")
@@ -193,6 +213,8 @@ def bump(v):
 def check(expect=None):
     v = expect or ver()
     bad = []
+    if expect and ver() != expect:
+        bad.append(f"VERSION: {ver()} (want {expect})")
     for name, (kind, spec) in MANIFESTS.items():
         if kind in ("tag", "jar"):
             continue

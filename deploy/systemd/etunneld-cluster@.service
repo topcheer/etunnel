@@ -9,11 +9,14 @@ Wants=network-online.target
 # Environment lines below so a template unit can drive N nodes.
 EnvironmentFile=/etc/etunnel/cluster.env
 # Instance %i is the node number (1, 2, 3...). Each node binds its own
-# public HTTPS port (2044x), its own gossip ports (794x tcp+udp) and a
-# local admin port. Node 1 is the mesh seed.
+# public HTTPS port (2044x), its own gossip ports (2054x tcp+udp), a plain
+# peer-forwarding port (2047x; cross-peer forward is HTTP, TLS is only on the
+# public listener) and a local admin port. Node 1 is the mesh seed.
 Environment=ETUNNEL_CLUSTER=mesh
 Environment=ETUNNEL_NODE_ID=etunneld-%i
-Environment=ETUNNEL_ADVERTISE=127.0.0.1:2044%i
+# Peers forward to the internal plain listener, not the TLS public port.
+Environment=ETUNNEL_ADVERTISE=127.0.0.1:2047%i
+Environment=ETUNNEL_GOSSIP_PORT=2054%i
 Environment=ETUNNEL_JOIN=127.0.0.1:20541
 # Site-specific values (ETUNNEL_DOMAIN, ETUNNEL_DNS_PROVIDER,
 # ETUNNEL_ACME_EMAIL, ETUNNEL_ACME_CA) come from cluster.env above so this
@@ -23,6 +26,7 @@ ExecStart=/opt/etunnel/etunneld \
   --addr 127.0.0.1:2044%i \
   --http-addr 127.0.0.1:2045%i \
   --admin-addr 127.0.0.1:2046%i \
+  --internal-addr 127.0.0.1:2047%i \
   --tls-mode dns \
   --dns-provider ${ETUNNEL_DNS_PROVIDER} \
   --acme-dir /var/lib/etunnel/acme \

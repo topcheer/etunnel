@@ -39,10 +39,10 @@ import (
 const meshMaxOwnerEntries = 1 << 16
 
 type meshRouter struct {
-	self   string // our advertise address
-	ml     *memberlist.Memberlist
-	hc     *http.Client // for Forward
-	fwdHdr string       // header marking an already-forwarded request
+	self      string // our advertise address
+	ml        *memberlist.Memberlist
+	hc        *http.Client // for Forward
+	fwdSecret []byte       // signs the loop-guard header (nil = private-IP fallback)
 	// stopCh releases the claim-broadcast goroutine in Close; stopOnce
 	// guards it against a double Close panic (agent teardown can race the
 	// embedder's explicit Close).
@@ -73,7 +73,7 @@ func newMeshRouter(advertise, join, nodeID string) (*meshRouter, error) {
 	r := &meshRouter{
 		self:       advertise,
 		hc:         &http.Client{Timeout: 30 * time.Second},
-		fwdHdr:     "X-Etunnel-Forward",
+		fwdSecret:  clusterForwardSecret(),
 		owner:      map[string]string{},
 		ours:       map[string]bool{},
 		peerIPs:    map[string][]net.IP{},
@@ -315,10 +315,10 @@ func (r *meshRouter) Forward(sub string, w http.ResponseWriter, req *http.Reques
 	// #321 LOW3: mirror the sticky router (#295) - the loop-guard header is
 	// only trusted from internal peers; a public visitor forging it could
 	// force a selective 404.
-	if req.Header.Get(r.fwdHdr) != "" && !isInternalPeer(req.RemoteAddr) {
-		req.Header.Del(r.fwdHdr)
+	if req.Header.Get(ForwardHeader) != "" && !forwardHeaderAcceptable(req, r.fwdSecret) {
+		req.Header.Del(ForwardHeader)
 	}
-	if req.Header.Get(r.fwdHdr) != "" {
+	if req.Header.Get(ForwardHeader) != "" {
 		return false // forwarding loop guard
 	}
 	target := r.Lookup(sub)
@@ -329,7 +329,7 @@ func (r *meshRouter) Forward(sub string, w http.ResponseWriter, req *http.Reques
 	if hasUpgrade(req.Header) {
 		// #235: upgrades need the raw hijacked pipe; http.Client turns a
 		// 101 into a one-way stream and corrupts the exchange.
-		return forwardUpgraded(target, w, req, r.fwdHdr, r.self)
+		return forwardUpgraded(target, w, req, ForwardHeader, forwardHeaderValue(r.self, r.fwdSecret))
 	}
 	url := *req.URL
 	url.Scheme = "http"
@@ -341,7 +341,7 @@ func (r *meshRouter) Forward(sub string, w http.ResponseWriter, req *http.Reques
 	}
 	out.Host = req.Host // keep the visitor's Host; node1:8080 is just transport
 	out.Header = req.Header.Clone()
-	out.Header.Set(r.fwdHdr, r.self)
+	out.Header.Set(ForwardHeader, forwardHeaderValue(r.self, r.fwdSecret))
 	resp, err := r.hc.Do(out)
 	if err != nil {
 		logfMesh("forward %s -> %s: %v", sub, target, err)

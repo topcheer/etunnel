@@ -284,12 +284,65 @@ func (s *AccountStore) Lookup(key string) (*Account, bool) {
 	return a, ok
 }
 
-// LookupEmail resolves an account by email.
+// LookupEmail resolves an account by email and returns a deep snapshot.
+//
+// It used to hand out the store's live *Account; callers read fields and
+// slices outside s.mu, racing Mutate writers (session cookies read
+// SessionEpoch, /api/me reads devices/notifications, kick paths read APIKey).
+// Every caller only reads, so a snapshot is the safe contract.
 func (s *AccountStore) LookupEmail(email string) (*Account, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	a, ok := s.byMail[email]
-	return a, ok
+	if !ok {
+		return nil, false
+	}
+	cp := cloneAccount(a)
+	return &cp, true
+}
+
+// cloneAccount deep-copies every field a reader can observe. Slices and the
+// AppStore link are owned by the copy, so a concurrent Mutate cannot tear a
+// snapshot (short-domain receipts, passkey bytes, notification maps, ...).
+func cloneAccount(a *Account) Account {
+	cp := *a
+	cp.Domains = append([]string(nil), a.Domains...)
+	if len(a.ShortDomains) > 0 {
+		cp.ShortDomains = make([]ShortDomain, len(a.ShortDomains))
+		for i := range a.ShortDomains {
+			cp.ShortDomains[i] = a.ShortDomains[i]
+			cp.ShortDomains[i].Receipts = append([]string(nil), a.ShortDomains[i].Receipts...)
+		}
+	}
+	cp.Devices = append([]Device(nil), a.Devices...)
+	if len(a.Passkeys) > 0 {
+		cp.Passkeys = make([]Passkey, len(a.Passkeys))
+		for i := range a.Passkeys {
+			cp.Passkeys[i] = a.Passkeys[i]
+			cp.Passkeys[i].ID = append([]byte(nil), a.Passkeys[i].ID...)
+			cp.Passkeys[i].PubKey = append([]byte(nil), a.Passkeys[i].PubKey...)
+			cp.Passkeys[i].AAGUID = append([]byte(nil), a.Passkeys[i].AAGUID...)
+		}
+	}
+	if len(a.Notifications) > 0 {
+		cp.Notifications = make([]UserNotification, len(a.Notifications))
+		for i := range a.Notifications {
+			cp.Notifications[i] = a.Notifications[i]
+			if a.Notifications[i].Data != nil {
+				d := make(map[string]string, len(a.Notifications[i].Data))
+				for k, v := range a.Notifications[i].Data {
+					d[k] = v
+				}
+				cp.Notifications[i].Data = d
+			}
+		}
+	}
+	if a.AppStore != nil {
+		l := *a.AppStore
+		l.Consumed = append([]string(nil), a.AppStore.Consumed...)
+		cp.AppStore = &l
+	}
+	return cp
 }
 
 // Snapshot resolves an API key to a deep copy of the account.
@@ -305,14 +358,7 @@ func (s *AccountStore) Snapshot(key string) (Account, bool) {
 	if !ok {
 		return Account{}, false
 	}
-	cp := *a
-	if len(a.Domains) > 0 { // copy the slice: a shared header can tear
-		cp.Domains = append([]string(nil), a.Domains...)
-	}
-	if len(a.ShortDomains) > 0 {
-		cp.ShortDomains = append([]ShortDomain(nil), a.ShortDomains...)
-	}
-	return cp, true
+	return cloneAccount(a), true
 }
 
 // Delete removes an account by API key.
@@ -411,7 +457,8 @@ func (s *AccountStore) FindByProvider(provider, subject string) (*Account, bool)
 	defer s.mu.RUnlock()
 	for _, a := range s.byKey {
 		if a.Provider == provider && a.Subject == subject {
-			return a, true
+			cp := cloneAccount(a)
+			return &cp, true
 		}
 	}
 	return nil, false
@@ -453,7 +500,7 @@ func (s *AccountStore) List() []Account {
 	defer s.mu.RUnlock()
 	out := make([]Account, 0, len(s.byKey))
 	for _, a := range s.byKey {
-		out = append(out, *a)
+		out = append(out, cloneAccount(a))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.Before(out[j].Created) })
 	return out

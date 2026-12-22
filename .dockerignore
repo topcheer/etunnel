@@ -1,0 +1,25 @@
+# Keep the build context to what `go build ./cmd/etunneld` needs. Without this
+# the daemon received .git, local keys, the SDK trees, dist/ and local binaries.
+.git
+.github
+.gitignore
+.dockerignore
+.ggcode
+.build
+dist
+deploy
+docs
+apps
+examples
+sdks
+pentest_probe
+origin
+*.log
+*.dump
+*.pem
+*.key
+*.crt
+.DS_Store
+etunnel
+etunneld
+node_modules

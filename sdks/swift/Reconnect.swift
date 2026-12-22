@@ -158,6 +158,7 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
     private var current: Etunnel?
     private var lastURL: String?
     private var lastResume: String = ""
+    private var edgePolicy: String?
     private var reconnectCount = 0
     private var userClosed = false
     private var supervisorTask: Task<Void, Never>?
@@ -269,7 +270,9 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
     @discardableResult
     public func connect(token: String? = nil,
                         subdomain: String? = nil,
-                        resume: String? = nil) async throws -> String {
+                        resume: String? = nil,
+                        policy: String? = nil) async throws -> String {
+        edgePolicy = policy
         emit(.connecting)
         let first: Etunnel
         let firstURL: String
@@ -321,7 +324,8 @@ public final class ReconnectingEtunnel: @unchecked Sendable {
         }
         // connect() returns the public URL; the tunnel does not store it, so the
         // supervisor keeps it (that is what the UI displays while reconnecting).
-        let url = try await fresh.connect(token: token, subdomain: subdomain, resume: resume)
+        let url = try await fresh.connect(token: token, subdomain: subdomain, resume: resume,
+                                          policy: edgePolicy)
         return (fresh, url)
     }
 

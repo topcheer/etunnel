@@ -105,6 +105,15 @@ sequenceDiagram
 - `ETUNNEL_REDIS_URL` - exact global per-IP / per-account limits. Without it: per-instance limits.
 - `SESSION_SECRET` - required in any multi-instance mode: signs session cookies AND resume tokens.
 - `ETUNNEL_ADVERTISE` / `ETUNNEL_JOIN` - mesh only; gossip port is advertise+100 (or `ETUNNEL_GOSSIP_PORT`).
+- `ETUNNEL_MESH_SECRET` - **required for mesh**: shared key that authenticates gossip (startup fails closed without it). Generate with `openssl rand -hex 32`.
+- Peer forwarding is plain HTTP on the advertise port. Two safe layouts:
+  run the nodes with `-tls-mode=http` behind a TLS-terminating L7 proxy, or
+  keep the public TLS listener and add `-internal-addr <host:port>` (env
+  `ETUNNEL_INTERNAL_ADDR`), pointing `ETUNNEL_ADVERTISE` at that port. The
+  internal listener accepts only requests carrying `X-Etunnel-Forward` and
+  serves only tunnel hosts - never the portal/admin surface. The marker is
+  HMAC-signed with `ETUNNEL_MESH_SECRET` (or `SESSION_SECRET` when no mesh
+  secret is set), so a forged header is ignored even on a public plain port.
 
 ## Minimum infrastructure per mode
 
@@ -120,11 +129,12 @@ sequenceDiagram
 
 | Requirement | Why |
 |---|---|
-| each instance reachable from peers on `advertise` port (HTTP) + `advertise+100` (gossip, TCP+UDP) | forwarding + membership |
+| each instance reachable from peers on `advertise` port (plain HTTP, `-internal-addr` recommended) + gossip `ETUNNEL_GOSSIP_PORT` (TCP+UDP) | forwarding + membership; TLS stays on the public listener |
 | a seed address (`ETUNNEL_JOIN`) for instances 2..N | join the gossip cluster |
 | **Postgres** (recommended) | accounts across instances; without it each instance keeps its own JSON file = accounts only exist on the node that created them |
 | **Redis** (recommended) | exact global limits; without it limits are per-instance (N replicas = N x the cap) |
 | `SESSION_SECRET` (required) | resume tokens must verify on any instance |
+| `ETUNNEL_MESH_SECRET` (required) | authenticates the gossip keyring (fail-closed) |
 | any L4 load balancer (round-robin is fine) | wrong landing is corrected by internal forwarding |
 
 ### sticky
@@ -136,6 +146,26 @@ sequenceDiagram
 | **Postgres** (recommended) | same as mesh |
 | `SESSION_SECRET` (required) | same as mesh |
 | instances do NOT need to reach each other | the LB routes directly |
+
+### Helm chart
+
+`deploy/helm/etunnel` renders the mesh StatefulSet. The chart fails the
+install (instead of starting a broken cluster) when `cluster.sessionSecret` or
+`cluster.meshSecret` is missing, or when `storage.pgDSN` is empty with
+`replicaCount > 1`:
+
+```sh
+helm install etunnel deploy/helm/etunnel \
+  --set cluster.sessionSecret=$(openssl rand -hex 32) \
+  --set cluster.meshSecret=$(openssl rand -hex 32) \
+  --set storage.pgDSN='postgres://user:pass@db:5432/etunnel' \
+  --set domain=t.example.com
+```
+
+Pods serve plain HTTP (`-tls-mode=http`) behind the ingress; terminate TLS
+there. Leave `trustForwardedFor: true` (the chart default) only when that
+ingress overwrites the forwarded headers. The chart mounts a PVC at
+`/var/lib/etunnel` (accounts.json, certs).
 
 ## Limitations and failure behavior
 

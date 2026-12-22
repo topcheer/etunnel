@@ -8,6 +8,10 @@ on:
   push:
     branches: [main]
 
+# Least privilege: this workflow only reads the repository.
+permissions:
+  contents: read
+
 jobs:
   verify-core:
     runs-on: ubuntu-latest
@@ -41,3 +45,13 @@ jobs:
         run: npm ci --no-audit --no-fund && npx tsc -p tsconfig.json
       - name: PHP lint
         run: php -l sdks/php/etunnel.php
+
+  # #90: the Swift SDK is Apple-only (URLSessionWebSocketTask); Linux cannot
+  # build it. This is the only job that compiles and tests it.
+  verify-swift:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test the Swift SDK
+        working-directory: sdks/swift
+        run: swift test

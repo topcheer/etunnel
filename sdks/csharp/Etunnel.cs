@@ -48,7 +48,8 @@ while (!stop.IsCancellationRequested)
 {
     try
     {
-        var t = await Etunnel.Connect(server, local, token: token, subdomain: subdomain, resume: resume);
+        var t = await Etunnel.Connect(server, local, token: token, subdomain: subdomain, resume: resume,
+            policy: Environment.GetEnvironmentVariable("ETUNNEL_POLICY"));
         if (t.ResumeToken.Length > 0) resume = t.ResumeToken;
         Console.WriteLine($"TUNNEL_URL: {t.Url}");
         attempt = 0;
@@ -252,8 +253,17 @@ public sealed class Etunnel
 
     public static async Task<Tunnel> Connect(string server, string? local,
         string? token = null, string? subdomain = null, string? resume = null, Route[]? routes = null,
-        string? edgeProbeUrl = null, TimeSpan edgeProbeInterval = default)
+        string? edgeProbeUrl = null, TimeSpan edgeProbeInterval = default, string? policy = null)
     {
+        if (!string.IsNullOrEmpty(policy)) {
+            try {
+                using var doc = JsonDocument.Parse(policy);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new ArgumentException("etunnel: policy must be a JSON object");
+            } catch (JsonException e) {
+                throw new ArgumentException("etunnel: policy must be a JSON object", e);
+            }
+        }
         Route[]? norm = routes != null ? NormalizeRoutes(routes) : null;
         if (norm != null && norm.Length == 0)
             throw new ArgumentException("etunnel: routes must not be empty");
@@ -273,6 +283,7 @@ public sealed class Etunnel
             if (token != null) hello.Append($",\"token\":\"{Escape(token)}\"");
             if (!string.IsNullOrEmpty(resume))
                 hello.Append($",\"resume\":\"{resume.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"");
+            if (!string.IsNullOrEmpty(policy)) hello.Append($",\"policy\":{policy}");
             hello.Append($",\"client\":\"etunnel-csharp/{Version}\",\"version\":\"{Version}\"}}");
             await sender.SendText(hello.ToString());
 

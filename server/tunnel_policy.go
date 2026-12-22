@@ -115,7 +115,12 @@ var trustForwardedFor bool
 // socket address is the only source of truth and spoofed headers are
 // ignored.
 func clientIP(r *http.Request) net.IP {
-	if trustForwardedFor {
+	// A trusted internal forward already carries the edge-sanitized visitor
+	// headers; the owner node must use them even when the public
+	// -trust-forwarded-for opt-in is off (the internal listener is the trust
+	// boundary). Otherwise cluster mode would evaluate IP allowlists against
+	// the peer's address.
+	if trustForwardedFor || isTrustedForward(r) {
 		if v := r.Header.Get("CF-Connecting-IP"); v != "" {
 			if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil {
 				return ip
@@ -301,7 +306,7 @@ func readBodyForVerify(r *http.Request, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n >= limit {
+	if n > limit {
 		return nil, fmt.Errorf("etunnel: webhook body exceeds %d bytes", limit)
 	}
 	r.Body = newReplayBody(buf.Bytes())

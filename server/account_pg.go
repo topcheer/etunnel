@@ -474,7 +474,11 @@ func (s *pgAccountStore) LookupEmail(email string) (*Account, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	a, ok := s.byMail[email]
-	return a, ok
+	if !ok {
+		return nil, false
+	}
+	cp := cloneAccount(a)
+	return &cp, true
 }
 
 func (s *pgAccountStore) FindByProvider(provider, subject string) (*Account, bool) {
@@ -482,7 +486,8 @@ func (s *pgAccountStore) FindByProvider(provider, subject string) (*Account, boo
 	defer s.mu.RUnlock()
 	for _, a := range s.byKey {
 		if a.Provider == provider && a.Subject == subject {
-			return a, true
+			cp := cloneAccount(a)
+			return &cp, true
 		}
 	}
 	return nil, false
@@ -591,14 +596,7 @@ func (s *pgAccountStore) Snapshot(key string) (Account, bool) {
 	if !ok {
 		return Account{}, false
 	}
-	cp := *a
-	if len(a.Domains) > 0 {
-		cp.Domains = append([]string(nil), a.Domains...)
-	}
-	if len(a.ShortDomains) > 0 {
-		cp.ShortDomains = append([]ShortDomain(nil), a.ShortDomains...)
-	}
-	return cp, true
+	return cloneAccount(a), true
 }
 
 // Mutate applies fn under the lock and persists the result.
@@ -709,7 +707,7 @@ func (s *pgAccountStore) List() []Account {
 	defer s.mu.RUnlock()
 	out := make([]Account, 0, len(s.byKey))
 	for _, a := range s.byKey {
-		out = append(out, *a)
+		out = append(out, cloneAccount(a))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.Before(out[j].Created) })
 	return out

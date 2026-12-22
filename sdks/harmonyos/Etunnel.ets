@@ -86,6 +86,9 @@ export interface Options {
   client?: string;
   /** Server-signed token from a previous session: reclaim the same subdomain. */
   resume?: string;
+  /** Per-tunnel edge protection (JSON object string: basicAuth / allowIPs /
+   *  webhooks), enforced by the server before any stream is opened. */
+  policy?: string;
   onClose?: (reason: string) => void;
   /** Override the 15s welcome timeout (diagnostic/test hook). */
   welcomeTimeoutMs?: number;
@@ -144,6 +147,7 @@ interface HelloMsg {
   subdomain?: string;
   token?: string;
   resume?: string;
+  policy?: Object;
   client: string;
 }
 
@@ -378,6 +382,16 @@ export async function connect(server: string, local: string, opts: Options = {})
     throw new Error('etunnel: local address is required');
   }
   const routes = opts.routes ? normalizeRoutes(opts.routes) : null;
+  let policyObj: Object | null = null;
+  if (opts.policy && opts.policy.length > 0) {
+    try {
+      const v = JSON.parse(opts.policy) as Object;
+      if (v === null || Array.isArray(v)) throw new Error('not an object');
+      policyObj = v;
+    } catch (e) {
+      throw new Error('etunnel: policy must be a JSON object');
+    }
+  }
   const hp = pickHostPort(local);
 
   const ws = webSocket.createWebSocket();
@@ -429,6 +443,7 @@ export async function connect(server: string, local: string, opts: Options = {})
     if (opts.subdomain) hello.subdomain = opts.subdomain;
     if (opts.token) hello.token = opts.token;
     if (opts.resume && opts.resume.length > 0) hello.resume = opts.resume;
+    if (policyObj !== null) hello.policy = policyObj;
     return JSON.stringify(hello);
   }
 
@@ -450,9 +465,12 @@ export async function connect(server: string, local: string, opts: Options = {})
     trySend(buildHello());
   });
   ws.on('message', (err: Error, value: string | ArrayBuffer) => {
+    if (err) return; // the error argument is non-null when the frame failed
     lastActivity = Date.now();
     if (typeof value === 'string') {
-      if (value.length > MAX_WS_MSG) {
+      // JS length counts UTF-16 code units; UTF-8 uses at most 3 bytes per
+      // unit (4 per surrogate pair), so this bounds the real payload.
+      if (value.length * 3 > MAX_WS_MSG) {
         closeTunnel('read limit exceeded');
         return;
       }
@@ -464,6 +482,16 @@ export async function connect(server: string, local: string, opts: Options = {})
       const type = m['type'] as string;
       if (!handshakeDone) {
         if (type === 'welcome') {
+          // Both-sides proto gate (PROTOCOL.md section 3): a newer server
+          // would be misdecoded as v1, so reject it loudly like the Go SDK.
+          const proto = m['proto'] as number;
+          if (typeof proto === 'number' && proto > 1) {
+            clearTimeout(handshakeTimer);
+            const pe = new ServerError('proto_version',
+              'server speaks protocol v' + proto + '; update the SDK');
+            if (welcomeReject) welcomeReject(pe);
+            return;
+          }
           handshakeDone = true;
           clearTimeout(handshakeTimer);
           if (welcomeResolve) welcomeResolve(m as Object as WelcomeMsg);

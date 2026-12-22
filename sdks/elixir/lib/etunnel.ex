@@ -152,6 +152,13 @@ defmodule Etunnel do
     token = opts[:token]
     subdomain = opts[:subdomain]
     resume = opts[:resume]
+    policy =
+      case opts[:policy] do
+        nil -> nil
+        p when is_binary(p) -> Jason.decode!(p)
+        p when is_map(p) -> p
+        _ -> raise ArgumentError, "etunnel: policy must be a JSON object"
+      end
 
     state = %{
       local: local,
@@ -159,6 +166,7 @@ defmodule Etunnel do
       token: token,
       subdomain: subdomain,
       resume: resume,
+      policy: policy,
       url: nil,
       streams: %{},
       owner: self(),
@@ -383,6 +391,7 @@ defmodule Etunnel do
       |> maybe_put(:subdomain, state.subdomain)
       |> maybe_put(:token, state.token)
       |> maybe_put(:resume, state.resume)
+      |> maybe_put(:policy, state.policy)
       |> Jason.encode!()
 
     {:reply, {:text, hello}, state}

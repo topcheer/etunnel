@@ -19,13 +19,15 @@ import (
 
 func main() {
 	var (
-		domain     = flag.String("domain", "", "tunnel base domain, e.g. t.example.com (required)")
-		addr       = flag.String("addr", ":443", "main HTTPS listen address")
-		httpAddr   = flag.String("http-addr", ":80", "plain HTTP listen address (redirect + ACME); empty disables")
-		adminAddr  = flag.String("admin-addr", "127.0.0.1:9090", "admin/stats listen address")
-		adminToken = flag.String("admin-token", os.Getenv("ADMIN_TOKEN"), "token required for admin endpoints (X-Admin-Token; env ADMIN_TOKEN)")
-		trustFwd   = flag.Bool("trust-forwarded-for", func() bool { v := os.Getenv("TRUST_FORWARDED_FOR"); return v == "true" || v == "1" }(), "honour forwarded headers (CF-Connecting-IP/X-Real-IP/X-Forwarded-For) for policy allowIPs - only behind a trusted proxy that rewrites them (env TRUST_FORWARDED_FOR)")
-		wsPath     = flag.String("ws-path", "/tunnel", "WebSocket endpoint path")
+		domain       = flag.String("domain", "", "tunnel base domain, e.g. t.example.com (required)")
+		addr         = flag.String("addr", ":443", "main HTTPS listen address")
+		httpAddr     = flag.String("http-addr", ":80", "plain HTTP listen address (redirect + ACME); empty disables")
+		adminAddr    = flag.String("admin-addr", "127.0.0.1:9090", "admin/stats listen address")
+		internalAddr = flag.String("internal-addr", os.Getenv("ETUNNEL_INTERNAL_ADDR"), "plain-HTTP listener for cluster peer forwarding only (bind to a private address; empty disables; env ETUNNEL_INTERNAL_ADDR)")
+		adminToken   = flag.String("admin-token", os.Getenv("ADMIN_TOKEN"), "token required for admin endpoints (X-Admin-Token; env ADMIN_TOKEN)")
+		trustFwd     = flag.Bool("trust-forwarded-for", func() bool { v := os.Getenv("TRUST_FORWARDED_FOR"); return v == "true" || v == "1" }(), "honour forwarded headers (CF-Connecting-IP/X-Real-IP/X-Forwarded-For) for policy allowIPs - only behind a trusted proxy that rewrites them (env TRUST_FORWARDED_FOR)")
+		wsPath       = flag.String("ws-path", "/tunnel", "WebSocket endpoint path")
+		publicScheme = flag.String("public-scheme", os.Getenv("ETUNNEL_PUBLIC_SCHEME"), "URL scheme advertised in welcome messages (default: https, or http when -tls-mode=http; env ETUNNEL_PUBLIC_SCHEME)")
 
 		tlsMode   = flag.String("tls-mode", "http", "http | static | ondemand | dns")
 		certFile  = flag.String("tls-cert", "", "static mode: certificate file")
@@ -64,9 +66,11 @@ func main() {
 		Addr:                    *addr,
 		HTTPAddr:                *httpAddr,
 		AdminAddr:               *adminAddr,
+		InternalAddr:            *internalAddr,
 		AdminToken:              *adminToken,
 		TrustForwardedFor:       *trustFwd,
 		WSPath:                  *wsPath,
+		PublicScheme:            *publicScheme,
 		TLS:                     server.TLSConfig{Mode: *tlsMode, CertFile: *certFile, KeyFile: *keyFile, CacheDir: *acmeDir, ACMEEmail: *acmeEmail, ACMECA: *acmeCA, DNSProvider: *dnsProv},
 		AccountsFile:            *accountsFile,
 		RequireToken:            *requireToken,

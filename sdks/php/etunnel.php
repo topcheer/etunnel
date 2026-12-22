@@ -296,9 +296,16 @@ final class Etunnel
         return null;
     }
 
-    public static function connect(string $server, $local, ?string $token = null, ?string $subdomain = null, ?callable $onUrl = null, ?string $resume = null, ?array $routes = null, ?string $edgeProbeUrl = null, $edgeProbeInterval = null, ?callable $onLog = null): self
+    public static function connect(string $server, $local, ?string $token = null, ?string $subdomain = null, ?callable $onUrl = null, ?string $resume = null, ?array $routes = null, ?string $edgeProbeUrl = null, $edgeProbeInterval = null, ?callable $onLog = null, ?string $policy = null): self
     {
         $routes = $routes !== null ? self::normalizeRoutes($routes) : null;
+        $policyData = null;
+        if ($policy !== null && $policy !== '') {
+            $policyData = json_decode($policy, true);
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($policyData)) {
+                throw new InvalidArgumentException('etunnel: policy must be a JSON object');
+            }
+        }
         // $local may be null/'' when routes carry every path (the local=null +
         // routes convention of the other SDKs; #430). Without routes a missing
         // $local must not silently target 127.0.0.1:80 (#243 L5).
@@ -347,6 +354,7 @@ final class Etunnel
         if ($token) $hello['token'] = $token;
         if ($subdomain) $hello['subdomain'] = $subdomain;
         if ($resume !== null && $resume !== '') $hello['resume'] = $resume;
+        if ($policyData !== null) $hello['policy'] = $policyData;
         self::sendText($sock, json_encode($hello));
 
         $streams = [];
@@ -357,6 +365,10 @@ final class Etunnel
             if ($opcode === 0x1) {
                 $m = json_decode($payload, true);
                 if (($m['type'] ?? '') === 'welcome') {
+                    if (($m['proto'] ?? 1) > 1) {
+                        throw new RuntimeException('etunnel: proto_version: server speaks protocol v'
+                            . $m['proto'] . '; update the SDK');
+                    }
                     $url = $m['url'];
                     $welcome = $m;
                     self::$lastResumeToken = (string)($m['resumeToken'] ?? '');
@@ -732,7 +744,8 @@ if ($runDirectly || $runViaComposerBin) {
                     fflush(STDOUT);
                 }, $resume, null,
                 getenv('ETUNNEL_EDGE_PROBE_URL') ?: null,
-                $edgeInterval === false ? null : $edgeInterval);
+                $edgeInterval === false ? null : $edgeInterval,
+                null, getenv('ETUNNEL_POLICY') ?: null);
             if (Etunnel::$lastResumeToken !== '') $resume = Etunnel::$lastResumeToken;
             $attempt = 0;
             if (!$reconnect) {

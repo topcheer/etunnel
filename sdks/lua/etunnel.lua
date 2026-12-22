@@ -504,6 +504,7 @@ local function connect(server, local_port, token, subdomain, resume, routes, opt
   if subdomain then hello = hello .. ',"subdomain":"' .. json_escape(subdomain) .. '"' end
   if token then hello = hello .. ',"token":"' .. json_escape(token) .. '"' end
   if resume and resume ~= "" then hello = hello .. ',"resume":"' .. json_escape(resume) .. '"' end
+  if opts.policy and opts.policy ~= "" then hello = hello .. ',"policy":' .. opts.policy end
   hello = hello .. ',"client":"etunnel-lua/' .. VERSION .. '"}'
   ws:send_text(hello)
 
@@ -748,7 +749,8 @@ local backoff_ms = 500
 local resume = "" -- server-signed token: reclaim the same subdomain on reconnect
 
 while true do
-  local ok, t = pcall(connect, server, local_port, token, subdomain, resume)
+  local ok, t = pcall(connect, server, local_port, token, subdomain, resume, nil,
+    { policy = os.getenv("ETUNNEL_POLICY") })
   if ok then
     backoff_ms = 500 -- a successful connect resets the backoff
     if t.resumeToken and t.resumeToken ~= "" then resume = t.resumeToken end

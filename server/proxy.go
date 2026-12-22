@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -36,7 +37,56 @@ var hopHeaders = []string{
 const (
 	EdgeHealthPath = "/.well-known/etunnel-health"
 	EdgeHeader     = "X-Etunnel-Edge"
+	// ForwardHeader marks a peer-forwarded request and doubles as the loop
+	// guard (a second peer must not forward it again).
+	ForwardHeader = "X-Etunnel-Forward"
 )
+
+// trustedForwardKey marks a request that arrived on the internal listener,
+// i.e. from a cluster peer rather than from an internet visitor.
+type trustedForwardKey struct{}
+
+func markTrustedForward(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), trustedForwardKey{}, true))
+}
+
+func isTrustedForward(r *http.Request) bool {
+	v, _ := r.Context().Value(trustedForwardKey{}).(bool)
+	return v
+}
+
+// setAuthoritativeForwardHeaders replaces visitor-supplied forwarding
+// headers with this edge's socket truth. It runs before a local serve and
+// before a cross-peer forward, so a receiving node never has to trust what
+// the visitor sent.
+func setAuthoritativeForwardHeaders(r *http.Request) {
+	ip := remoteIP(r)
+	if cip := clientIP(r); cip != nil {
+		ip = cip.String() // honours -trust-forwarded-for (proxy deployments)
+	}
+	r.Header.Set("X-Forwarded-For", ip)
+	r.Header.Set("X-Real-Ip", ip)
+	r.Header.Set("X-Forwarded-Proto", schemeOf(r))
+	r.Header.Set("X-Forwarded-Host", r.Host)
+}
+
+// internalHandler is the cluster peer-forwarding listener: plain HTTP (TLS is
+// terminated at the public edge or before the node), only for tunnel hosts,
+// and only for requests that carry the peer-forward marker. It never serves
+// the portal/admin surface.
+func (s *Server) internalHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(ForwardHeader) == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if _, _, isSub := s.hostLabel(r.Host); !isSub {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleProxy(w, markTrustedForward(r))
+	})
+}
 
 func isHopHeader(k string) bool {
 	for _, h := range hopHeaders {
@@ -137,6 +187,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		s.notFound(w, r)
 		return
+	}
+	// Sanitize before any routing decision: a local serve and a cross-peer
+	// forward must both carry this edge's authoritative hop, never the
+	// visitor-supplied values. Only the internal listener (context flag) is
+	// trusted to already carry them; a private-IP LB still goes through this
+	// sanitization (a visitor header must not survive just because the LB is
+	// on a private network).
+	if !isTrustedForward(r) {
+		setAuthoritativeForwardHeaders(r)
 	}
 	// SDK liveness probe: answered by this edge (or vouched for by the peer
 	// that owns the tunnel) before any forwarding, so it never costs a stream.
@@ -465,7 +524,23 @@ func forwardRequestHeaders(r *http.Request, isUpgrade bool) map[string][]string 
 	// X-Forwarded-For / X-Forwarded-Host / X-Real-Ip was set by whoever made
 	// the request, so it is untrusted and replaced rather than extended
 	// (issue #13). Downstream apps can rely on exactly one authoritative hop.
-	out["X-Forwarded-For"] = []string{remoteIP(r)}
+	//
+	// A trusted internal forward is different: its headers were already
+	// sanitized by the edge that accepted the visitor, so preserve them or
+	// the tunneled app would see the peer's address instead of the visitor's.
+	if isTrustedForward(r) {
+		for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-Ip"} {
+			if v := r.Header.Get(h); v != "" {
+				out[h] = []string{v}
+			}
+		}
+		return out
+	}
+	ip := remoteIP(r)
+	if cip := clientIP(r); cip != nil {
+		ip = cip.String() // honours -trust-forwarded-for (proxy deployments)
+	}
+	out["X-Forwarded-For"] = []string{ip}
 	out["X-Forwarded-Proto"] = []string{schemeOf(r)}
 	// Original public host (Go keeps r.Host out of r.Header): local apps
 	// need it for absolute URLs and Origin/Host same-origin checks. SDKs whose
@@ -475,7 +550,7 @@ func forwardRequestHeaders(r *http.Request, isUpgrade bool) map[string][]string 
 	// Java, Kotlin, Scala, Clojure, HarmonyOS) and document that apps read
 	// this header - it is the authoritative value in every SDK.
 	out["X-Forwarded-Host"] = []string{r.Host}
-	out["X-Real-Ip"] = []string{remoteIP(r)}
+	out["X-Real-Ip"] = []string{ip}
 	return out
 }
 
@@ -501,6 +576,15 @@ func remoteIP(r *http.Request) string {
 }
 
 func schemeOf(r *http.Request) string {
+	// Behind a TLS-terminating proxy the socket is plain HTTP even though the
+	// visitor used HTTPS. Only honour the header when the operator opted into
+	// a trusted proxy (-trust-forwarded-for); otherwise it is spoofable.
+	if trustForwardedFor {
+		switch v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); v {
+		case "https", "http":
+			return v
+		}
+	}
 	if r.TLS != nil {
 		return "https"
 	}

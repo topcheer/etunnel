@@ -82,6 +82,9 @@ type Server struct {
 	pushLast   map[string]time.Time
 	// inter is the free-tunnel "connecting" page (nil = off).
 	inter *interstitialState
+	// paymentEvents is the durable billing-event claim store (PG when the
+	// account store is PG); nil keeps the process-local map.
+	paymentEvents PaymentEventStore
 }
 
 // logf emits a server log line (stdout + journald under systemd).
@@ -357,6 +360,11 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.setupLedger(ctx); err != nil {
 		return err
 	}
+	if err := s.setupPaymentEvents(ctx); err != nil {
+		// Degrade, do not fail: a payment webhook still works with the
+		// process-local claim; only cross-node/restart dedupe is lost.
+		s.logf("payments: durable event dedupe unavailable, using process-local: %v", err)
+	}
 	defer s.ledger.Close() // nil-safe; also stops the retry loop
 	go func() {
 		<-ctx.Done()
@@ -423,6 +431,24 @@ func (s *Server) Run(ctx context.Context) error {
 		go func() {
 			if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.logf("http: plain listener: %v", err) // #192
+			}
+		}()
+	}
+
+	// --- internal peer-forwarding listener (cluster mesh/sticky) -------------
+	if s.cfg.InternalAddr != "" {
+		internalLn, err := net.Listen("tcp", s.cfg.InternalAddr)
+		if err != nil {
+			return fmt.Errorf("etunnel: listen %s: %w", s.cfg.InternalAddr, err)
+		}
+		internalSrv := &http.Server{
+			Handler:           s.internalHandler(),
+			ReadHeaderTimeout: 15 * time.Second,
+		}
+		servers = append(servers, internalSrv)
+		go func() {
+			if err := internalSrv.Serve(internalLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.logf("http: internal listener: %v", err)
 			}
 		}()
 	}

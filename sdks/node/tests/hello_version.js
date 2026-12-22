@@ -26,7 +26,7 @@ const OUTDATED = 'etunnel client 1.0.0 is too old; this server runs 9.9.9 and re
 
   // 1) hello carries version and the derived client string
   globalThis.WebSocket = FakeWS;
-  const p1 = connect('wss://fake/tunnel', 3000);
+  const p1 = connect('wss://fake/tunnel', 3000, { policy: { basicAuth: 'u:p' } });
   await new Promise((r) => setTimeout(r, 30));
   const hello = JSON.parse(FakeWS.last.sent[0]);
   ck('hello.type', hello.type, 'hello');
@@ -34,6 +34,7 @@ const OUTDATED = 'etunnel client 1.0.0 is too old; this server runs 9.9.9 and re
   // Must equal the registry manifest (the release stamp), not a frozen literal.
   ck('hello.version === package.json', hello.version, require('../package.json').version);
   ck('client derived from VERSION', hello.client, `etunnel-node/${VERSION}`);
+  ck('policy is an object', hello.policy && hello.policy.basicAuth, 'u:p');
   FakeWS.last.onmessage({ data: JSON.stringify({ type: 'welcome', proto: 1, url: 'https://f', hostname: 'f', subdomain: 'f', plan: '' }) });
   await p1;
 

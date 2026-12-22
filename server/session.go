@@ -437,6 +437,22 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 	if tier.Bandwidth > 0 {
 		sess.limiter = rate.NewLimiter(rate.Limit(tier.Bandwidth/8), protocol.MaxPayload)
 	}
+	// Identity fields are final BEFORE the registry publishes the session:
+	// Close/usage/API readers locate sessions through the registry, so a kick
+	// landing mid-handshake can no longer Close a half-initialized session
+	// (which read an empty sub and leaked its registry slot/counters) or race
+	// these writes from another goroutine.
+	expiryForTier := time.Time{}
+	if tier.TTL > 0 {
+		expiryForTier = now.Add(tier.TTL)
+	}
+	setIdentity := func(sub string, custom bool, expires time.Time) {
+		sess.sub = sub
+		sess.custom = custom
+		sess.hostname = sub + "." + s.cfg.Domain
+		sess.url = s.cfg.PublicScheme + "://" + sess.hostname
+		sess.expires = expires
+	}
 
 	// Resolve subdomain. A valid resume token reclaims the previous subdomain.
 	// #292: the token is bound to the presenting identity (account, or client
@@ -444,7 +460,6 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 	// gating - custom names re-pass the same ownership/quota checks the
 	// request path applies. Any rejection falls through to normal resolution.
 	resumed := ""
-	var resumedExpiry time.Time
 	if hello.Resume != "" {
 		tok, err := verifyResumeToken(hello.Resume, resumeOwner(acct, ip), time.Now())
 		sub := tok.sub // zero value when the token is invalid
@@ -461,6 +476,11 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		default:
 			// A random subdomain has no ownership record; the identity binding
 			// inside the token is the proof of entitlement.
+			exp := tok.sessExpiry
+			if exp.IsZero() {
+				exp = expiryForTier // unbounded original: the current plan's TTL applies
+			}
+			setIdentity(sub, tok.custom, exp)
 			var aerr error
 			if tok.custom {
 				// #312: count and acquire share the registry lock
@@ -484,10 +504,7 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if aerr == nil {
-				sess.sub = sub
-				sess.custom = tok.custom
 				resumed = sub
-				resumedExpiry = tok.sessExpiry
 				s.logf("session %s: resumed subdomain %s", sess.id, sub)
 			} else {
 				s.logf("session %s: resume token valid but %s is taken, falling through", sess.id, sub)
@@ -527,6 +544,7 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		}
 		// #304 A-3: quota is enforced atomically inside AcquireCustom; the
 		// pre-count above stays as the friendly fast path only.
+		setIdentity(sub, true, expiryForTier)
 		if err := s.reg.AcquireBounded(sub, sess, acct, tier.MaxTunnels, true, tier.CustomDomains); err != nil {
 			cancel()
 			releaseIPSlot()
@@ -539,13 +557,12 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		sess.sub = sub
-		sess.custom = true
 	} else if resumed == "" {
 		// No resume token and no requested subdomain: allocate a random one.
 		var sub string
 		for i := 0; i < 12; i++ {
 			cand := protocol.RandomSubdomain()
+			setIdentity(cand, false, expiryForTier)
 			aerr := s.reg.AcquireBounded(cand, sess, acct, tier.MaxTunnels, false, 0)
 			if aerr == nil {
 				sub = cand
@@ -565,7 +582,6 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 			s.wsErrorClose(ws, protocol.ErrCodeTooManyTunnels, "no free subdomains, try again")
 			return
 		}
-		sess.sub = sub
 	}
 
 	// #366: post-acquire re-check - a concurrent delete (or key reset)
@@ -603,17 +619,9 @@ func (s *Server) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		sess.claimed.Store(true)
 	}
 
-	sess.hostname = sess.sub + "." + s.cfg.Domain
-	sess.url = s.cfg.PublicScheme + "://" + sess.hostname
 	// #292: a resumed session keeps the hard expiry its original session was
-	// granted (carried signed inside the token) - resume never extends TTL,
-	// so a cron of rolling resume handshakes cannot keep a tunnel alive
-	// past the lifetime it was originally granted.
-	if !resumedExpiry.IsZero() {
-		sess.expires = resumedExpiry
-	} else if tier.TTL > 0 {
-		sess.expires = now.Add(tier.TTL)
-	}
+	// granted (carried signed inside the token) - resume never extends TTL.
+	// setIdentity applied it before the registry published the session.
 	s.metrics.tunnelsTotal.Add(1)
 
 	// Start the session machinery and answer with welcome.

@@ -30,17 +30,20 @@ spec:
           args:
             - -domain={{ .Values.domain }}
             - -addr=:{{ .Values.service.httpPort }}
-            - -http-addr=:8181
+            - -http-addr=
+            - -internal-addr=:8181
             - -admin-addr=:9090
             - -tls-mode=http
             - -ws-path={{ .Values.wsPath }}
+            - -public-scheme={{ .Values.publicScheme }}
+            - -accounts=/var/lib/etunnel/accounts.json
           env:
             - name: POD_NAME
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: ETUNNEL_NODE_ID
               value: $(POD_NAME)
             - name: ETUNNEL_ADVERTISE
-              value: "$(POD_NAME).{{ include "etunnel.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.httpPort }}"
+              value: "$(POD_NAME).{{ include "etunnel.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:8181"
             - name: ETUNNEL_JOIN
               value: "{{ include "etunnel.fullname" . }}-0.{{ include "etunnel.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.gossipPort }}"
           envFrom:
@@ -50,7 +53,7 @@ spec:
                 name: {{ include "etunnel.fullname" . }}-secret
           ports:
             - { name: http, containerPort: {{ .Values.service.httpPort }} }
-            - { name: httpalt, containerPort: 8181 }
+            - { name: internal, containerPort: 8181 }
             - { name: gossip, containerPort: {{ .Values.cluster.gossipPort }} }
             - { name: gossip-udp, containerPort: {{ .Values.cluster.gossipPort }}, protocol: UDP }
             - { name: admin, containerPort: 9090 }
@@ -64,9 +67,29 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- with .Values.nodeSelector }}
-          nodeSelector: {{- toYaml . | nindent 12 }}
-          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/etunnel
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ .Values.storage.dataSize }}
 ---
 # Headless service: stable per-pod DNS for mesh advertise/join.
 apiVersion: v1
@@ -81,6 +104,7 @@ spec:
     {{- include "etunnel.labels" . | nindent 6 }}
   ports:
     - { name: http, port: {{ .Values.service.httpPort }} }
+    - { name: internal, port: 8181 }
     - { name: gossip, port: {{ .Values.cluster.gossipPort }} }
 ---
 # Client-facing service (LB / ingress target).

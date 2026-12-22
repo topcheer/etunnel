@@ -10,6 +10,16 @@
 > artifact count is a different number again - `make pack-all` builds one
 > tarball per SDK directory regardless of registry.
 
+## Protecting release credentials
+
+`publish-central`, `publish-central-kotlin-scala`, `publish-crates`,
+`publish-luarocks`, `publish-clojars` and `publish-ohpm` read long-lived
+secrets (GPG key, registry tokens) that OIDC cannot replace. Attach a GitHub
+Environment with required reviewers to each of those jobs in repository
+settings - the workflow cannot enforce environment protection by itself. Every
+workflow declares `permissions: contents: read` by default; OIDC jobs add
+`id-token: write` explicitly.
+
 Status of the 22 SDKs (checked against the registries on 2026-11-24 with
 `VERSION` = 1.7.35; keep this document version-free):
 

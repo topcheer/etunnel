@@ -8,7 +8,7 @@
 
 import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 
 const MAXP = 32768;
 
@@ -62,6 +62,9 @@ export interface Options {
   client?: string;
   /** Server-signed token from a previous session: reclaim the same subdomain. */
   resume?: string;
+  /** Per-tunnel edge protection (JSON object string: basicAuth / allowIPs /
+   *  webhooks), enforced by the server before any stream is opened. */
+  policy?: string;
   onClose?: (reason: string) => void;
   /** Injected WebSocket constructor (the CLI supervisor captures the session socket this way) instead of patching the global, which is unsafe when several connects race on shared event loops. */
   wsFactory?: (url: string) => WebSocket;
@@ -71,6 +74,17 @@ export interface Options {
   edgeProbeInterval?: number;
   /** Receives the SDK's log lines (edge reachable/unreachable, ...); default: `console.error('etunnel: ...')`. */
   onLog?: (message: string) => void;
+}
+
+/** parsePolicy converts the JSON-object string into the object hello.policy
+ *  carries; JSON.stringify would otherwise send it as a quoted string. */
+function parsePolicy(p?: string): Record<string, unknown> | undefined {
+  if (!p) return undefined;
+  const v: unknown = JSON.parse(p);
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    throw new Error('etunnel: policy must be a JSON object');
+  }
+  return v as Record<string, unknown>;
 }
 
 export interface Tunnel {
@@ -112,10 +126,15 @@ const HOP = new Set(['connection', 'proxy-connection', 'keep-alive', 'proxy-auth
 function bodyIsPlain(coding: string, buf: Buffer): boolean {
   try {
     if (coding === 'gzip' || coding === 'x-gzip') return !(buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
-    if (coding === 'deflate') return !(buf.length >= 1 && buf[0] === 0x78); // zlib wrapper
-    if (coding === 'br') { zlib.brotliDecompressSync(buf); return true; }   // decoded OK => plain
-    if (coding === 'zstd' && typeof (zlib as any).zstdDecompressSync === 'function') { (zlib as any).zstdDecompressSync(buf); return true; }
-  } catch { /* malformed as `coding` => it is still coded */ }
+    // 0x78 is also plain ASCII 'x': decompression is the reliable test.
+    if (coding === 'deflate') { zlib.inflateSync(buf); return false; }
+    // br/zstd have no cheap magic check: if the bytes still decompress they
+    // are the coded entity, otherwise undici already handed us plain bytes.
+    // (The previous branch returned the opposite, so plain bodies kept a
+    // Content-Encoding the browser could not undo.)
+    if (coding === 'br') { zlib.brotliDecompressSync(buf); return false; }
+    if (coding === 'zstd' && typeof (zlib as any).zstdDecompressSync === 'function') { (zlib as any).zstdDecompressSync(buf); return false; }
+  } catch { return true; } // not the declared coding => plain entity
   return false;
 }
 
@@ -215,7 +234,7 @@ export async function connect(server: string, local: string | number, opts: Opti
     ws.onerror = () => rej(new Error('ws: connect failed'));
   });
 
-  ws.send(JSON.stringify({ type: 'hello', proto: 1, subdomain: opts.subdomain, token: opts.token, client: opts.client || `etunnel-ts/${VERSION}`, version: VERSION, resume: opts.resume || undefined }));
+  ws.send(JSON.stringify({ type: 'hello', proto: 1, subdomain: opts.subdomain, token: opts.token, client: opts.client || `etunnel-ts/${VERSION}`, version: VERSION, resume: opts.resume || undefined, policy: parsePolicy(opts.policy) }));
 
   const info = await new Promise<any>((res, rej) => {
     const to = setTimeout(() => {
@@ -306,9 +325,14 @@ export async function connect(server: string, local: string | number, opts: Opti
       return;
     }
     const b = Buffer.from(ev.data as ArrayBuffer);
+    // A malformed/short frame from a hostile or buggy server must not throw
+    // RangeError out of this callback.
+    if (b.length < 9) return;
     const kind = b.readUInt8(0);
     const id = b.readUInt32BE(1);
-    const payload = b.subarray(9, 9 + b.readUInt32BE(5));
+    const len = b.readUInt32BE(5);
+    if (len > b.length - 9) return;
+    const payload = b.subarray(9, 9 + len);
     const st = streams.get(id);
     if (!st) return;
     if (kind === 0x01) {
@@ -448,7 +472,14 @@ export async function connect(server: string, local: string | number, opts: Opti
       return;
     }
     const rh: Record<string, string[]> = {};
-    resp.headers.forEach((v, k) => { if (!HOP.has(k.toLowerCase())) (rh[k] = rh[k] || []).push(v); });
+    // content-length describes the local app's original entity, not the
+    // bytes this SDK forwards (undici may have decoded them and restoreCoded
+    // may re-encode them); the tunnel frames the body itself.
+    resp.headers.forEach((v, k) => {
+      const lk = k.toLowerCase();
+      if (HOP.has(lk) || lk === 'content-length') return;
+      (rh[k] = rh[k] || []).push(v);
+    });
     // #286: undici decompresses gzip/deflate/br transparently yet still
     // exposes Content-Encoding on resp.headers. Replaying the decompressed
     // bytes under the declared coding ships a header/entity mismatch (the
@@ -641,10 +672,12 @@ export interface LoginOptions {
 }
 
 function defaultOpenBrowserTS(u: string): void {
-  const cmd = process.platform === 'darwin' ? 'open'
-    : process.platform === 'win32' ? 'rundll32 url.dll,FileProtocolHandler'
-    : 'xdg-open';
-  exec(cmd + ' ' + JSON.stringify(u), () => {}); // fire-and-forget; URL also printed
+  // execFile: the auth URL comes from the server and must never reach a
+  // shell ($(...), backticks and quotes in it used to be executable).
+  const [cmd, args]: [string, string[]] = process.platform === 'darwin' ? ['open', [u]]
+    : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', u]]
+    : ['xdg-open', [u]];
+  execFile(cmd, args, () => {}); // fire-and-forget; URL also printed
 }
 
 export async function login(server: string, opts: LoginOptions = {}): Promise<Credentials> {

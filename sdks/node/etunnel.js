@@ -69,10 +69,15 @@ const HOP = new Set(['connection', 'proxy-connection', 'keep-alive', 'proxy-auth
 function bodyIsPlain(coding, buf) {
   try {
     if (coding === 'gzip' || coding === 'x-gzip') return !(buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
-    if (coding === 'deflate') return !(buf.length >= 1 && buf[0] === 0x78); // zlib wrapper
-    if (coding === 'br') { zlib.brotliDecompressSync(buf); return true; }   // decoded OK => plain
-    if (coding === 'zstd' && typeof zlib.zstdDecompressSync === 'function') { zlib.zstdDecompressSync(buf); return true; }
-  } catch { /* malformed as `coding` => it is still coded */ }
+    // 0x78 is also plain ASCII 'x': decompression is the reliable test.
+    if (coding === 'deflate') { zlib.inflateSync(buf); return false; }
+    // br/zstd have no cheap magic check: if the bytes still decompress they
+    // are the coded entity, otherwise undici already handed us plain bytes.
+    // (The previous branch returned the opposite, so plain bodies kept a
+    // Content-Encoding the browser could not undo.)
+    if (coding === 'br') { zlib.brotliDecompressSync(buf); return false; }
+    if (coding === 'zstd' && typeof zlib.zstdDecompressSync === 'function') { zlib.zstdDecompressSync(buf); return false; }
+  } catch { return true; } // not the declared coding => plain entity
   return false;
 }
 
@@ -243,9 +248,14 @@ async function connect(server, local, opts = {}) {
       return;
     }
     const b = Buffer.from(ev.data);
+    // A malformed/short frame from a hostile or buggy server must not throw
+    // RangeError out of this callback (which kills the process).
+    if (b.length < 9) return;
     const kind = b.readUInt8(0);
     const id = b.readUInt32BE(1);
-    const payload = b.subarray(9, 9 + b.readUInt32BE(5));
+    const len = b.readUInt32BE(5);
+    if (len > b.length - 9) return;
+    const payload = b.subarray(9, 9 + len);
     const st = state.streams.get(id);
     if (!st) return;
     if (kind === 0x01) {
@@ -385,7 +395,14 @@ async function connect(server, local, opts = {}) {
       return;
     }
     const rh = {};
-    resp.headers.forEach((v, k) => { const lk = k.toLowerCase(); if (!HOP.has(lk)) (rh[k] = rh[k] || []).push(v); });
+    // content-length describes the local app's original entity, not the bytes
+    // this SDK forwards (undici may have decoded them and restoreCoded may
+    // re-encode them); the tunnel frames the body itself, so never replay it.
+    resp.headers.forEach((v, k) => {
+      const lk = k.toLowerCase();
+      if (HOP.has(lk) || lk === 'content-length') return;
+      (rh[k] = rh[k] || []).push(v);
+    });
     // #286: undici decompresses gzip/deflate/br transparently yet still
     // exposes Content-Encoding on resp.headers - keep the declared coding
     // and the replayed entity consistent (PROTOCOL.md §2 identity-body
@@ -549,11 +566,13 @@ the tunnel stays connected and keeps retrying for you.</div>
 // result and pass api_token as opts.token on future connect() calls.
 // Returns the wire keys as-is for cross-SDK consistency.
 function defaultOpenBrowser(u) {
-  const { exec } = require('child_process');
-  const cmd = process.platform === 'darwin' ? 'open'
-    : process.platform === 'win32' ? 'rundll32 url.dll,FileProtocolHandler'
-    : 'xdg-open';
-  exec(cmd + ' ' + JSON.stringify(u), () => {}); // fire-and-forget; URL also printed
+  // execFile: the auth URL comes from the server and must never be parsed by
+  // a shell ($(...), backticks and quotes in it used to be executable).
+  const { execFile } = require('child_process');
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [u]]
+    : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', u]]
+    : ['xdg-open', [u]];
+  execFile(cmd, args, () => {}); // fire-and-forget; URL also printed
 }
 
 async function login(server, opts = {}) {

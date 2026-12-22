@@ -1,4 +1,4 @@
-# etunnel packaging pipeline — builds all 20 SDKs' distributable artifacts
+# etunnel packaging pipeline — builds all 22 SDKs' distributable artifacts
 # into dist/packages/. Publish-ready manifests live in each sdks/<lang>/ dir.
 # Usage: make pack-all   |   make verify   |   make clean-pkgs
 #
@@ -63,7 +63,7 @@ ifeq ($(UNAME_S),Darwin)
 	# regressions passed parse but broke the build). Compile catches them.
 	cd $(Sdks)/swift && swift build 2>&1 && echo "swift: ok"
 else
-	@echo "swift: skipped on Linux (Apple-only #90; verified by CI swift-macos job)"
+	@echo "swift: skipped on Linux (Apple-only #90; verified by the ci.yml verify-swift (macOS) job)"
 endif
 	cd $(Sdks)/clojure && clojure -M -e '(load-file "etunnel.clj")' > /dev/null && echo "clojure: ok"
 	cd $(Sdks)/ruby && ruby -c lib/etunnel.rb > /dev/null && echo "ruby: ok"
@@ -167,7 +167,7 @@ pack-rust: prereq
 # Swift SDK is Apple-platforms-only (#90: URLSessionWebSocketTask never
 # existed in Linux swift-corelibs-foundation). On Apple hosts, compile; on
 # Linux, package sources only - compile verification is the dedicated
-# swift-macos CI job, never silently skipped.
+# verify-swift CI job, never silently skipped.
 ifeq ($(UNAME_S),Darwin)
 pack-swift: prereq
 	cd $(Sdks)/swift && swift build -c release \
@@ -225,7 +225,7 @@ pack-local-only = pack-node pack-typescript pack-deno pack-python pack-java \
   pack-kotlin pack-scala pack-csharp pack-rust pack-swift pack-dart pack-ruby \
   pack-php pack-perl pack-clojure pack-c pack-cpp pack-harmonyos
 
-pack-all: $(pack-local-only)
+pack-all: clean-pkgs $(pack-local-only)
 	@echo ""; echo "=== $(PACK) ==="; ls -lh $(PACK) | awk 'NR>1 {printf "%-42s %s\n", $$9, $$5}'; \
 	echo ""; echo "lua(luarocks) elixir(mix) built by CI"
 

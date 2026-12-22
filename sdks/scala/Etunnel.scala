@@ -542,7 +542,9 @@ the tunnel stays connected and keeps retrying for you.</div>
 
   def connect(server: String, localPort: Int, token: String = null, subdomain: String = null,
               resume: String = null, routes: Seq[Route] = null,
-              edgeProbeInterval: Long = 0, edgeProbeUrl: String = null): Tunnel = {
+              edgeProbeInterval: Long = 0, edgeProbeUrl: String = null,
+              policy: String = null): Tunnel = {
+    if (policy != null && policy.nonEmpty) MiniJson.read(policy) // must be a JSON object
     val http = localHttp
     val norm = if (routes != null) normalizeRoutes(routes) else null
     if (norm != null && norm.isEmpty) throw new IllegalArgumentException("etunnel: routes must not be empty")
@@ -563,6 +565,8 @@ the tunnel stays connected and keeps retrying for you.</div>
     // hands back the same subdomain instead of allocating a new one.
     if (resume != null && resume.nonEmpty)
       hello.append(",\"resume\":\"").append(MiniJson.esc(resume)).append('"')
+    if (policy != null && policy.nonEmpty)
+      hello.append(",\"policy\":").append(policy)
     hello.append(",\"client\":\"etunnel-scala/").append(VERSION).append("\",\"version\":\"").append(VERSION).append("\"}")
     ws.sendText(hello.toString, true).join()
 

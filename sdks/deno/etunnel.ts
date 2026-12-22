@@ -103,9 +103,11 @@ export interface Options {
   subdomain?: string;
   /** Client identification string sent in the hello message. */
   client?: string;
-  /** Server-signed token from a previous session: reclaim the same subdomain. */
   /** Resume token from a previous tunnel; reclaims its subdomain. */
   resume?: string;
+  /** Per-tunnel edge protection (JSON object string: basicAuth / allowIPs /
+   *  webhooks), enforced by the server before any stream is opened. */
+  policy?: string;
   /** Called with the close reason when the tunnel drops. */
   onClose?: (reason: string) => void;
   /** Injected WebSocket constructor (the CLI supervisor captures the session socket this way) instead of patching the global, which is unsafe when several connects race on shared event loops. */
@@ -116,6 +118,17 @@ export interface Options {
   edgeProbeInterval?: number;
   /** Receives the SDK's log lines (edge reachable/unreachable, ...); default: `console.error('etunnel: ...')`. */
   onLog?: (message: string) => void;
+}
+
+/** parsePolicy converts the JSON-object string into the object hello.policy
+ *  carries; JSON.stringify would otherwise send it as a quoted string. */
+function parsePolicy(p?: string): Record<string, unknown> | undefined {
+  if (!p) return undefined;
+  const v: unknown = JSON.parse(p);
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    throw new Error('etunnel: policy must be a JSON object');
+  }
+  return v as Record<string, unknown>;
 }
 
 /**
@@ -235,7 +248,7 @@ export async function connect(server: string, local: string | number, opts: Opti
     ws.onerror = () => rej(new Error('ws: connect failed'));
   });
 
-  ws.send(JSON.stringify({ type: 'hello', proto: 1, subdomain: opts.subdomain, token: opts.token, client: opts.client || `etunnel-deno/${VERSION}`, version: VERSION, resume: opts.resume || undefined }));
+  ws.send(JSON.stringify({ type: 'hello', proto: 1, subdomain: opts.subdomain, token: opts.token, client: opts.client || `etunnel-deno/${VERSION}`, version: VERSION, resume: opts.resume || undefined, policy: parsePolicy(opts.policy) }));
 
   const info = await new Promise<any>((res, rej) => {
     const to = setTimeout(() => {

@@ -172,6 +172,18 @@ fixture (`ok` / closed with `edge lost tunnel` / `unreachable` then recovery).
 | `SESSION_SECRET` | server-side: stable key for resume tokens (required across restarts) | per-process random |
 | `ETUNNEL_SUBDOMAIN` | custom subdomain (paid plans) | random |
 
+## Limits
+
+- **Repeated response headers**: `URLSession` exposes `HTTPURLResponse.allHeaderFields`
+  as a single value per name, so several `Set-Cookie` header lines arrive
+  flattened (or only the last one survives). The SDK cannot reconstruct them
+  without replacing Foundation's HTTP client. Apps that must emit multiple
+  cookies should use the Go/Node/Python SDK, where every value crosses the
+  tunnel intact.
+- Response bodies are buffered in memory before they are framed to the tunnel
+  (same as the other buffering ports); very large downloads cost memory
+  proportional to their size.
+
 ## License
 
 MIT — see [LICENSE](../../LICENSE). Buffer-based protocol client: request and

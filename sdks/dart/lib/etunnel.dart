@@ -180,9 +180,17 @@ class Etunnel {
   }
 
   static Future<Etunnel> connect(String server, String? local,
-      {String? token, String? subdomain, String? resume, List<Route>? routes,
+      {String? token, String? subdomain, String? resume, String? policy, List<Route>? routes,
       String? edgeProbeUrl, Duration edgeProbeInterval = Duration.zero}) async {
     final norm = routes != null ? normalizeRoutes(routes) : null;
+    Map<String, dynamic>? policyObj;
+    if (policy != null && policy.isNotEmpty) {
+      final v = jsonDecode(policy);
+      if (v is! Map<String, dynamic>) {
+        throw ArgumentError('etunnel: policy must be a JSON object');
+      }
+      policyObj = v;
+    }
     if (norm != null && norm.isEmpty) {
       throw ArgumentError('etunnel: routes must not be empty');
     }
@@ -195,6 +203,7 @@ class Etunnel {
       if (subdomain != null) 'subdomain': subdomain,
       if (token != null) 'token': token,
       if (resume != null && resume.isNotEmpty) 'resume': resume,
+      if (policyObj != null) 'policy': policyObj,
       'client': 'etunnel-dart/$version',
     }));
     // #243 M4: a failed handshake must not leave a zombie socket behind:

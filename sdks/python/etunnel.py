@@ -206,12 +206,21 @@ def _route_for(routes, path_and_query):
         return r["addr"], p + query
     return None
 
+def _parse_policy(v):
+    """policy is a JSON-object string or a dict; the wire carries the object."""
+    if isinstance(v, str):
+        v = json.loads(v)
+    if not isinstance(v, dict):
+        raise ValueError("etunnel: policy must be a JSON object")
+    return v
+
+
 def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     """Connect to an etunnel server exposing the local service.
 
     local: port number or "host:port".
     opts: {token, subdomain, client, on_close, on_log, routes, resume,
-           edge_probe_url, edge_probe_interval}.
+           policy, edge_probe_url, edge_probe_interval}.
     Returns a Tunnel dict {url, hostname, subdomain, plan, close, edge_state}:
     edge_state ("unknown" | "ok" | "unreachable") is the last edge probe result
     (tunnel["edge_state"] / tunnel.edge_state - always the current value).
@@ -236,6 +245,7 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     ws.send(json.dumps({
         "type": "hello", "proto": 1,
         **({"resume": opts["resume"]} if opts.get("resume") else {}),
+        **({"policy": _parse_policy(opts["policy"])} if opts.get("policy") else {}),
         "subdomain": opts.get("subdomain"),
         "token": opts.get("token"),
         "client": opts.get("client", f"etunnel-python/{__version__}"),  # #419: was a stale hardcoded /1.0
@@ -276,7 +286,17 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
     state = {"closed": False, "edge_state": "unknown"}
     streams: dict[int, dict] = {}
     lock = threading.Lock()
+    # MAX_STREAMS bounds unfinished streams; a finished stream's handler also
+    # occupies a thread, so a server that sends many Req+FIN pairs must not be
+    # able to spawn unbounded handler threads.
+    slots = threading.BoundedSemaphore(MAX_STREAMS)
     stop = threading.Event()  # set once the tunnel ends: stops the edge probe loop
+
+    def run_handled(req: dict, body: bytes, sid: int) -> None:
+        try:
+            handle(req, body, sid)
+        finally:
+            slots.release()
 
     def log(msg: str) -> None:
         # Same sink shape as the other SDKs: an on_log callback when given,
@@ -501,7 +521,14 @@ def connect(server: str, local, opts: Optional[dict] = None) -> dict:
                     elif kind == KIND_FIN:
                         streams.pop(sid, None)
                         body = b"".join(st["body"])
-                        threading.Thread(target=handle, args=(st["req"], body, sid), daemon=True).start()
+                        if slots.acquire(blocking=False):
+                            threading.Thread(target=run_handled,
+                                             args=(st["req"], body, sid), daemon=True).start()
+                        else:
+                            # At the concurrency cap: refuse this stream instead
+                            # of growing the thread pool without bound.
+                            with lock:
+                                ws.send_binary(_frame(KIND_RST, sid))
                     elif kind == KIND_RST:
                         streams.pop(sid, None)
         except Exception:

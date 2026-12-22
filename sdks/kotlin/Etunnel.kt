@@ -547,7 +547,9 @@ the tunnel stays connected and keeps retrying for you.</div>
 
         fun connect(server: String, localPort: Int, token: String? = null, subdomain: String? = null,
                     resume: String? = null, routes: List<Route>? = null,
-                    edgeProbeInterval: Duration = Duration.ZERO, edgeProbeUrl: String? = null): Etunnel {
+                    edgeProbeInterval: Duration = Duration.ZERO, edgeProbeUrl: String? = null,
+                    policy: String? = null): Etunnel {
+            policy?.takeIf { it.isNotEmpty() }?.let { Json.read(it) } // must be a JSON object
             val http = LOCAL_HTTP
             val norm = routes?.let { normalizeRoutes(it) }
             if (norm != null && norm.isEmpty()) throw IllegalArgumentException("etunnel: routes must not be empty")
@@ -568,6 +570,7 @@ the tunnel stays connected and keeps retrying for you.</div>
                 // resume: server-signed token from a previous welcome; the server then
                 // hands back the same subdomain instead of allocating a new one.
                 resume?.takeIf { it.isNotEmpty() }?.let { append(",\"resume\":\"${Json.esc(it)}\"") }
+                policy?.takeIf { it.isNotEmpty() }?.let { append(",\"policy\":$it") }
                 append(",\"client\":\"etunnel-kotlin/$VERSION\",\"version\":\"$VERSION\"}")
             }
             ws.sendText(hello, true).join()

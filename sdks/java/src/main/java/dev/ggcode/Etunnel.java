@@ -15,10 +15,13 @@ import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 // etunnel SDK for Java (11+, java.net.http only, zero dependencies).
 // Buffer-based protocol client (bodies buffered per stream; no WS upgrades).
@@ -97,6 +100,9 @@ public class Etunnel {
 
     public static class Options {
         public String token, subdomain, resume;
+        /** Per-tunnel edge protection (JSON object string: basicAuth /
+         *  allowIPs / webhooks), enforced by the server before any stream. */
+        public String policy;
         /** Multi-target routes (PROTOCOL.md §2); when set, localPort may be 0. */
         public Route[] routes;
         /** How often the tunnel verifies that its public hostname still routes
@@ -169,12 +175,14 @@ public class Etunnel {
     public static class Tunnel {
         public final String url, hostname, subdomain, plan, resumeToken;
         private final WebSocket ws;
+        private final Handler handler;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile String closeReason = "";
         private volatile EdgeState edgeState = EdgeState.UNKNOWN;
         private final EdgeProbe probe;
-        Tunnel(WebSocket ws, Map<String, Object> info, Options opts) {
+        Tunnel(WebSocket ws, Map<String, Object> info, Options opts, Handler handler) {
             this.ws = ws;
+            this.handler = handler;
             this.url = str(info.get("url"));
             this.hostname = str(info.get("hostname"));
             this.subdomain = str(info.get("subdomain"));
@@ -206,6 +214,7 @@ public class Etunnel {
             if (probe != null) probe.stop();
             try { ws.sendText("{\"type\":\"bye\",\"reason\":\"" + jsonEsc(closeReason) + "\"}", true); } catch (Exception ignored) {}
             try { ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye"); } catch (Exception ignored) {}
+            handler.workers.shutdownNow();
         }
     }
 
@@ -329,6 +338,13 @@ public class Etunnel {
     @SuppressWarnings("unchecked")
     public static Tunnel connect(String server, int localPort, Options opts) throws Exception {
         if (opts == null) opts = new Options();
+        if (opts.policy != null && !opts.policy.isEmpty()) {
+            try {
+                Json.read(opts.policy); // must be a JSON object, not an array/string
+            } catch (RuntimeException e) {
+                throw new IllegalArgumentException("etunnel: policy must be a JSON object", e);
+            }
+        }
         Route[] routes = opts.routes != null ? normalizeRoutes(opts.routes) : null;
         if (routes != null && routes.length == 0)
             throw new IllegalArgumentException("etunnel: routes must not be empty");
@@ -350,6 +366,9 @@ public class Etunnel {
         if (opts.resume != null && !opts.resume.isEmpty()) {
             hello.append(",\"resume\":\"").append(jsonEsc(opts.resume)).append("\"");
         }
+        if (opts.policy != null && !opts.policy.isEmpty()) {
+            hello.append(",\"policy\":").append(opts.policy);
+        }
         // client string derived from VERSION (was a stale literal /1.4);
         // hello.version lets the server answer client_outdated with an
         // Upgrade URL instead of a cryptic rejection (PROTOCOL.md).
@@ -359,7 +378,7 @@ public class Etunnel {
         ws.sendText(hello.toString(), true).join();
 
         Map<String, Object> info = h.welcome.await(15, TimeUnit.SECONDS, ws);
-        return new Tunnel(ws, info, opts);
+        return new Tunnel(ws, info, opts, h);
     }
 
     static String str(Object o) { return o == null ? "" : o.toString(); }
@@ -429,17 +448,36 @@ public class Etunnel {
     }
 
     static class Handler implements WebSocket.Listener {
+        static final int MAX_STREAMS = 256;
         final HttpClient http;
         final int port;
         final WelcomeLatch welcome = new WelcomeLatch();
         final Map<Long, StreamBuf> streams = new ConcurrentHashMap<>();
         final StringBuilder textBuf = new StringBuilder();
+        // Local HTTP calls run off the WebSocket listener thread: serve() used
+        // to block on http.send(), so one slow local request serialized every
+        // other stream and stalled ping/pong handling.
+        final ExecutorService workers = Executors.newFixedThreadPool(32, r -> {
+            Thread t = new Thread(r, "etunnel-stream");
+            t.setDaemon(true);
+            return t;
+        });
+        final AtomicInteger inFlight = new AtomicInteger();
         volatile WebSocket ws;
 
         final Route[] routes; // null = single-target (pre-routes behaviour)
         Handler(HttpClient http, int port, Route[] routes) { this.http = http; this.port = port; this.routes = routes; }
 
         @Override public void onOpen(WebSocket ws) { ws.request(1); }
+
+        @Override public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
+            workers.shutdownNow();
+            return null;
+        }
+
+        @Override public void onError(WebSocket ws, Throwable error) {
+            workers.shutdownNow();
+        }
 
         @Override
         public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
@@ -490,9 +528,14 @@ public class Etunnel {
                 welcome.error = welcome.code + ": " + welcome.message;
                 welcome.latch.countDown();
             } else if ("req".equals(type)) {
+                long sid = ((Number) m.get("streamId")).longValue();
+                if (streams.size() >= MAX_STREAMS) {
+                    try { sendCtlFrame((byte) 0x03, (int) sid); } catch (Exception ignored) {}
+                    return;
+                }
                 StreamBuf st = new StreamBuf();
                 st.req = m;
-                streams.put(((Number) m.get("streamId")).longValue(), st);
+                streams.put(sid, st);
             } else if ("ping".equals(type)) {
                 Object ts = m.get("ts");
                 ws.sendText("{\"type\":\"pong\",\"ts\":" + (ts == null ? 0 : ts) + "}", true);
@@ -510,8 +553,23 @@ public class Etunnel {
             StreamBuf st = streams.get((long) sid);
             if (st == null) return;
             if (kind == 0x01) st.body.write(b, 9, avail);
-            else if (kind == 0x02) { streams.remove((long) sid); serve(st, sid); }
-            else if (kind == 0x03) streams.remove((long) sid);
+            else if (kind == 0x02) {
+                streams.remove((long) sid);
+                if (inFlight.incrementAndGet() > MAX_STREAMS) {
+                    inFlight.decrementAndGet();
+                    try { sendCtlFrame((byte) 0x03, sid); } catch (Exception ignored) {}
+                    return;
+                }
+                try {
+                    workers.execute(() -> {
+                        try { serve(st, sid); }
+                        finally { inFlight.decrementAndGet(); }
+                    });
+                } catch (RejectedExecutionException e) {
+                    inFlight.decrementAndGet();
+                    try { sendCtlFrame((byte) 0x03, sid); } catch (Exception ignored) {}
+                }
+            } else if (kind == 0x03) streams.remove((long) sid);
         }
 
         @SuppressWarnings("unchecked")
@@ -560,7 +618,15 @@ public class Etunnel {
                     String lk = k.toLowerCase();
                     if (lk.equals("connection") || lk.equals("transfer-encoding") || lk.equals("content-length")
                         || lk.equals("keep-alive") || lk.equals("upgrade")) return;
-                    for (String v : vs) hb.append(",\"").append(k).append("\":[\"").append(hdrVal(v)).append("\"]");
+                    // One JSON member per header NAME with every value in the
+                    // array: the previous duplicate-key form made the server's
+                    // map decode keep only the last Set-Cookie.
+                    hb.append(",\"").append(hdrVal(k)).append("\":[");
+                    for (int i = 0; i < vs.size(); i++) {
+                        if (i > 0) hb.append(',');
+                        hb.append('"').append(hdrVal(vs.get(i))).append('"');
+                    }
+                    hb.append(']');
                 });
                 ws.sendText("{\"type\":\"res\",\"streamId\":" + sid + ",\"status\":" + resp.statusCode()
                     + ",\"headers\":{" + hb.substring(Math.min(1, hb.length())) + "}}", true).join();

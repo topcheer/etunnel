@@ -20,7 +20,7 @@ import (
 // forwardUpgraded proxies one upgrade request to target over raw TCP with
 // both ends hijacked. It reports whether the exchange was handled (true even
 // on mid-stream errors - the response head has already been committed).
-func forwardUpgraded(target string, w http.ResponseWriter, req *http.Request, fwdHeader, self string) bool {
+func forwardUpgraded(target string, w http.ResponseWriter, req *http.Request, fwdHeader, marker string) bool {
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		return false
@@ -48,7 +48,7 @@ func forwardUpgraded(target string, w http.ResponseWriter, req *http.Request, fw
 	}
 	defer peer.Close()
 
-	req.Header.Set(fwdHeader, self) // loop guard survives the raw hop
+	req.Header.Set(fwdHeader, marker) // loop guard survives the raw hop
 	if err := req.Write(peer); err != nil {
 		hijackFailed("owner handshake failed: " + err.Error())
 		return true

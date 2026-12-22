@@ -86,25 +86,41 @@ func (r *Registry) AcquireCustom(sub string, s *Session, acct *Account, limit in
 func (r *Registry) AcquireBounded(sub string, s *Session, acct *Account, maxTunnels int, checkCustom bool, maxCustom int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A dead holder is replaceable, but its account counters must only be
+	// released once the replacement is actually committed. The previous code
+	// decremented first and then could still return ErrAccountQuota, leaving
+	// the dead entry mapped with its counts already handed back: every retry
+	// decremented again and could drive an account past MaxTunnels.
+	var replacing *Session
 	if cur, ok := r.subs[sub]; ok && cur != s {
 		select {
 		case <-cur.closed:
-			// #336 HIGH: dead session being replaced - hand its slot back
-			// to the account counters NOW. The old holder's own Release is
-			// swallowed by the cur==s guard once subs[sub] points at the
-			// replacement, so skipping this decrements leaked a count per
-			// replacement and locked the account out of its quota forever.
-			r.accountRelease(cur.account, cur.custom)
+			replacing = cur
 		default:
 			return ErrSubdomainTaken
 		}
 	}
 	if acct == nil {
+		if replacing != nil {
+			r.accountRelease(replacing.account, replacing.custom)
+		}
 		r.subs[sub] = s
 		return nil
 	}
 	// #331 LOW5: O(1) counters instead of scanning r.subs.
 	all, custom := r.accountCounts(acct)
+	// #336: a dead holder of the SAME account frees the slot this acquire is
+	// about to take, so discount it before the quota check (the release
+	// happens on commit below). A dead holder of another account does not
+	// touch this account's counts.
+	if replacing != nil && replacing.account != nil && replacing.account.APIKey == acct.APIKey {
+		if all > 0 {
+			all--
+		}
+		if replacing.custom && custom > 0 {
+			custom--
+		}
+	}
 	if maxTunnels > 0 && all >= maxTunnels {
 		return ErrAccountQuota
 	}
@@ -117,12 +133,13 @@ func (r *Registry) AcquireBounded(sub string, s *Session, acct *Account, maxTunn
 	if checkCustom {
 		s.custom = true
 	}
+	if replacing != nil {
+		r.accountRelease(replacing.account, replacing.custom)
+	}
 	r.subs[sub] = s
-	if acct != nil {
-		r.acctAll[acct.APIKey]++
-		if checkCustom {
-			r.acctCustom[acct.APIKey]++
-		}
+	r.acctAll[acct.APIKey]++
+	if checkCustom {
+		r.acctCustom[acct.APIKey]++
 	}
 	return nil
 }

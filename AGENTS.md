@@ -88,8 +88,7 @@ Commands as actually used by Makefile and CI
   HarmonyOS (`sdks/harmonyos`, ArkTS, not yet on ohpm); `sdks/testtools/` is a
   shared test fixture. Together with `sdk/` these are "the 22 SDKs". See
   `sdks/README.md` and `PACKAGING.md` for which registry actually carries
-  which one (TypeScript, Kotlin, Scala, Perl, C, C++ and HarmonyOS are
-  source-only today).
+  which one (TypeScript, Perl, C, C++ and HarmonyOS are source-only today).
 - `scripts/` — release/versioning tooling (`bump-release.py`). SDK READMEs
   are hand-written (both README generators are retired; `make verify` gates
   their section structure).

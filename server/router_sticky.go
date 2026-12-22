@@ -28,13 +28,14 @@ import (
 const routeLeaseTTL = 15 * time.Second // renewed every 5s by the heartbeat
 
 type stickyRouter struct {
-	rdb    *redis.Client
-	self   string
-	mu     sync.RWMutex
-	ours   map[string]bool
-	cancel context.CancelFunc
-	hc     *http.Client
-	ctx0   context.Context
+	rdb       *redis.Client
+	self      string
+	fwdSecret []byte
+	mu        sync.RWMutex
+	ours      map[string]bool
+	cancel    context.CancelFunc
+	hc        *http.Client
+	ctx0      context.Context
 	// Injectable Redis seams (#236): the concrete client cannot be faked
 	// without a live server, so the routing ops go through these funcs.
 	setRoute func(ctx context.Context, key string, val string, ttl time.Duration) error
@@ -51,10 +52,11 @@ func newStickyRouter(redisURL, advertise string) (*stickyRouter, error) {
 		return nil, err
 	}
 	r := &stickyRouter{
-		rdb:  rc.rdb,
-		self: advertise,
-		ours: map[string]bool{},
-		hc:   &http.Client{Timeout: 30 * time.Second},
+		rdb:       rc.rdb,
+		self:      advertise,
+		fwdSecret: clusterForwardSecret(),
+		ours:      map[string]bool{},
+		hc:        &http.Client{Timeout: 30 * time.Second},
 	}
 	r.setRoute = func(ctx context.Context, key, val string, ttl time.Duration) error {
 		return r.rdb.Set(ctx, key, val, ttl).Err()
@@ -203,10 +205,10 @@ func (r *stickyRouter) Forward(sub string, w http.ResponseWriter, req *http.Requ
 	// network). A public-internet visitor forging it could force a
 	// selective 404; strip untrusted values before the check. Internal
 	// peers (loopback / RFC1918 behind the LB) are trusted to set it.
-	if req.Header.Get("X-Etunnel-Forward") != "" && !isInternalPeer(req.RemoteAddr) {
-		req.Header.Del("X-Etunnel-Forward")
+	if req.Header.Get(ForwardHeader) != "" && !forwardHeaderAcceptable(req, r.fwdSecret) {
+		req.Header.Del(ForwardHeader)
 	}
-	if req.Header.Get("X-Etunnel-Forward") != "" {
+	if req.Header.Get(ForwardHeader) != "" {
 		return false // loop guard
 	}
 	target := r.Lookup(sub)
@@ -214,13 +216,13 @@ func (r *stickyRouter) Forward(sub string, w http.ResponseWriter, req *http.Requ
 		return false
 	}
 	if hasUpgrade(req.Header) {
-		return forwardUpgraded(target, w, req, "X-Etunnel-Forward", r.self)
+		return forwardUpgraded(target, w, req, ForwardHeader, forwardHeaderValue(r.self, r.fwdSecret))
 	}
 	out := req.Clone(req.Context())
 	out.URL.Scheme = "http"
 	out.URL.Host = target
 	out.RequestURI = ""
-	out.Header.Set("X-Etunnel-Forward", r.self)
+	out.Header.Set(ForwardHeader, forwardHeaderValue(r.self, r.fwdSecret))
 	resp, err := r.hc.Do(out)
 	if err != nil {
 		return false

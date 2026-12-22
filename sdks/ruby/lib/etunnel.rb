@@ -255,7 +255,7 @@ module Etunnel
   end
 
   def self.connect(server, local, token: nil, subdomain: nil, resume: nil, routes: nil,
-                   edge_probe_url: nil, edge_probe_interval: nil, on_close: nil, on_log: nil)
+                   policy: nil, edge_probe_url: nil, edge_probe_interval: nil, on_close: nil, on_log: nil)
     routes = normalize_routes(routes) if routes
     raise ArgumentError, 'etunnel: routes must not be empty' if routes && routes.empty?
     local = "127.0.0.1:#{local}" unless local.nil? || local.to_s.include?(':')
@@ -278,10 +278,21 @@ module Etunnel
       queue << [:close, nil]
     end
 
+    policy = nil if policy && policy.empty?
+    if policy.is_a?(String)
+      begin
+        policy = JSON.parse(policy)
+      rescue JSON::ParserError
+        raise ArgumentError, 'etunnel: policy must be a JSON object'
+      end
+    end
+    raise ArgumentError, 'etunnel: policy must be a JSON object' unless policy.nil? || policy.is_a?(Hash)
+
     hello = { type: 'hello', proto: 1, client: "etunnel-ruby/#{VERSION}", version: VERSION }
     hello[:token] = token if token
     hello[:subdomain] = subdomain if subdomain
     hello[:resume] = resume if resume && !resume.empty?
+    hello[:policy] = policy if policy
     ws.send(JSON.generate(hello))
 
     url = nil
@@ -508,6 +519,7 @@ def Etunnel.main(argv = ARGV)
     before = Thread.list
     begin
       tunnel = Etunnel.connect(server, local, token: token, subdomain: subdomain, resume: resume,
+                                policy: ENV['ETUNNEL_POLICY'],
                                 edge_probe_url: edge_probe_url, edge_probe_interval: edge_probe_interval)
       resume = tunnel.resume_token if tunnel.respond_to?(:resume_token) && !tunnel.resume_token.empty?
     rescue StandardError => e

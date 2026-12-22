@@ -6,6 +6,12 @@
 {{- if and (ne .Values.cluster.mode "single") (not .Values.cluster.sessionSecret) }}
 {{- fail "cluster.sessionSecret is REQUIRED when cluster.mode is mesh or sticky: resume tokens and OAuth cookies are per-process without it (cross-replica reconnects get new random subdomains). Generate one with: openssl rand -hex 32" }}
 {{- end }}
+{{- if and (eq .Values.cluster.mode "mesh") (not .Values.cluster.meshSecret) }}
+{{- fail "cluster.meshSecret is REQUIRED when cluster.mode=mesh: memberlist refuses to start without it (gossip would be unauthenticated). Generate one with: openssl rand -hex 32" }}
+{{- end }}
+{{- if and (not .Values.storage.pgDSN) (gt (int .Values.replicaCount) 1) }}
+{{- fail "storage.pgDSN is REQUIRED with replicaCount > 1: the JSON account store is single-writer; without Postgres every replica keeps its own accounts. Set storage.pgDSN or replicaCount: 1" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,6 +21,7 @@ metadata:
 data:
   ETUNNEL_CLUSTER: {{ .Values.cluster.mode | quote }}
   ETUNNEL_GOSSIP_PORT: {{ .Values.cluster.gossipPort | quote }}
+  TRUST_FORWARDED_FOR: {{ .Values.trustForwardedFor | quote }}
 ---
 apiVersion: v1
 kind: Secret
@@ -26,6 +33,9 @@ type: Opaque
 stringData:
   {{- if .Values.cluster.sessionSecret }}
   SESSION_SECRET: {{ .Values.cluster.sessionSecret | quote }}
+  {{- end }}
+  {{- if .Values.cluster.meshSecret }}
+  ETUNNEL_MESH_SECRET: {{ .Values.cluster.meshSecret | quote }}
   {{- end }}
   {{- if .Values.storage.pgDSN }}
   ETUNNEL_PG_DSN: {{ .Values.storage.pgDSN | quote }}

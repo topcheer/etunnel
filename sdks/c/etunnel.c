@@ -25,6 +25,9 @@
 #include <signal.h>
 #include <ctype.h>
 #include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/types.h>
 
 #define MAXP 32768
 
@@ -181,38 +184,12 @@ static void send_404(uint32_t sid) {
     send_frame(0x02, sid, NULL, 0);
 }
 
-/* JSON string escaper mirroring the C++ SDK: quotes, backslash and C0
- * controls. Raw interpolation of token/subdomain/resume into hello was an
- * injection: a token containing '"' broke the frame (#48 MED). */
-static char *json_escape_dup(const char *s) {
-    if (!s) return NULL;
-    char *out = malloc(strlen(s) * 6 + 1);
-    if (!out) return NULL;
-    char *o = out;
-    for (const char *p = s; *p; p++) {
-        unsigned char c = (unsigned char) *p;
-        switch (c) {
-        case '"': *o++ = '\\'; *o++ = '"'; break;
-        case '\\': *o++ = '\\'; *o++ = '\\'; break;
-        case '\b': *o++ = '\\'; *o++ = 'b'; break;
-        case '\f': *o++ = '\\'; *o++ = 'f'; break;
-        case '\n': *o++ = '\\'; *o++ = 'n'; break;
-        case '\r': *o++ = '\\'; *o++ = 'r'; break;
-        case '\t': *o++ = '\\'; *o++ = 't'; break;
-        default:
-            if (c < 0x20) o += sprintf(o, "\\u%04x", c);
-            else *o++ = (char) c;
-        }
-    }
-    *o = 0;
-    return out;
-}
-
 typedef struct {
     uint32_t sid;          /* owning stream id: detects slot collisions (#48) */
     char method[16];
     char path[2048];
     char fwd_host[256];    /* X-Forwarded-Host from the server: the local app's public host */
+    json_object *headers;  /* request headers from the server (owned ref) */
     unsigned char *body;
     size_t body_len;
 } stream_buf_t;
@@ -382,10 +359,50 @@ typedef struct {
     char method[16];
     char path[2048];
     char fwd_host[256];
+    json_object *headers; /* owned; freed with the stream */
     unsigned char *body;
     size_t body_len;
     int local_port;
 } serve_arg_t;
+
+/* forwardable_request_header filters hop-by-hop headers and the Host pair the
+ * serve thread sets itself. */
+static int forwardable_request_header(const char *k) {
+    static const char *hop[] = {
+        "connection", "proxy-connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+        "content-length", "host", "x-forwarded-host", NULL,
+    };
+    for (int i = 0; hop[i]; i++) {
+        if (!strcasecmp(k, hop[i])) return 0;
+    }
+    return 1;
+}
+
+/* add_request_headers replays every header the server sent onto the local
+ * request. Values containing CR/LF are dropped: a header value must never be
+ * able to inject a second header line. */
+static void add_request_headers(struct curl_slist **list, json_object *headers) {
+    if (!headers || !json_object_is_type(headers, json_type_object)) return;
+    json_object_object_foreach(headers, k, varr) {
+        if (!k || !forwardable_request_header(k)) continue;
+        size_t n = json_object_is_type(varr, json_type_array)
+            ? json_object_array_length(varr) : 1;
+        for (size_t i = 0; i < n; i++) {
+            json_object *vj = json_object_is_type(varr, json_type_array)
+                ? json_object_array_get_idx(varr, i) : varr;
+            const char *v = json_object_get_string(vj);
+            if (!v || strchr(k, '\r') || strchr(k, '\n') || strchr(v, '\r') || strchr(v, '\n')) continue;
+            size_t need = strlen(k) + strlen(v) + 3;
+            char *line = malloc(need);
+            if (!line) return;
+            snprintf(line, need, "%s: %s", k, v);
+            struct curl_slist *nl = curl_slist_append(*list, line);
+            free(line);
+            if (nl) *list = nl;
+        }
+    }
+}
 
 static void *serve_thread(void *arg) {
     serve_arg_t *a = arg;
@@ -401,6 +418,7 @@ static void *serve_thread(void *arg) {
             /* no route matched: 404 at the SDK edge, nothing dialed */
             send_404(a->sid);
             curl_easy_cleanup(curl);
+            if (a->headers) json_object_put(a->headers);
             free(hdr.data); free(body.data); free(a->body); free(a);
             return NULL;
         }
@@ -419,11 +437,18 @@ static void *serve_thread(void *arg) {
     if (a->fwd_host[0]) {
         char h[280];
         snprintf(h, sizeof(h), "Host: %s", a->fwd_host);
-        req_hdrs = curl_slist_append(req_hdrs, h);
+        struct curl_slist *nl = curl_slist_append(req_hdrs, h);
+        if (nl) req_hdrs = nl;
         snprintf(h, sizeof(h), "X-Forwarded-Host: %s", a->fwd_host);
-        req_hdrs = curl_slist_append(req_hdrs, h);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_hdrs);
+        nl = curl_slist_append(req_hdrs, h);
+        if (nl) req_hdrs = nl;
     }
+    /* Forward every other request header the server sent (Cookie,
+     * Authorization, Content-Type, webhook signatures, ...). The previous
+     * version only carried Host/X-Forwarded-Host, so authenticated and
+     * signature-checked local apps never worked through the C SDK. */
+    add_request_headers(&req_hdrs, a->headers);
+    if (req_hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, req_hdrs);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, grow_cb);
@@ -474,9 +499,16 @@ static void *serve_thread(void *arg) {
         for (char *c = line; *c; c++) *c = tolower(*c);
         if (!strcmp(line, "content-length") || !strcmp(line, "connection")
             || !strcmp(line, "transfer-encoding") || !strcmp(line, "keep-alive")) continue;
-        json_object *arr = json_object_new_array();
+        /* Repeated headers (Set-Cookie) must keep every value: json-c objects
+         * hold one member per name, so append to the existing array instead
+         * of replacing it (which dropped all but the last cookie). */
+        json_object *arr = json_object_object_get(hdrs, line);
+        if (!arr) {
+            arr = json_object_new_array();
+            if (!arr) continue;
+            json_object_object_add(hdrs, line, arr);
+        }
         json_object_array_add(arr, json_object_new_string(v));
-        json_object_object_add(hdrs, line, arr);
     }
     json_object *res = json_object_new_object();
     json_object_object_add(res, "type", json_object_new_string("res"));
@@ -498,6 +530,7 @@ static void *serve_thread(void *arg) {
     }
     send_frame(0x02, a->sid, NULL, 0);
 
+    if (a->headers) json_object_put(a->headers);
     free(hdr.data); free(body.data); free(a->body); free(a);
     return NULL;
 }
@@ -749,23 +782,36 @@ static void edge_probe_join(void) {
 
 static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                  void *user, void *in, size_t len) {
+    (void) user; /* lws owns the per-session pointer; this client keeps none */
     switch (reason) {
     case LWS_CALLBACK_CLIENT_ESTABLISHED: {
         const char *tok = getenv("ETUNNEL_TOKEN");
         const char *sub = getenv("ETUNNEL_SUBDOMAIN");
-        char *tok_e = tok && *tok ? json_escape_dup(tok) : NULL;
-        char *sub_e = sub && *sub ? json_escape_dup(sub) : NULL;
-        char *res_e = g_resume[0] ? json_escape_dup(g_resume) : NULL;
-        char hello[2048];
-        snprintf(hello, sizeof(hello),
-            "{\"type\":\"hello\",\"proto\":1,\"version\":\"%s\"%s%s%s%s%s%s%s%s,\"client\":\"etunnel-c/%s\"}",
-            ETUNNEL_VERSION,
-            sub_e ? ",\"subdomain\":\"" : "", sub_e ? sub_e : "", sub_e ? "\"" : "",
-            tok_e ? ",\"token\":\"" : "", tok_e ? tok_e : "", tok_e ? "\"" : "",
-            res_e ? ",\"resume\":\"" : "", res_e ? res_e : "",
-            ETUNNEL_VERSION);
-        free(tok_e); free(sub_e); free(res_e);
-        send_text(hello);
+        /* Build hello with json-c: the previous hand-written format string
+         * omitted the closing quote of the resume value, so every reconnect
+         * that replayed a resume token sent invalid JSON (bad_message). */
+        json_object *hello = json_object_new_object();
+        json_object_object_add(hello, "type", json_object_new_string("hello"));
+        json_object_object_add(hello, "proto", json_object_new_int(1));
+        json_object_object_add(hello, "version", json_object_new_string(ETUNNEL_VERSION));
+        if (sub && *sub) json_object_object_add(hello, "subdomain", json_object_new_string(sub));
+        if (tok && *tok) json_object_object_add(hello, "token", json_object_new_string(tok));
+        if (g_resume[0]) json_object_object_add(hello, "resume", json_object_new_string(g_resume));
+        const char *policy = getenv("ETUNNEL_POLICY");
+        if (policy && *policy) {
+            json_object *pj = json_tokener_parse(policy);
+            if (!pj || !json_object_is_type(pj, json_type_object)) {
+                if (pj) json_object_put(pj);
+                fprintf(stderr, "etunnel: ETUNNEL_POLICY must be a JSON object\n");
+                exit(2);
+            }
+            json_object_object_add(hello, "policy", pj);
+        }
+        char client[96];
+        snprintf(client, sizeof(client), "etunnel-c/%s", ETUNNEL_VERSION);
+        json_object_object_add(hello, "client", json_object_new_string(client));
+        send_text(json_object_to_json_string(hello));
+        json_object_put(hello);
         break;
     }
     case LWS_CALLBACK_CLIENT_RECEIVE: {
@@ -803,10 +849,13 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     a->body_len = st->body_len;
                     a->local_port = g_local_port;
                     memcpy(a->fwd_host, st->fwd_host, sizeof(a->fwd_host));
+                    a->headers = st->headers; /* ownership moves to the serve thread */
+                    st->headers = NULL;
                     st->body = NULL; st->body_len = 0;
                     st->method[0] = 0;  /* slot free: the stream moved to serve */
                     pthread_t th;
                     if (pthread_create(&th, NULL, serve_thread, a) != 0) {
+                        if (a->headers) json_object_put(a->headers);
                         free(a->body);
                         free(a);
                     } else {
@@ -814,6 +863,7 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     }
                 } else if (kind == 0x03) {
                     free(st->body); st->body = NULL; st->body_len = 0;
+                    if (st->headers) { json_object_put(st->headers); st->headers = NULL; }
                     st->method[0] = 0;
                 }
             }
@@ -852,6 +902,7 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                         fprintf(stderr, "etunnel: stream slot collision: sid %u replaces %u\n",
                                 sid, st->sid);
                         free(st->body); st->body = NULL; st->body_len = 0;
+                        if (st->headers) { json_object_put(st->headers); st->headers = NULL; }
                     }
                     st->sid = sid;
                     snprintf(st->method, sizeof(st->method), "%s",
@@ -859,11 +910,23 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
                     snprintf(st->path, sizeof(st->path), "%s",
                         json_object_get_string(json_object_object_get(m, "path")) ?: "/");
                     free(st->body); st->body = NULL; st->body_len = 0;
+                    if (st->headers) { json_object_put(st->headers); st->headers = NULL; }
+                    /* Keep every request header for serve_thread; the server's
+                     * header map is owned by this ref so the message can be
+                     * freed before the local request runs. */
+                    json_object *hdrs = json_object_object_get(m, "headers");
+                    if (hdrs && json_object_is_type(hdrs, json_type_object)) {
+                        st->headers = json_object_get(hdrs);
+                    }
                     /* X-Forwarded-Host (set by the server) = the local app's
                      * public host; serve_thread forwards it as Host. */
-                    json_object *hdrs = json_object_object_get(m, "headers");
                     json_object *fh = hdrs ? json_object_object_get(hdrs, "X-Forwarded-Host") : NULL;
-                    const char *fh_s = fh ? json_object_get_string(json_object_array_get_idx(fh, 0)) : NULL;
+                    const char *fh_s = NULL;
+                    if (fh && json_object_is_type(fh, json_type_array)) {
+                        fh_s = json_object_get_string(json_object_array_get_idx(fh, 0));
+                    } else if (fh) {
+                        fh_s = json_object_get_string(fh);
+                    }
                     snprintf(st->fwd_host, sizeof(st->fwd_host), "%s", (fh_s && *fh_s) ? fh_s : "");
                     pthread_mutex_unlock(&g_streams_mtx);
                 } else if (type && !strcmp(type, "ping")) {
@@ -912,6 +975,22 @@ static int ws_cb(struct lws *wsi, enum lws_callback_reasons reason,
         /* the wsi dies here: everything still queued belongs to a dead
          * connection */
         outq_drop();
+        /* Partial streams do not survive a reconnect: release their buffered
+         * bodies and header maps so a flapping supervisor cannot grow them
+         * without bound. */
+        pthread_mutex_lock(&g_streams_mtx);
+        for (int i = 0; i < MAX_STREAMS; i++) {
+            free(g_streams[i].body);
+            g_streams[i].body = NULL;
+            g_streams[i].body_len = 0;
+            if (g_streams[i].headers) {
+                json_object_put(g_streams[i].headers);
+                g_streams[i].headers = NULL;
+            }
+            g_streams[i].method[0] = 0;
+            g_streams[i].sid = 0;
+        }
+        pthread_mutex_unlock(&g_streams_mtx);
         if (g_edge_close_after_flush)
             fprintf(stderr, "etunnel: connection closed (%s)\n", ET_EDGE_LOST_REASON);
         g_stop = 1;
@@ -1109,7 +1188,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 
-/* --- CLI loopback login (RFC 8252 style; server /auth/cli/* endpoints) ---
+/* --- CLI loopback login (RFC 8252 style; server /auth/cli/ endpoints) ---
  *   etunnel_credentials *creds = et_login("https://t.etun.uk", NULL, 600);
  *   // creds->api_token / creds->subdomains[] / creds->plan — free with
  *   // et_login_free(creds). Persist and pass api_token as the token arg of
@@ -1135,31 +1214,41 @@ void et_login_free(struct et_credentials *c) {
     free(c);
 }
 
+#define ET_LOGIN_MAX_BODY (1u << 20) /* 1 MiB: login responses are tiny */
+
 static size_t et_curl_write_cb(char *ptr, size_t sz, size_t nm, void *ud) {
+    grow_t *g = ud;
     size_t total = sz * nm;
-    strncat((char *)ud, ptr, total < 8191 ? total : 8191 - strlen((char *)ud) - 1);
+    if (total > ET_LOGIN_MAX_BODY || g->len > ET_LOGIN_MAX_BODY - total) return 0;
+    char *nd = realloc(g->data, g->len + total + 1);
+    if (!nd) return 0;
+    g->data = nd;
+    memcpy(g->data + g->len, ptr, total);
+    g->len += total;
+    g->data[g->len] = 0;
     return total;
 }
 
 static char *et_post_json(const char *url, const char *body) {
-    char *buf = calloc(1, 8192);
+    grow_t g = {0};
     CURL *h = curl_easy_init();
-    if (!h) { free(buf); return NULL; }
+    if (!h) return NULL;
     struct curl_slist *hdrs = NULL;
     hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, et_curl_write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, buf);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &g);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
     CURLcode rc = curl_easy_perform(h);
     long code = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
-    if (rc != CURLE_OK || code != 200) { free(buf); return NULL; }
-    return buf;
+    if (rc != CURLE_OK || code != 200) { free(g.data); return NULL; }
+    if (!g.data) g.data = strdup("");
+    return g.data;
 }
 
 static char *et_json_get_str(json_object *j, const char *key) {
@@ -1200,13 +1289,25 @@ struct et_credentials *et_login(const char *server, void (*open_browser)(const c
     int opened = 0;
     if (open_browser) { open_browser(auth_url); opened = 1; }
     if (!opened) {
-        char cmd[1600];
-        const char *opener = strchr(auth_url, '\0'), *bin = "/usr/bin/xdg-open";
+        /* No shell: the auth URL is server-controlled, so a quote or $(...)
+         * in it must never reach a command interpreter. */
+        const char *bin = "/usr/bin/xdg-open";
 #ifdef __APPLE__
         bin = "/usr/bin/open";
 #endif
-        snprintf(cmd, sizeof cmd, "%s '%s' >/dev/null 2>&1 &", bin, auth_url);
-        opened = (system(cmd) == 0);
+        pid_t pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, 0);
+                dup2(devnull, 1);
+                dup2(devnull, 2);
+                if (devnull > 2) close(devnull);
+            }
+            execl(bin, bin, auth_url, (char *)NULL);
+            _exit(127);
+        }
+        opened = (pid > 0); /* fire-and-forget; URL printed if the opener fails */
     }
     if (!opened) fprintf(stderr, "etunnel: authorize in your browser: %s\n", auth_url);
 

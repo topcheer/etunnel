@@ -23,6 +23,12 @@
 #
 # The only difference from the live unit is the ACME contact address: the
 # server carries the operations e-mail, this file a placeholder.
+#
+# The service runs unprivileged: create the account once (or let
+# StateDirectory create the home) before the first start:
+#   useradd --system --home-dir /var/lib/etunnel --shell /usr/sbin/nologin etunnel
+#   install -d -o etunnel -g etunnel -m 0750 /var/lib/etunnel
+# The binary needs CAP_NET_BIND_SERVICE only for :443/:80.
 
 [Unit]
 Description=etunnel reverse tunnel server
@@ -30,6 +36,22 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+User=etunnel
+Group=etunnel
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StateDirectory=etunnel
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/etunnel
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 EnvironmentFile=/etc/etunnel/cf-token
 EnvironmentFile=/etc/etunnel/billing.env
 EnvironmentFile=/etc/etunnel/storage.env

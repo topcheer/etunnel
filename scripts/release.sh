@@ -29,25 +29,40 @@ fi
 [ "$(git branch --show-current)" = "main" ] || { echo "release: not on main"; exit 1; }
 git pull -q --ff-only origin main
 
+PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
 python3 scripts/bump-release.py "$NEW" >/dev/null
-python3 - "$NEW" <<'EOF'
-import sys
-v = sys.argv[1]
+python3 - "$NEW" "$PREV" <<'EOF'
+import subprocess, sys
+v, prev = sys.argv[1], sys.argv[2]
 p = "CHANGELOG.md"; s = open(p).read()
-entry = f"## v{v} — 2026-11-26\n\n- release: hourly cadence (no code changes); SDKs report `hello.version` for the server-side client version gate (v1.7.40)\n\n"
+rng = f"{prev}..HEAD" if prev else "HEAD"
+body = subprocess.run(["git", "log", "--no-merges", "--pretty=- %s", rng],
+                      capture_output=True, text=True).stdout.strip()
+if not body:
+    body = f"- release: v{v}"
+date = subprocess.run(["date", "-u", "+%F"], capture_output=True, text=True).stdout.strip()
+entry = f"## v{v} — {date}\n\n{body}\n\n"
 assert s.startswith("# Changelog\n\n")
 s = s.replace("# Changelog\n\n", "# Changelog\n\n" + entry, 1)
 open(p, "w").write(s)
 EOF
 python3 scripts/bump-release.py --check | tail -1
 
-git add -u
+git add -A
+BODY=$(git log --no-merges --pretty='- %s' "${PREV:+$PREV..HEAD}" | head -20 || true)
 git commit -q -m "release: v$NEW
 
-Hourly cadence; no code changes.
+${BODY:-release: v$NEW}
 
 Co-Authored-By: ggcode <noreply@ggcode.dev>"
-make verify > /tmp/release-verify-$NEW.log 2>&1 || { echo "release: make verify failed"; tail -20 /tmp/release-verify-$NEW.log; exit 1; }
+# Verify the committed tree, then tag. A failed gate rolls the commit back
+# (the changes stay staged) instead of leaving a version-bump commit behind.
+if ! make verify > /tmp/release-verify-$NEW.log 2>&1; then
+    echo "release: make verify failed"
+    tail -20 /tmp/release-verify-$NEW.log
+    git reset --soft HEAD~1
+    exit 1
+fi
 git tag -a "v$NEW" -m "v$NEW"
 
 # Push as topcheer: JSR trusts the tag's triggering actor (RUNBOOK §0.6).

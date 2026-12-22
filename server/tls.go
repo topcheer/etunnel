@@ -148,13 +148,36 @@ func (s *Server) setupOnDemandTLS() (*tlsConfigBundle, error) {
 	}, nil
 }
 
-// hostPolicy allows the base domain and exactly one extra label below it.
+// hostPolicy allows the base domain and one extra label below it, but only
+// for a name this deployment can actually serve: a live tunnel (anonymous
+// random names land in the registry before their welcome) or a name an account
+// has registered. Without the second gate, every TLS handshake for an
+// arbitrary "<random>.domain" SNI makes autocert request a certificate and
+// burns the ACME rate limit (on-demand mode only; DNS mode uses a wildcard).
 func (s *Server) hostPolicy(_ context.Context, host string) error {
 	sub, isBase, isSub := s.hostLabel(host)
-	if isBase || (isSub && protocol.ValidateSubdomain(sub) == nil) {
+	if isBase {
 		return nil
 	}
-	return fmt.Errorf("host %q not allowed", host)
+	if !isSub || protocol.ValidateSubdomain(sub) != nil {
+		return fmt.Errorf("host %q not allowed", host)
+	}
+	if s.reg.Lookup(sub) != nil || s.domainRegistered(sub) {
+		return nil
+	}
+	return fmt.Errorf("host %q is not a live tunnel or a registered domain", host)
+}
+
+// domainRegistered reports whether any account owns dom as a custom domain or
+// holds a live short/fixed-domain record for it.
+func (s *Server) domainRegistered(dom string) bool {
+	now := time.Now()
+	for _, a := range s.accounts.List() {
+		if containsStr(a.Domains, dom) || a.holdsShortDomain(dom, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- wildcard via DNS-01 (lego) -----------------------------------------------

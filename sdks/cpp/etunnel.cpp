@@ -31,6 +31,9 @@
 #include <thread>
 #include <vector>
 #include <chrono>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/types.h>
 
 using WsClient = websocketpp::client<websocketpp::config::asio_tls_client>;
 using WsMessagePtr = WsClient::message_ptr;
@@ -861,6 +864,16 @@ int main(int argc, char **argv) {
             if (!sub.empty()) hello += ",\"subdomain\":\"" + json_escape(sub) + "\"";
             if (!token.empty()) hello += ",\"token\":\"" + json_escape(token) + "\"";
             if (!g_resume.empty()) hello += ",\"resume\":\"" + json_escape(g_resume) + "\"";
+            if (const char *p = getenv("ETUNNEL_POLICY"); p && *p) {
+                std::string policy(p);
+                // The server validates the object; catch the obvious shape
+                // error here so a typo fails before the handshake.
+                if (policy.size() < 2 || policy.front() != '{' || policy.back() != '}') {
+                    std::cerr << "etunnel: ETUNNEL_POLICY must be a JSON object\n";
+                    std::exit(2);
+                }
+                hello += ",\"policy\":" + policy;
+            }
             hello += ",\"client\":\"etunnel-cpp/" ETUNNEL_VERSION "\"}";
             client->send(hdl, hello, websocketpp::frame::opcode::text, ec);
         });
@@ -1030,12 +1043,26 @@ et_credentials et_login(const std::string &server, std::function<void(const std:
     bool opened = false;
     if (open_browser) { open_browser(auth_url); opened = true; }
     if (!opened) {
+        // No shell: the auth URL is server-controlled, so a quote or $(...)
+        // in it must never reach a command interpreter.
 #ifdef __APPLE__
-        std::string cmd = "open '" + auth_url + "' >/dev/null 2>&1 &";
+        const char *bin = "/usr/bin/open";
 #else
-        std::string cmd = "xdg-open '" + auth_url + "' >/dev/null 2>&1 &";
+        const char *bin = "/usr/bin/xdg-open";
 #endif
-        opened = (system(cmd.c_str()) == 0);
+        pid_t pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, 0);
+                dup2(devnull, 1);
+                dup2(devnull, 2);
+                if (devnull > 2) close(devnull);
+            }
+            execl(bin, bin, auth_url.c_str(), (char *)NULL);
+            _exit(127);
+        }
+        opened = (pid > 0); // fire-and-forget; URL printed if the opener fails
     }
     if (!opened) std::cerr << "etunnel: authorize in your browser: " << auth_url << "\n";
 

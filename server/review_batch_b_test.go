@@ -90,12 +90,9 @@ func TestCryptoSuccessRejectsForeignSession(t *testing.T) {
 	}
 }
 
-// #203: reapExpiredShortDomains must build a fresh slice instead of
-// compacting a.Domains in place. Lookup hands out the live *Account, so a
-// reader that already holds the Domains slice (taken before the sweep, no
-// further locking - the documented hot-path contract) must never observe
-// its backing array rewritten underneath: with the old a.Domains[:0]
-// compaction the reader's snapshot was torn in place (shifted, shortened).
+// #203/#4: reapExpiredShortDomains must build a fresh slice instead of
+// compacting a.Domains in place, and LookupEmail now hands out a deep
+// snapshot - so a reader holding one must never observe later writes at all.
 func TestReapExpiredShortDomainsKeepsReaderSnapshotsIntact(t *testing.T) {
 	s := newBillingTestServer(t)
 	if _, err := s.activate("d@x.com", "pro"); err != nil {
@@ -111,16 +108,19 @@ func TestReapExpiredShortDomainsKeepsReaderSnapshotsIntact(t *testing.T) {
 			{Len: 2, ExpiresAt: time.Now().Add(-time.Hour), Name: "cd"},
 		}
 	})
-	acct, _ := s.accounts.LookupEmail("d@x.com")
-	readerSnapshot := acct.Domains // what a concurrent reader holds
+	before, ok := s.accounts.LookupEmail("d@x.com")
+	if !ok || len(before.Domains) != 4 {
+		t.Fatalf("pre-reap lookup failed: %+v", before)
+	}
 
 	s.reapExpiredShortDomains(time.Now())
 
-	if len(readerSnapshot) != 4 || readerSnapshot[0] != "ab" || readerSnapshot[3] != "cd" {
-		t.Fatalf("reader-held snapshot was torn in place (#203): %v", readerSnapshot)
+	if len(before.Domains) != 4 || before.Domains[0] != "ab" || before.Domains[3] != "cd" {
+		t.Fatalf("lookup snapshot was torn in place (#203/#4): %v", before.Domains)
 	}
-	if len(acct.Domains) != 1 || acct.Domains[0] != "long-one.example.org" {
-		t.Fatalf("short domains not released on the live account: %v", acct.Domains)
+	after, _ := s.accounts.LookupEmail("d@x.com")
+	if len(after.Domains) != 1 || after.Domains[0] != "long-one.example.org" {
+		t.Fatalf("short domains not released on the live account: %v", after.Domains)
 	}
 }
 

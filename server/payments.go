@@ -850,6 +850,11 @@ func (s *Server) stripeGetSession(id string) (map[string]any, error) {
 var (
 	paymentEventsMu sync.Mutex
 	paymentEvents   = map[string]time.Time{}
+	// paymentInFlight marks an event whose activation/rollback is running:
+	// two deliveries of one event used to both observe "not seen" and apply
+	// it twice. beginPaymentEvent claims it for one handler; a failed apply
+	// calls abortPaymentEvent so the provider's retry can still land (#198).
+	paymentInFlight = map[string]bool{}
 )
 
 const paymentEventWindow = 7 * 24 * time.Hour
@@ -883,6 +888,106 @@ func paymentEventSeen(id string) bool {
 	return ok
 }
 
+// beginPaymentEvent atomically checks and claims id. done reports that the
+// event was already applied (or is being applied right now) and must be
+// skipped; otherwise this call owns processing. On failure the owner MUST
+// call abortPaymentEvent(id) so a provider retry is not suppressed.
+func beginPaymentEvent(id string) (done, claimed bool) {
+	if id == "" {
+		return false, true // provider sent no id: preserve the pre-#39 behaviour
+	}
+	paymentEventsMu.Lock()
+	defer paymentEventsMu.Unlock()
+	now := time.Now()
+	for k, ts := range paymentEvents {
+		if now.Sub(ts) > paymentEventWindow {
+			delete(paymentEvents, k)
+		}
+	}
+	if _, ok := paymentEvents[id]; ok {
+		return true, false
+	}
+	if paymentInFlight[id] {
+		return true, false
+	}
+	paymentInFlight[id] = true
+	return false, true
+}
+
+// abortPaymentEvent releases an in-flight claim after a failed apply.
+func abortPaymentEvent(id string) {
+	if id == "" {
+		return
+	}
+	paymentEventsMu.Lock()
+	delete(paymentInFlight, id)
+	paymentEventsMu.Unlock()
+}
+
+// --- server-scoped claim store (PG when configured) ------------------------
+
+// setupPaymentEvents points the billing claims at the accounts' Postgres pool
+// when one exists. The pool is owned (and closed) by the account store.
+func (s *Server) setupPaymentEvents(ctx context.Context) error {
+	pg, ok := s.accounts.(*pgAccountStore)
+	if !ok || pg.pool == nil {
+		return nil
+	}
+	pe, err := newPGPaymentEvents(ctx, pg.pool)
+	if err != nil {
+		return err
+	}
+	s.paymentEvents = pe
+	go pe.reapLoop(ctx)
+	return nil
+}
+
+func (s *Server) claimPaymentEvent(id string) (done, claimed bool, err error) {
+	if s.paymentEvents == nil {
+		done, claimed = beginPaymentEvent(id)
+		return done, claimed, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.paymentEvents.Claim(ctx, id)
+}
+
+// paymentClaim is the handler-facing wrapper: a store failure answers 5xx so
+// the provider retries instead of applying without dedupe.
+func (s *Server) paymentClaim(w http.ResponseWriter, id string) (done, claimed, ok bool) {
+	done, claimed, err := s.claimPaymentEvent(id)
+	if err != nil {
+		s.logf("billing: payment event store unavailable for %s: %v", id, err)
+		http.Error(w, `{"error":"payment state unavailable"}`, http.StatusInternalServerError)
+		return false, false, false
+	}
+	return done, claimed, true
+}
+
+func (s *Server) markPaymentEvent(id string) {
+	if s.paymentEvents == nil {
+		markPaymentEvent(id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.paymentEvents.Mark(ctx, id); err != nil {
+		s.logf("billing: marking event %s durable failed: %v (a duplicate may re-apply)", id, err)
+	}
+}
+
+func (s *Server) abortPaymentEvent(id string) {
+	if s.paymentEvents == nil {
+		abortPaymentEvent(id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.paymentEvents.Release(ctx, id); err != nil {
+		s.logf("billing: releasing event %s failed: %v (claim expires in 10m)", id, err)
+	}
+}
+
 // markPaymentEvent records id as processed (#198). Marking is deliberately
 // separate from the check above: a webhook whose activation failed answers
 // 5xx so the provider retries, and that retry must reach activate() again
@@ -892,6 +997,7 @@ func markPaymentEvent(id string) {
 		return
 	}
 	paymentEventsMu.Lock()
+	delete(paymentInFlight, id)
 	paymentEvents[id] = time.Now()
 	paymentEventsMu.Unlock()
 }
@@ -952,16 +1058,25 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ev.Type == "checkout.session.completed" && ev.Data.Object.PaymentStatus == "paid" {
-		if paymentEventSeen("stripe:" + ev.ID) {
-			s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
-		} else if _, err := s.activate(ev.Data.Object.Metadata.Email, ev.Data.Object.Metadata.Tier); err != nil {
-			// #198: 5xx so Stripe retries; the event is NOT marked seen, so the
-			// retry reaches activate() instead of being suppressed as a replay.
-			s.logf("billing: stripe webhook activation failed: %v", err)
-			http.Error(w, "{\"error\":\"activation failed\"}", http.StatusInternalServerError)
+		id := "stripe:" + ev.ID
+		done, claimed, ok := s.paymentClaim(w, id)
+		if !ok {
 			return
+		}
+		if done {
+			s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
 		} else {
-			markPaymentEvent("stripe:" + ev.ID)
+			if _, err := s.activate(ev.Data.Object.Metadata.Email, ev.Data.Object.Metadata.Tier); err != nil {
+				// #198: 5xx so Stripe retries; the event is NOT marked seen, so the
+				// retry reaches activate() instead of being suppressed as a replay.
+				if claimed {
+					s.abortPaymentEvent(id)
+				}
+				s.logf("billing: stripe webhook activation failed: %v", err)
+				http.Error(w, "{\"error\":\"activation failed\"}", http.StatusInternalServerError)
+				return
+			}
+			s.markPaymentEvent(id)
 		}
 	}
 	// #295/#364: refunds and chargebacks roll the entitlement back exactly
@@ -1028,12 +1143,19 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		case email == "":
 			s.logf("billing: stripe %s (%s) has no attributable email; no rollback", ev.Type, ev.ID)
-		case paymentEventSeen("stripe:" + ev.ID):
-			s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
 		default:
+			id := "stripe:" + ev.ID
+			done, _, ok := s.paymentClaim(w, id)
+			if !ok {
+				return
+			}
+			if done {
+				s.logf("billing: stripe webhook replay suppressed (event %s)", ev.ID)
+				break
+			}
 			s.rollbackWebPayment(email)
 			s.revokeShortDomainEntitlement(email, "")
-			markPaymentEvent("stripe:" + ev.ID)
+			s.markPaymentEvent(id)
 			s.logf("billing: stripe %s - %s rolled back to free", ev.Type, email)
 		}
 	}
@@ -1287,18 +1409,26 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 	if ev.EventType == "PAYMENT.CAPTURE.COMPLETED" {
 		// #321 LOW7: dedupe like Stripe/NOWPayments - a PayPal replay would
 		// re-activate and extend the subscription indefinitely.
-		if paymentEventSeen("paypal:" + ev.ID) {
+		id := "paypal:" + ev.ID
+		done, claimed, ok := s.paymentClaim(w, id)
+		if !ok {
+			return
+		}
+		if done {
 			s.logf("billing: paypal webhook replay suppressed (event %s)", ev.ID)
 		} else {
 			email, tier, _ := strings.Cut(ev.Resource.CustomID, ":")
 			if _, err := s.activate(email, tier); err != nil {
 				// #198: 5xx so PayPal retries the webhook until activation lands.
 				// Not marked seen, so the retry reaches activate().
+				if claimed {
+					s.abortPaymentEvent(id)
+				}
 				s.logf("billing: paypal webhook activation failed: %v", err)
 				http.Error(w, "{\"error\":\"activation failed\"}", http.StatusInternalServerError)
 				return
 			}
-			markPaymentEvent("paypal:" + ev.ID)
+			s.markPaymentEvent(id)
 		}
 	}
 	// #352: refunds, reversals and customer disputes roll the entitlement
@@ -1307,7 +1437,12 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 	switch ev.EventType {
 	case "PAYMENT.CAPTURE.REFUNDED", "PAYMENT.CAPTURE.REVERSED",
 		"CUSTOMER.DISPUTE.CREATED", "CUSTOMER.DISPUTE.RESOLVED":
-		if paymentEventSeen("paypal:" + ev.ID) {
+		id := "paypal:" + ev.ID
+		done, _, ok := s.paymentClaim(w, id)
+		if !ok {
+			return
+		}
+		if done {
 			s.logf("billing: paypal webhook replay suppressed (event %s)", ev.ID)
 			break
 		}
@@ -1322,6 +1457,7 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 			buyerFavor := code == "RESOLVED_BUYER_FAVORS" || code == "RESOLVED_WITH_PAYOUT" ||
 				code == "BUYER_FAVOR" || code == "RESOLVED"
 			if !buyerFavor {
+				s.abortPaymentEvent(id) // handled as a no-op; let a re-delivery re-evaluate
 				s.logf("billing: paypal dispute resolved in merchant favor (%s) - keeping entitlement",
 					ev.Resource.OutcomeCode)
 				break // outer event-type switch: no rollback for this event
@@ -1336,17 +1472,19 @@ func (s *Server) handlePayPalWebhook(w http.ResponseWriter, r *http.Request) {
 		if email == "" && lookupFailed {
 			// #389: transient capture-lookup failure - 5xx + no mark so
 			// PayPal retries and the rollback is not lost (#198 pattern).
+			s.abortPaymentEvent(id)
 			s.logf("billing: paypal %s (%s) capture lookup failed - 5xx for provider retry", ev.EventType, ev.ID)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		if email == "" {
+			s.abortPaymentEvent(id)
 			s.logf("billing: paypal %s (%s) could not be attributed to an account; no rollback", ev.EventType, ev.ID)
 			break
 		}
 		s.rollbackWebPayment(email)
 		s.revokeShortDomainEntitlement(email, "")
-		markPaymentEvent("paypal:" + ev.ID)
+		s.markPaymentEvent(id)
 		s.logf("billing: paypal %s - %s rolled back to free", ev.EventType, email)
 	}
 
@@ -1587,7 +1725,12 @@ func (s *Server) handleNowPaymentsIPN(w http.ResponseWriter, r *http.Request) {
 			s.logf("billing: nowpayments %s IPN has no attributable account; no rollback", status)
 			break
 		}
-		if paymentEventSeen("now:" + nowPaymentID(ev)) {
+		id := "now:" + nowPaymentID(ev)
+		done, _, ok := s.paymentClaim(w, id)
+		if !ok {
+			return
+		}
+		if done {
 			s.logf("billing: nowpayments IPN replay suppressed (payment %s)", nowPaymentID(ev))
 			break
 		}
@@ -1595,22 +1738,31 @@ func (s *Server) handleNowPaymentsIPN(w http.ResponseWriter, r *http.Request) {
 		// base aligns with the Stripe rollback path (store + entitlement).
 		s.rollbackWebPayment(email)
 		s.revokeShortDomainEntitlement(email, "")
-		markPaymentEvent("now:" + nowPaymentID(ev))
+		s.markPaymentEvent(id)
 		s.logf("billing: nowpayments %s - %s rolled back to free", status, email)
 	}
 	if status == "finished" && nowpaymentsPaidEnough(ev) { // #3: "confirmed" is seen-on-chain, not settled
 		oid, _ := ev["order_id"].(string)
 		email, tier, _ := strings.Cut(oid, ":")
-		if paymentEventSeen("now:" + nowPaymentID(ev)) {
-			s.logf("billing: nowpayments IPN replay suppressed (payment %s)", nowPaymentID(ev))
-		} else if _, err := s.activate(email, tier); err != nil {
-			// #198: 5xx so NOWPayments retries; not marked seen, so the retry
-			// reaches activate() instead of being suppressed as a replay.
-			s.logf("billing: nowpayments activation failed: %v", err)
-			http.Error(w, "{\"error\":\"activation failed\"}", http.StatusInternalServerError)
+		id := "now:" + nowPaymentID(ev)
+		done, claimed, ok := s.paymentClaim(w, id)
+		if !ok {
 			return
+		}
+		if done {
+			s.logf("billing: nowpayments IPN replay suppressed (payment %s)", nowPaymentID(ev))
 		} else {
-			markPaymentEvent("now:" + nowPaymentID(ev))
+			if _, err := s.activate(email, tier); err != nil {
+				// #198: 5xx so NOWPayments retries; not marked seen, so the retry
+				// reaches activate() instead of being suppressed as a replay.
+				if claimed {
+					s.abortPaymentEvent(id)
+				}
+				s.logf("billing: nowpayments activation failed: %v", err)
+				http.Error(w, "{\"error\":\"activation failed\"}", http.StatusInternalServerError)
+				return
+			}
+			s.markPaymentEvent(id)
 		}
 	}
 	w.WriteHeader(http.StatusOK)
