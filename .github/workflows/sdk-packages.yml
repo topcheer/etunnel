@@ -167,6 +167,14 @@ jobs:
       - name: Pack all SDKs
         run: make pack-all
 
+      # Ubuntu 24.04 ships Elixir 1.14, which cannot compile websockex 0.5;
+      # use the same OTP/Elixir toolchain as the Hex publish job.
+      - uses: erlef/setup-beam@v1
+        if: runner.os == 'Linux'
+        with:
+          otp-version: '27'
+          elixir-version: '1.17'
+
       - name: Pack Linux extras (lua rock / elixir hex)
         if: runner.os == 'Linux'
         run: |
