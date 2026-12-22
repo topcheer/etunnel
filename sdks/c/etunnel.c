@@ -90,7 +90,7 @@ static int g_edge_probe_enabled = 1;
  * scripts/bump-release.py (MANIFESTS entry below); -DETUNNEL_VERSION=..
  * overrides it for out-of-tree builds. */
 #ifndef ETUNNEL_VERSION
-#define ETUNNEL_VERSION "1.7.56"
+#define ETUNNEL_VERSION "1.7.57"
 #endif
 
 /* ---- multi-target local routing (PROTOCOL.md §2) ------------------------- */

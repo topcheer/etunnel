@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.57 — 2026-12-22
+
+- **fix (SDKs)**: Rust no longer collapses every request header into the first one (cookies/Authorization/X-Forwarded-Host now reach the local app); the C SDK sends a valid `hello.resume` and forwards every request header; Node/TypeScript/Swift replay compressed responses correctly (br/zstd detection, stale Content-Length, decoded-body headers); short binary frames no longer crash Node/TS; Java/Rust/C keep repeated `Set-Cookie` values.
+- **security**: CLI login helpers use `execFile`/`fork+exec` instead of a shell (Node/TS/C/C++), the C login response buffer is bounded, account lookups return deep snapshots (no lock-free reads), cluster forward headers are HMAC-signed, payment-event claims are atomic and durable in Postgres, on-demand TLS only issues for live tunnels or registered names, and cluster peers forward over a dedicated plain-HTTP internal listener.
+- **SDK parity**: per-tunnel `policy` (basicAuth / allowIPs / webhooks) is now accepted by every SDK (raw JSON object; `ETUNNEL_POLICY` for the C/C++/Rust/Lua/Ruby CLIs).
+- **deploy**: Helm fails fast on a missing mesh secret or a JSON store with multiple replicas, mounts a PVC at `/var/lib/etunnel`, renders pod-level scheduling fields, exposes an internal forward port, and stamps `publicScheme`; the systemd unit runs unprivileged with `CAP_NET_BIND_SERVICE`; the Docker state dir is owned by the non-root user; CI uses least-privilege permissions, GitHub Environments for static-credential publishers, and a macOS Swift job.
+- **release tooling**: manifest bumps are two-phase and roll back on failure, the changelog is commit-derived, `make pack-all` starts from an empty `dist/packages`, and the tag gate requires `VERSION == tag` and the Helm `appVersion`.
+
 ## v1.7.56 — 2026-12-02
 
 - **feat (server)**: free (anonymous) tunnels now last **3 hours** instead of 4 (`DefaultTiers()["free"].TTL`; paid tiers unchanged at 72h / 30d). Every user-facing statement moved with it - README plan table, PROTOCOL.md, llms.txt, all SDK READMEs and the landing/pricing copy in all 11 locales. Existing free tunnels keep their original expiry; only new handshakes get 3h (PR #452)
