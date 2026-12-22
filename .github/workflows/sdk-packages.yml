@@ -554,9 +554,13 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - name: Toolchain (kotlinc preinstalled; Scala 2.13.14 + 3.3.9 via SDKMAN)
+      - name: Toolchain (Kotlin 2.1.20; Scala 2.13.14 + 3.3.9 via SDKMAN)
         run: |
-          kotlinc -version
+          # The preinstalled kotlinc is 2.5, which rejects -language-version 2.1
+          # ("use 2.2 or greater"); pin the compiler the script targets.
+          curl -fsSL -o /tmp/kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip
+          unzip -q /tmp/kotlin.zip -d "$HOME/kotlin"
+          "$HOME/kotlin/kotlinc/bin/kotlinc" -version
           curl -s https://get.sdkman.io | bash
           source ~/.sdkman/bin/sdkman-init.sh
           # 'Do you want scala 3.3.9 to be set as default? (Y/n)' has no stdin in CI
@@ -582,6 +586,7 @@ jobs:
           XML
       - name: Build ${{ matrix.artifact }} (jar + sources + javadoc)
         run: |
+          KOTLINC="$HOME/kotlin/kotlinc/bin/kotlinc" \
           SCALAC_2_13="$HOME/.sdkman/candidates/scala/2.13.14/bin/scalac" \
           SCALAC_3="$HOME/.sdkman/candidates/scala/3.3.9/bin/scalac" \
           sh scripts/build-central-kotlin-scala.sh ${{ matrix.build }}

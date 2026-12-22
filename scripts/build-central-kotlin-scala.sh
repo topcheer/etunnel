@@ -11,7 +11,8 @@
 #
 # Usage: build-central-kotlin-scala.sh [kotlin|scala-2.13|scala-3|all]   (default all)
 # Toolchain (auto-detected, override via env):
-#   KOTLINC          kotlinc (needs -language-version 2.1 support: any 2.1+ compiler)
+#   KOTLINC          kotlinc 2.1.x (2.3+ dropped -language-version 2.1; the CI
+#                    job downloads 2.1.20)
 #   KOTLIN_STDLIB    kotlin-stdlib jar used at compile time (default: 2.1.0 from Maven Central)
 #   SCALAC_2_13      scalac 2.13 (CI: SDKMAN 2.13.14)        SCALA_2_13_VERSION (pom dep)
 #   SCALAC_3         scalac 3.x   (CI: SDKMAN 3.3.x LTS)     SCALA_3_VERSION    (pom dep)
