@@ -37,8 +37,8 @@ source.
 | Deno | `@ggcode/etunnel` (JSR) | `deno add jsr:@ggcode/etunnel` | `connect(server, 3000)` | [deno/](deno/README.md) |
 | Python | `etunnel` (PyPI) | `pip install etunnel` | `connect(server, 3000)` | [python/](python/README.md) |
 | Java | `dev.ggcode:etunnel` (Maven Central) | Maven / Gradle coordinates below | `Etunnel.connect(server, 3000, null)` | [java/](java/README.md) |
-| Kotlin (JVM) | `dev.ggcode:etunnel-kotlin` (Maven Central, package `dev.ggcode.etunnel`) | `implementation("dev.ggcode:etunnel-kotlin:1.7.57")`, or `kotlinc Etunnel.kt -include-runtime -d etunnel.jar`, or copy the file | `Etunnel.connect(server, 3000)` | [kotlin/](kotlin/README.md) |
-| Scala | `dev.ggcode:etunnel_2.13` / `dev.ggcode:etunnel_3` (Maven Central, package `dev.ggcode.etunnel`) | `libraryDependencies += "dev.ggcode" %% "etunnel" % "1.7.57"`, or `scala Etunnel.scala -- 3000` | `Etunnel.connect(server, 3000)` | [scala/](scala/README.md) |
+| Kotlin (JVM) | `dev.ggcode:etunnel-kotlin` (Maven Central, package `dev.ggcode.etunnel`) | `implementation("dev.ggcode:etunnel-kotlin:1.7.58")`, or `kotlinc Etunnel.kt -include-runtime -d etunnel.jar`, or copy the file | `Etunnel.connect(server, 3000)` | [kotlin/](kotlin/README.md) |
+| Scala | `dev.ggcode:etunnel_2.13` / `dev.ggcode:etunnel_3` (Maven Central, package `dev.ggcode.etunnel`) | `libraryDependencies += "dev.ggcode" %% "etunnel" % "1.7.58"`, or `scala Etunnel.scala -- 3000` | `Etunnel.connect(server, 3000)` | [scala/](scala/README.md) |
 | C# | `etunnel` (NuGet) | `dotnet add package etunnel` | `await Etunnel.Connect(server, "3000")` | [csharp/](csharp/README.md) |
 | Rust | `etunnel` (crates.io) | `cargo install etunnel` | binary - spawn as child (`etunnel 3000`); no library target yet | [rust/](rust/README.md) |
 | Swift | `etunnel` (SwiftPM, **iOS 16+ / macOS 13+**) | `.package(url: "https://github.com/topcheer/etunnel.git", from: "1.7.35")` | `try await Etunnel(server: server, local: "3000")!.connect()` | [swift/](swift/README.md) |
@@ -47,11 +47,11 @@ source.
 | PHP | `ggcode/etunnel` (Packagist) | `composer require ggcode/etunnel` | `Etunnel::connect(server, 3000)` | [php/](php/README.md) |
 | Perl | single file (core modules) | copy `etunnel.pl` (CPAN upload is paused) | `etunnel_connect(server, '127.0.0.1:3000', {})` | [perl/](perl/README.md) |
 | Lua | `ggcode.etunnel` (LuaRocks) | `luarocks install ggcode.etunnel` | script: `lua etunnel.lua 3000` | [lua/](lua/README.md) |
-| Clojure | `dev.ggcode/etunnel-clj` (Clojars) | `{:deps {dev.ggcode/etunnel-clj {:mvn/version "1.7.57"}}}` | `(connect! server 3000)` | [clojure/](clojure/README.md) |
+| Clojure | `dev.ggcode/etunnel-clj` (Clojars) | `{:deps {dev.ggcode/etunnel-clj {:mvn/version "1.7.58"}}}` | `(connect! server 3000)` | [clojure/](clojure/README.md) |
 | Elixir | `etunnel` (Hex) | `{:etunnel, "~> 1.7.35"}` | `Etunnel.start_link(server: server, local: 3000)` | [elixir/](elixir/README.md) |
 | C | single file | `make etunnel` | binary - spawn as child | [c/](c/README.md) |
 | C++ | single file | `cmake -B build && cmake --build build` | binary - spawn as child | [cpp/](cpp/README.md) |
-| Android (AAR) | `dev.ggcode:etunnel-android` (Maven Central) | `implementation("dev.ggcode:etunnel-android:1.7.57")` | `Etunnel.connect(server, 3000)` | [android/](android/README.md) |
+| Android (AAR) | `dev.ggcode:etunnel-android` (Maven Central) | `implementation("dev.ggcode:etunnel-android:1.7.58")` | `Etunnel.connect(server, 3000)` | [android/](android/README.md) |
 | HarmonyOS (ArkTS) | `etunnel` (ohpm, not published yet) | copy `Etunnel.ets` from source | `await connect(server, '3000')` | [harmonyos/](harmonyos/README.md) |
 
 Known registry defects at version 1.7.35 (each is fixed at the source or in
@@ -78,19 +78,19 @@ Java / Kotlin / Android coordinates:
 <dependency>
   <groupId>dev.ggcode</groupId>
   <artifactId>etunnel</artifactId>
-  <version>1.7.57</version>
+  <version>1.7.58</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("dev.ggcode:etunnel:1.7.57")              // Java SDK (JVM)
-implementation("dev.ggcode:etunnel-android:1.7.57")      // Android AAR, minSdk 24
-implementation("dev.ggcode:etunnel-kotlin:1.7.57")       // Kotlin SDK (package dev.ggcode.etunnel)
+implementation("dev.ggcode:etunnel:1.7.58")              // Java SDK (JVM)
+implementation("dev.ggcode:etunnel-android:1.7.58")      // Android AAR, minSdk 24
+implementation("dev.ggcode:etunnel-kotlin:1.7.58")       // Kotlin SDK (package dev.ggcode.etunnel)
 ```
 
 ```scala
 // Scala SDK: %% picks etunnel_2.13 / etunnel_3 from scalaVersion
-libraryDependencies += "dev.ggcode" %% "etunnel" % "1.7.57"
+libraryDependencies += "dev.ggcode" %% "etunnel" % "1.7.58"
 ```
 
 > **Apple platforms**: the Swift SDK is an Apple-platform package (iOS 16+,

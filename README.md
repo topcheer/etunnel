@@ -190,7 +190,7 @@ Every snippet is published on the landing page of the deployment
 | Elixir | `{:etunnel, "~> 1.7.35"}` | `Etunnel.start_link(server: s, local: 3000)` | [sdks/elixir](sdks/elixir/README.md) |
 | C | single file (`make`) | binary - spawn as child | [sdks/c](sdks/c/README.md) |
 | C++ | single file (`cmake`) | binary - spawn as child | [sdks/cpp](sdks/cpp/README.md) |
-| Android | `implementation("dev.ggcode:etunnel-android:1.7.57")` | `Etunnel.connect(server, 3000)` | [sdks/android](sdks/android/README.md) |
+| Android | `implementation("dev.ggcode:etunnel-android:1.7.58")` | `Etunnel.connect(server, 3000)` | [sdks/android](sdks/android/README.md) |
 | HarmonyOS | single file `Etunnel.ets` (ohpm not published yet) | `await connect(server, '3000')` | [sdks/harmonyos](sdks/harmonyos/README.md) |
 
 Registry status per package (what is really published at the current

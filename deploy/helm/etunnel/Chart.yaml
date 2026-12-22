@@ -3,4 +3,4 @@ name: etunnel
 description: etunnel multi-instance tunnel server (mesh cluster)
 type: application
 version: 0.3.0
-appVersion: "1.7.57"
+appVersion: "1.7.58"

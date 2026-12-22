@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.58 — 2026-12-22
+
+- **ci**: build the Elixir extra with OTP 27 / Elixir 1.17 (Ubuntu 24.04's Elixir 1.14 cannot compile websockex 0.5). The v1.7.57 tag was created, but its publish workflow stopped in the build job before any registry upload; the full-review fixes below ship in 1.7.58. Maven Central uploads may need a later rerun while the registry rate limit is active.
+
 ## v1.7.57 — 2026-12-22
 
 - **fix (SDKs)**: Rust no longer collapses every request header into the first one (cookies/Authorization/X-Forwarded-Host now reach the local app); the C SDK sends a valid `hello.resume` and forwards every request header; Node/TypeScript/Swift replay compressed responses correctly (br/zstd detection, stale Content-Length, decoded-body headers); short binary frames no longer crash Node/TS; Java/Rust/C keep repeated `Set-Cookie` values.

@@ -4,7 +4,7 @@ defmodule Etunnel.MixProject do
   def project do
     [
       app: :etunnel,
-      version: "1.7.57",
+      version: "1.7.58",
       elixir: "~> 1.12",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
