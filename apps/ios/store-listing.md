@@ -165,6 +165,23 @@ created through the App Store Connect API on 2026-12-09:
       automatically after approval, as with 1.0. Keep
       `APPLE_IAP_SANDBOX_EMAILS=*` while the build is in review.
 
+Version 1.0.2 (build 10, uploaded 2026-12-26 03:14 CST and processed
+`VALID`), created through the App Store Connect API on 2026-12-26:
+
+- [x] Build 10 (1.0.2 train) attached; `MARKETING_VERSION` bumped first
+      (main `a1da737`).
+- [x] en-US description and What's New applied from this file (150-minute
+      copy); keywords, promotional text, URLs, the five screenshots, review
+      contact and age rating carried over from 1.0.1 unchanged - none of the
+      screenshots shows the old "3-hour" text, so they were not re-shot.
+- [x] App Review notes: the "What's new" paragraph now describes 1.0.2 and
+      says the 150-minute lifetime reaches the server on 2027-01-02.
+- [x] Submitted for review on 2026-12-26 03:16 CST through the API
+      (`reviewSubmissions` `070a33c2-…`: `WAITING_FOR_REVIEW`). Release:
+      **manual** (`releaseType` `MANUAL`) - the server's 150-minute lifetime
+      ships on 2027-01-02 (v1.7.59); release the version after that. Keep
+      `APPLE_IAP_SANDBOX_EMAILS=*` while the build is in review.
+
 The screenshots still show the 1.0 entitlement card; re-shoot them for the
 next version (`StoreScreenshotTests.swift`, the demo state is now a record
 list).
