@@ -128,10 +128,12 @@ func TestBasicHTTPTunnel(t *testing.T) {
 	if tun.URL() == "" || !strings.HasSuffix(tun.Hostname(), "."+testDomain) {
 		t.Fatalf("bad welcome: url=%q host=%q", tun.URL(), tun.Hostname())
 	}
-	// Free tier TTL is 3h (server.DefaultTiers "free"); the welcome carries it
-	// as expiresAt, so the tunnel's remaining lifetime must be just under that.
-	if rem := time.Until(tun.ExpiresAt()); rem > 3*time.Hour || rem < 3*time.Hour-2*time.Minute {
-		t.Fatalf("free tunnel should have 3h expiry, got %v left", rem)
+	// Free tier TTL is 150 minutes (server.DefaultTiers "free"); the welcome
+	// carries it as expiresAt, so the tunnel's remaining lifetime must be
+	// just under that.
+	const freeTTL = 150 * time.Minute
+	if rem := time.Until(tun.ExpiresAt()); rem > freeTTL || rem < freeTTL-2*time.Minute {
+		t.Fatalf("free tunnel should have %v expiry, got %v left", freeTTL, rem)
 	}
 
 	cli := clientThroughServer(t, srvURL)

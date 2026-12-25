@@ -123,7 +123,7 @@ def me():
     if state["sub"]:
         sub = dict(state["sub"], expiresAt=state["expiresAt"])
     tier = state["tier"]
-    limits = {"free": (1, 2, 1, 10800), "starter": (1, 5, 10, 259200), "pro": (5, 20, 10, 2592000)}[tier]
+    limits = {"free": (1, 2, 1, 9000), "starter": (1, 5, 10, 259200), "pro": (5, 20, 10, 2592000)}[tier]
     return {
         "email": state["identity"]["email"] if state["identity"] else "tester@example.com",
         "name": state["identity"]["name"] if state["identity"] else "Tester",

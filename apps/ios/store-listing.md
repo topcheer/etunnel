@@ -62,7 +62,7 @@ your local port. The app does not open tunnels itself - iOS suspends
 background apps - it shows the tunnels your account is running and manages
 the account.
 
-Free plan: random subdomains, 3-hour tunnels, 1 Mbps, 2 concurrent tunnels.
+Free plan: random subdomains, 150-minute tunnels, 1 Mbps, 2 concurrent tunnels.
 
 Payment is charged to your Apple Account at confirmation of purchase.
 Subscriptions renew monthly until cancelled at least 24 hours before the end

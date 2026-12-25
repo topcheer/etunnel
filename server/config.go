@@ -218,14 +218,17 @@ type TLSConfig struct {
 
 // DefaultTiers returns the built-in tier set.
 //
-//	free    : anonymous, random subdomain, 3h TTL, 1 Mbps
+//	free    : anonymous, random subdomain, 150m TTL (2h30m), 1 Mbps
 //	starter : 72h TTL, 1 custom subdomain, 10 Mbps
 //	pro     : 30d TTL, 5 custom subdomains, 10 Mbps
 func DefaultTiers() map[string]*Tier {
 	return map[string]*Tier{
 		"free": {
 			Name: "Free",
-			TTL:  3 * time.Hour,
+			// 2h30m (owner's decision of 2026-12-25; 3h from v1.7.56 until
+			// then). Every statement of the lifetime moves with this value:
+			// the i18n catalogs, README, PROTOCOL.md, llms.txt, SDK READMEs.
+			TTL: 150 * time.Minute,
 			// One static subdomain on the free tier (feature-gap #2, the
 			// ngrok-2023 acquisition play): a registered key can keep the
 			// same public URL across restarts; anonymous tunnels stay random.

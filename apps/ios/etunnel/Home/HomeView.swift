@@ -42,7 +42,7 @@ struct HomeView: View {
                             Text(planLine(me, expiry))
                                 .foregroundStyle(.secondary)
                         } else if me.tier == "free" {
-                            Text("Free plan · 3-hour tunnels")
+                            Text("Free plan · 150-minute tunnels")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -178,7 +178,7 @@ struct WelcomeView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Free plan")
                 .font(.headline)
-            Text("3-hour tunnels · 2 concurrent tunnels · 1 Mbps. No credit card.")
+            Text("150-minute tunnels · 2 concurrent tunnels · 1 Mbps. No credit card.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text("Starter and Pro extend lifetime, bandwidth and subdomains as in-app purchases.")

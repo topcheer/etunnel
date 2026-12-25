@@ -417,7 +417,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"tier":   a.Tier,
 		"plan": map[string]any{
 			"name":          tier.Name,
-			"ttlHours":      int(tier.TTL.Hours()),
+			"ttlHours":      tier.TTL.Hours(), // a fraction for the free tier (2.5)
+			"ttlMinutes":    int(tier.TTL.Minutes()),
 			"customDomains": tier.CustomDomains,
 			"bandwidthMbps": tier.Bandwidth / 1_000_000,
 		},
@@ -430,7 +431,8 @@ func (s *Server) handleTiers(w http.ResponseWriter, _ *http.Request) {
 		out = append(out, map[string]any{
 			"id":            id,
 			"name":          t.Name,
-			"ttlHours":      int(t.TTL.Hours()),
+			"ttlHours":      t.TTL.Hours(), // a fraction for the free tier (2.5)
+			"ttlMinutes":    int(t.TTL.Minutes()),
 			"customDomains": t.CustomDomains,
 			"bandwidthMbps": t.Bandwidth / 1_000_000,
 		})
