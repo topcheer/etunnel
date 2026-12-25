@@ -1,4 +1,4 @@
-# App Store listing (version 1.0.1, en-US)
+# App Store listing (version 1.0.2, en-US)
 
 Source of truth for the store copy of the iOS app. App Store Connect is the
 live copy: change the text here, then apply it in App Store Connect
@@ -70,6 +70,12 @@ of the current period in Settings > Apple Account > Subscriptions.
 
 Terms of Service: https://t.etun.uk/terms
 Privacy Policy: https://t.etun.uk/privacy
+
+## What's New (1.0.2, 4000)
+
+Free-plan tunnels now last 150 minutes (previously 3 hours). Starter (72-hour
+tunnels) and Pro (30-day tunnels) are unchanged. Nothing else changed in this
+version.
 
 ## What's New (1.0.1, 4000)
 
