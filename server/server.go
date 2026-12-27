@@ -44,6 +44,10 @@ type Server struct {
 	kickWG       sync.WaitGroup
 	adminFailsMu sync.Mutex
 	adminFails   map[string]*adminFailState
+	// Web admin console (admin_web.go): in-memory audit ring of operator
+	// actions, newest last, capped at adminAuditCap.
+	adminAuditMu sync.Mutex
+	adminAudit   []adminAuditEntry
 	// passkeyBeginMu/passkeyBegins rate-limit the unauthenticated passkey
 	// login-begin endpoint (#321 LOW5).
 	passkeyBeginMu sync.Mutex
@@ -258,6 +262,11 @@ func New(cfg Config) (*Server, error) {
 		s.handleProxy(w, r)
 	}))
 	mux.HandleFunc("/", s.handleProxy)
+	// Web admin console (admin_web.go): /admin on the base domain, off unless
+	// -admin-web is set; the gate inside also enforces the source allow-list.
+	if cfg.AdminWeb {
+		s.registerAdminWeb(mux)
+	}
 	// accessLog outermost: it logs only base-domain requests and bypasses
 	// upgrade requests untouched; routeByHost inside dispatches base hosts to
 	// etunneld's own endpoints and everything else straight to the proxy.

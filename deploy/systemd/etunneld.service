@@ -15,7 +15,8 @@
 #   /etc/etunnel/cf-token      the Cloudflare credential lego reads for DNS-01
 #                              (one KEY=value line)
 #   /etc/etunnel/billing.env   OAuth, payments, App Store / APNs, admin bot,
-#                              ADMIN_TOKEN, ETUNNEL_INTERSTITIAL
+#                              ADMIN_TOKEN, ETUNNEL_ADMIN_WEB,
+#                              ETUNNEL_ADMIN_ALLOW_IPS, ETUNNEL_INTERSTITIAL
 #   /etc/etunnel/storage.env   ETUNNEL_REDIS_URL
 #   /etc/etunnel/session.env   SESSION_SECRET, ETUNNEL_PG_DSN
 # On the live server session.env is attached through a drop-in instead

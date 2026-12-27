@@ -332,6 +332,7 @@ rules: [PROTOCOL.md](PROTOCOL.md#1-handshake).
 | `/webhooks/stripe`, `/webhooks/paypal`, `/webhooks/nowpayments` | payment provider callbacks (crypto IPN) |
 | `127.0.0.1:9090/stats` | live tunnels, uptime, byte counters, billing status |
 | `127.0.0.1:9090/admin/accounts` | account management (`X-Admin-Token`) |
+| `/admin` (base domain, only with `-admin-web`) | browser admin console - see below |
 
 The web UI (landing, pricing, billing, login, `/me`, and the legal pages'
 chrome on `/terms` / `/privacy`) is localized in 11 languages — English,
@@ -340,6 +341,36 @@ chrome on `/terms` / `/privacy`) is localized in 11 languages — English,
 then `Accept-Language`, then English; the footer switcher calls `/setlang`.
 Legal document bodies stay in English (the English version governs) with a
 localized governing-language note.
+
+### Web admin console (optional)
+
+`-admin-web` (env `ETUNNEL_ADMIN_WEB=1`) mounts an operator console at
+`https://<domain>/admin` on the same listener as the landing page. Off by
+default; it refuses to start unless `-admin-token` (`ADMIN_TOKEN`) is set.
+
+| Page | What it does |
+|---|---|
+| `/admin` | overview: live tunnels, uptime, traffic, accounts, cluster, store, session ledger, billing, client version gate, GeoIP, interstitial, partner API, and the last admin actions |
+| `/admin/tunnels` | live tunnels with a `Kick` action (same as the bot's `close <sub>`) |
+| `/admin/accounts`, `/admin/account?email=` | create an account, change tier, reveal the API key, delete the account (the bot's `/newaccount`, `/tier`, `/delaccount`) |
+| `/admin/bursts` | handshake-burst prefixes (`too_many_tunnels`); `Unthrottle` clears one prefix's per-/24 window and alert cooldown |
+| `/admin/history` | recent session-ledger records over a selectable window of minutes |
+| `/admin/billing`, `/admin/tiers` | configured payment providers and the served plan catalog |
+| `/admin/audit`, `/admin/system` | the action log (sign-ins, kicks, account changes, key reveals) and a read-only configuration summary |
+
+Access is locked twice. The **source address** must be loopback or inside
+`-admin-allow-ips` (env `ETUNNEL_ADMIN_ALLOW_IPS`, comma-separated IPs or
+CIDRs, empty = loopback only) - every other source gets a plain 404 before any
+auth logic runs, and the check uses the socket peer address only (forwarded
+headers and `-trust-forwarded-for` do not apply). The **session** is a sign-in
+with `ADMIN_TOKEN` (the same token the JSON admin API takes as
+`X-Admin-Token`), rate-limited by the same 5-failure / 1-minute cooldown and
+stored in an HttpOnly `SameSite=Strict` cookie good for 12 hours and
+HMAC-bound to the token, so rotating `ADMIN_TOKEN` ends every browser session.
+State-changing pages are POST-only with a same-origin check; the API key is
+shown only after an explicit, audited *Reveal* click. The console is
+server-rendered HTML with no JavaScript framework, and its audit ring keeps
+the last 500 actions in memory.
 
 ### Operational limits
 

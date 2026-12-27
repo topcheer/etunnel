@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -130,6 +131,14 @@ type Config struct {
 	AdminAddr string
 	// AdminToken, when set, is required as X-Admin-Token for admin endpoints.
 	AdminToken string
+	// AdminWeb enables the browser admin console on the base domain (/admin).
+	// It needs AdminToken set and only answers loopback callers plus
+	// AdminAllowIPs sources; every other source gets a 404. Off by default.
+	AdminWeb bool
+	// AdminAllowIPs are the source networks allowed into the web admin
+	// console (bare IP or CIDR). Empty means loopback only. The socket peer
+	// address is the only source of truth; forwarded headers are ignored.
+	AdminAllowIPs []netip.Prefix
 	// TrustForwardedFor honours CF-Connecting-IP / X-Real-IP /
 	// X-Forwarded-For when resolving the visitor IP for tunnel policy
 	// allowIPs. Only for deployments behind a trusted reverse proxy that
@@ -289,6 +298,9 @@ func (c *Config) normalize() error {
 	}
 	if c.AdminAddr == "" {
 		c.AdminAddr = "127.0.0.1:9090"
+	}
+	if c.AdminWeb && c.AdminToken == "" {
+		return errors.New("etunnel: -admin-web requires -admin-token")
 	}
 	if c.TLS.Mode == "" {
 		c.TLS.Mode = TLSModeHTTP

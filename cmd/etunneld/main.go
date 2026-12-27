@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -25,6 +26,8 @@ func main() {
 		adminAddr    = flag.String("admin-addr", "127.0.0.1:9090", "admin/stats listen address")
 		internalAddr = flag.String("internal-addr", os.Getenv("ETUNNEL_INTERNAL_ADDR"), "plain-HTTP listener for cluster peer forwarding only (bind to a private address; empty disables; env ETUNNEL_INTERNAL_ADDR)")
 		adminToken   = flag.String("admin-token", os.Getenv("ADMIN_TOKEN"), "token required for admin endpoints (X-Admin-Token; env ADMIN_TOKEN)")
+		adminWeb     = flag.Bool("admin-web", envOn("ETUNNEL_ADMIN_WEB"), "serve the web admin console at <domain>/admin (needs -admin-token; source restricted to -admin-allow-ips; env ETUNNEL_ADMIN_WEB)")
+		adminAllow   = flag.String("admin-allow-ips", os.Getenv("ETUNNEL_ADMIN_ALLOW_IPS"), "web admin console source allow-list: comma-separated IPs/CIDRs, empty = loopback only (env ETUNNEL_ADMIN_ALLOW_IPS)")
 		trustFwd     = flag.Bool("trust-forwarded-for", func() bool { v := os.Getenv("TRUST_FORWARDED_FOR"); return v == "true" || v == "1" }(), "honour forwarded headers (CF-Connecting-IP/X-Real-IP/X-Forwarded-For) for policy allowIPs - only behind a trusted proxy that rewrites them (env TRUST_FORWARDED_FOR)")
 		wsPath       = flag.String("ws-path", "/tunnel", "WebSocket endpoint path")
 		publicScheme = flag.String("public-scheme", os.Getenv("ETUNNEL_PUBLIC_SCHEME"), "URL scheme advertised in welcome messages (default: https, or http when -tls-mode=http; env ETUNNEL_PUBLIC_SCHEME)")
@@ -61,6 +64,15 @@ func main() {
 		os.Exit(0)
 	}
 
+	var adminAllowIPs []netip.Prefix
+	if *adminAllow != "" {
+		var err error
+		adminAllowIPs, err = server.ParseAdminAllowIPs(*adminAllow)
+		if err != nil {
+			log.Fatalf("admin allow-list: %v", err)
+		}
+	}
+
 	cfg := server.Config{
 		Domain:                  *domain,
 		Addr:                    *addr,
@@ -68,6 +80,8 @@ func main() {
 		AdminAddr:               *adminAddr,
 		InternalAddr:            *internalAddr,
 		AdminToken:              *adminToken,
+		AdminWeb:                *adminWeb,
+		AdminAllowIPs:           adminAllowIPs,
 		TrustForwardedFor:       *trustFwd,
 		WSPath:                  *wsPath,
 		PublicScheme:            *publicScheme,

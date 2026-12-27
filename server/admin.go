@@ -80,47 +80,62 @@ func (s *Server) adminAuth(next http.HandlerFunc) http.HandlerFunc {
 		// #295: brute-force cooldown - after adminMaxFails bad tokens from
 		// one IP, every attempt (right or wrong) waits out the cooldown.
 		ip := remoteIP(r)
-		s.adminFailsMu.Lock()
-		st := s.adminFails[ip]
-		if st != nil && time.Now().Before(st.blockedUntil) {
-			s.adminFailsMu.Unlock()
+		if s.adminBlocked(ip) {
 			http.Error(w, "too many failures; try later", http.StatusTooManyRequests)
 			return
 		}
-		s.adminFailsMu.Unlock()
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Admin-Token")), []byte(s.cfg.AdminToken)) != 1 {
-			s.adminFailsMu.Lock()
-			// #321 LOW6: bound the table - unauthenticated failures are
-			// attacker-controlled keys, so prune stale/expired entries when
-			// the map grows past a floor.
-			if len(s.adminFails) > 4096 {
-				for k2, st2 := range s.adminFails {
-					if time.Now().After(st2.blockedUntil) {
-						delete(s.adminFails, k2)
-					}
-				}
-			}
-			if s.adminFails[ip] == nil {
-				s.adminFails[ip] = &adminFailState{}
-			}
-			st := s.adminFails[ip]
-			if time.Now().After(st.blockedUntil) && st.blockedUntil != (time.Time{}) {
-				st.fails = 0 // cooldown served, start a fresh window
-			}
-			st.fails++
-			if st.fails >= adminMaxFails {
-				st.blockedUntil = time.Now().Add(adminFailCooldown)
-			}
-			s.adminFailsMu.Unlock()
+			s.adminRecordFail(ip)
 			s.logf("admin: auth FAILED %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		s.adminFailsMu.Lock()
-		delete(s.adminFails, ip)
-		s.adminFailsMu.Unlock()
+		s.adminClearFails(ip)
 		next(w, r)
 	}
+}
+
+// adminBlocked reports whether ip is serving an admin-token cooldown (#295).
+// Shared by the JSON admin API and the web console login.
+func (s *Server) adminBlocked(ip string) bool {
+	s.adminFailsMu.Lock()
+	defer s.adminFailsMu.Unlock()
+	st := s.adminFails[ip]
+	return st != nil && time.Now().Before(st.blockedUntil)
+}
+
+// adminRecordFail counts one bad admin token for ip and starts the cooldown
+// once adminMaxFails is reached. #321 LOW6: the table is bounded - its keys
+// are attacker-controlled, so stale entries are pruned past a floor.
+func (s *Server) adminRecordFail(ip string) {
+	now := time.Now()
+	s.adminFailsMu.Lock()
+	defer s.adminFailsMu.Unlock()
+	if len(s.adminFails) > 4096 {
+		for k2, st2 := range s.adminFails {
+			if now.After(st2.blockedUntil) {
+				delete(s.adminFails, k2)
+			}
+		}
+	}
+	if s.adminFails[ip] == nil {
+		s.adminFails[ip] = &adminFailState{}
+	}
+	st := s.adminFails[ip]
+	if now.After(st.blockedUntil) && st.blockedUntil != (time.Time{}) {
+		st.fails = 0 // cooldown served, start a fresh window
+	}
+	st.fails++
+	if st.fails >= adminMaxFails {
+		st.blockedUntil = now.Add(adminFailCooldown)
+	}
+}
+
+// adminClearFails resets ip's failure counter after a good token.
+func (s *Server) adminClearFails(ip string) {
+	s.adminFailsMu.Lock()
+	delete(s.adminFails, ip)
+	s.adminFailsMu.Unlock()
 }
 
 // adminAuthOptional guards read-only ops routes (/stats): it enforces the
@@ -176,6 +191,13 @@ type tunnelStat struct {
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.statsJSON())
+}
+
+// statsJSON builds the /stats payload; the web admin overview reads the same
+// numbers instead of keeping a second source of truth.
+func (s *Server) statsJSON() map[string]any {
 	sessions := s.reg.Snapshot()
 	tunnels := make([]tunnelStat, 0, len(sessions))
 	for _, sess := range sessions {
@@ -195,9 +217,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 			ExpiresAt: expiresUnix(sess.expires),
 		})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-
+	return map[string]any{
 		"cluster": func() map[string]any {
 			m := map[string]any{"mode": "single"}
 			if s.router != nil {
@@ -247,7 +267,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"server_version":     Version,
 		"client_version_lag": s.cfg.ClientVersionLag,
 		"tunnels":            tunnels,
-	})
+	}
 }
 
 // validAccountEmail applies the handleRegister email rules (#368):

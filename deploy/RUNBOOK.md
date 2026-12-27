@@ -227,3 +227,56 @@ owner 决定全程走 Burrow 的**正式环境**（TestFlight 1.3.1 (2) → Burr
 - 名字建议接口的 `seed` 是必填，合同没明说。Burrow 的网关不带 seed 得 400；未改，Burrow 先在 App 里带上。
 
 留在生产上的：owner 账号里一条沙盒购买记录（`mycheck`，到 2027-01-14，不清）和这次隧道的会话记录。观察工具：`~/.etunnel/partner-joint-observe.sh`、`~/.etunnel/joint-run-checklist.md`。
+
+## 9. Web 管理后台（浏览器版；2026-12-27 加入，默认关闭）
+
+`https://t.etun.uk/admin`：与 Telegram 管理 bot、`127.0.0.1:9090/admin/*` JSON API 读同一份数据（`/stats` 的同一个构造函数）的运营后台；页面与权限模型见 README「Web admin console (optional)」。**需要带 `-admin-web` 的二进制**（2026-12-27 之后的 main，随下次换装上线）。
+
+### 9.1 启用（只改 env + 重启）
+
+1. `/etc/etunnel/billing.env` 追加（`ADMIN_TOKEN` 必须已经在，否则启动直接报 `etunnel: -admin-web requires -admin-token` 退出）：
+
+   ```
+   ETUNNEL_ADMIN_WEB=1
+   ETUNNEL_ADMIN_ALLOW_IPS=172.245.45.207,23.238.70.155,104.168.30.122,2.24.222.159,5.10.251.167,38.124.152.23
+   ```
+
+   （或用命令行 `-admin-web` / `-admin-allow-ips`，unit 的 ExecStart 不用改。）
+
+2. `systemctl restart etunneld`；启动日志应出现：
+   `etunneld: admin: web console enabled at /admin (loopback + 172.245.45.207/32, ...)`。
+
+3. 关闭：删掉 `ETUNNEL_ADMIN_WEB=1` 再 restart（不必回滚二进制）。
+
+### 9.2 出口白名单（owner：「访问按我们的出口设置，shellcrash 的出口地址都先加上」）
+
+2026-12-27 从 `192.168.31.16` 的 ShellCrash 核对（`/etc/ShellCrash/config.yaml` + mihomo `:9999` 只读查询）：直连 hysteria2 节点 6 个，另有 192.168.31.23 / .52 上的 socks5 中转，转的也是这 6 台机器；「🚀 节点选择 / 手动切换」能任选，所以 6 个全加：
+
+| 节点 | 域名 | A 记录（2026-12-27） |
+|---|---|---|
+| colo-direct（默认：`self → colo-direct`） | colo.zty8.cn | 172.245.45.207 |
+| racknerd-direct | racknerd.zty8.cn | 23.238.70.155 |
+| racknerd-sj-direct | hy.etun.uk | 104.168.30.122（= 生产机本身） |
+| hostinger-direct | hy.ggcode.dev | 2.24.222.159 |
+| fra-direct | hy.zty8.cn | 5.10.251.167 |
+| ams-direct | ams.zty8.cn | 38.124.152.23 |
+
+- 实测默认出口：`curl -x http://192.168.31.16:7890 https://api.ipify.org` → `172.245.45.207`。
+- loopback 永远允许，不用写进白名单。
+- 服务器只看 **socket 源地址**，不认 `X-Forwarded-For` / `CF-Connecting-IP`（`-trust-forwarded-for` 对 /admin 不生效）；节点 IP 变了要改白名单并 restart。
+
+### 9.3 验证
+
+1. 本机：`curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1/admin/login` → `200`。
+2. 经出口（本机走 ShellCrash）：`https://t.etun.uk/admin/login` → `200`；未登录访问 `https://t.etun.uk/admin` → `303` → `/admin/login`。
+3. 非名单里的公网机器访问 `https://t.etun.uk/admin/login` → `404`，响应体是 Go 默认的 `404 page not found`（在认证之前就挡掉）。
+4. 浏览器登录（token 即 `ADMIN_TOKEN`）：`/admin` 概览的 active tunnels / uptime 应与 `127.0.0.1:9090/stats` 一致；`/admin/audit` 出现一条 `login ok`。
+5. 失败锁定与 JSON API 共用计数器：连错 5 次后第 6 次即使 token 正确也是 `429`。
+
+### 9.4 安全边界
+
+- 登录即持有 `ADMIN_TOKEN`（与 JSON API 同一个 token，不另设密码）；轮换 `ADMIN_TOKEN` 会让所有已登录浏览器立即失效（cookie HMAC 绑定 token）。
+- cookie：`HttpOnly` / `SameSite=Strict` / `Path=/admin` / 12h / HTTPS 下带 `Secure`。
+- 写操作只收 POST + 同源 `Origin`/`Referer`；API key 默认不渲染，点 **Reveal** 才显示。
+- 每个动作 journal 一行 `admin web: <action> from <ip> ok=<bool> target=... detail=...`；`/admin/audit` 只是内存环（最近 500 条），重启清空。
+- `/admin/history`、短名库存等依赖会话账本（Postgres）；没开账本时页面会写明 off。
