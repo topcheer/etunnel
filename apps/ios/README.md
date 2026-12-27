@@ -44,8 +44,9 @@ one run with `VERSION=`). Bump it there before the first build of a release:
 App Store Connect closes a version train once it is approved (`Invalid
 Pre-Release Train`), and a build only attaches to an App Store version that
 carries the same string. Current release: 1.0.2 (build 10, 2026-12-26) - the
-free plan's lifetime reads 150 minutes. Before it: 1.0.1 (build 9, 2026-12-09) -
-short subdomains kept as records with restore and renew.
+free plan's lifetime reads 150 minutes. App Store live 2026-12-27 (owner
+released it at 21:5x CST; ASC `READY_FOR_SALE`). Before it: 1.0.1 (build 9,
+2026-12-09) - short subdomains kept as records with restore and renew.
 
 Signing is manual: team `EGZFS7M525`, distribution certificate "Apple
 Distribution: Junjun Zhang", profile "etunnel AppStore 2026-12" (App Store,
